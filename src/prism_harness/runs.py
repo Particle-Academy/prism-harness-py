@@ -56,6 +56,11 @@ RUN_INDEX_KEY = "prism-harness:runs:running"
 RUN_INDEX_MAX = 5000
 #: ``{count}``: entries the cap dropped since a sweep last announced them.
 RUN_INDEX_DROPPED_KEY = "prism-harness:runs:running:dropped"
+#: The log key of a run that could not be indexed: such a run is never reaped.
+#: Logged at WARNING on the ``prism_harness`` logger, the message the key itself,
+#: with ``extra`` fields ``session_key``, ``run_id`` and ``error`` (the
+#: exception's class name only, never its message). Hosts should alert on it.
+RUN_INDEX_WRITE_FAILED_LOG = "prism-harness.run_index_write_failed"
 REAPER_HEARTBEAT_KEY = "prism-harness:runs:reaper-heartbeat"
 _LEASE_ID = re.compile(r"\A[0-9a-f]{32}\Z")
 _START_IDENTITY = re.compile(r"\Alinux:([0-9a-f-]{36}):(pid:\[[0-9]{1,20}\]):([0-9]{1,20})\Z")
@@ -345,7 +350,13 @@ class RunIndex:
                     del index[key]
             return index
 
-        _change_index(store, change)
+        def failed(error: Exception) -> None:
+            _log.warning(
+                RUN_INDEX_WRITE_FAILED_LOG,
+                extra={"session_key": session_key, "run_id": run_id, "error": type(error).__name__},
+            )
+
+        _change_index(store, change, failed)
 
     @staticmethod
     def remove(store: SessionStore, session_key: str, run_id: str) -> None:
@@ -409,7 +420,11 @@ class RunIndex:
         return entries
 
 
-def _change_index(store: SessionStore, change: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+def _change_index(
+    store: SessionStore,
+    change: Callable[[dict[str, Any]], dict[str, Any]],
+    failed: Callable[[Exception], None] | None = None,
+) -> None:
     def locked() -> None:
         index = dict(store.get(RUN_INDEX_KEY) or {})
         store.put(RUN_INDEX_KEY, change(index))
@@ -417,7 +432,12 @@ def _change_index(store: SessionStore, change: Callable[[dict[str, Any]], dict[s
     try:
         store.with_lock(RUN_INDEX_KEY, locked, 10, 5)
     except Exception as error:  # noqa: BLE001 - a candidate list never fails the run
-        _log.error("prism-harness: the run index could not be updated (%s).", type(error).__name__)
+        if failed is not None:
+            failed(error)
+        else:
+            _log.error(
+                "prism-harness: the run index could not be updated (%s).", type(error).__name__
+            )
 
 
 @dataclass(frozen=True)

@@ -646,6 +646,11 @@ a dropped run is never reaped. That is never silent: the next sweep emits
 `run.index_overflowed` (`RunIndexOverflowed`) once, with `dropped` (how many runs were dropped
 since the last announcement), `max` (the cap) and `session_key` (the index's own record key).
 
+A run whose index write fails still runs, but is never reaped. It is logged at `WARNING` on the
+`prism_harness` logger with the message `prism-harness.run_index_write_failed`
+(`RUN_INDEX_WRITE_FAILED_LOG`) and the `extra` fields `session_key`, `run_id` and `error` (the
+exception's class name, never its message): alert on that key.
+
 ## Agent plans
 
 An agent can propose a plan: a goal and an ordered list of steps. A person

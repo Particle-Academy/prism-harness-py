@@ -663,6 +663,57 @@ def test_the_run_index_never_overflows_silently() -> None:
     assert [event for event in r.seen if event.type == "run.index_overflowed"] == []
 
 
+def test_a_run_that_could_not_be_indexed_is_logged_under_one_stable_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class Failing(Durable):
+        def with_lock(
+            self,
+            key: str,
+            callback: Callable[[], _T],
+            ttl_seconds: float = 10,
+            wait_seconds: float = 5,
+        ) -> _T:
+            if key == RUN_INDEX_KEY:
+                raise LookupError("secret-looking detail sk-live-123")
+            return super().with_lock(key, callback, ttl_seconds, wait_seconds)
+
+    r = Rig()
+    durable, ephemeral = Failing(), MemorySessionStore()
+    theirs = PrismHarness(
+        drivers={"e": lambda: ephemeral, "d": lambda: durable},
+        stores={"ephemeral": "e", "durable": "d"},
+        runtime=r.runtime,
+        runs={
+            "installation_id": "inst-a",
+            "now": lambda: T0,
+            "process": ProcessIdentity("host-a", 4242, WORKER_START),
+        },
+    )
+    session = theirs.for_(Participant("User", "ada")).session("chat")
+    run_id = "run_" + "d" * 24
+    caplog.set_level("DEBUG", logger="prism_harness")
+    # The run still begins: the index is a candidate list, never the run's state.
+    session.begin_run(run_id, "chat", "openai", "gpt-4o", lease_seconds=300)
+
+    run = session.run()
+    assert run is not None and run["status"] == "running"
+    logged = [
+        (
+            record.levelname,
+            record.getMessage(),
+            record.__dict__.get("session_key"),
+            record.__dict__.get("run_id"),
+            record.__dict__.get("error"),
+        )
+        for record in caplog.records
+        if record.name == "prism_harness"
+    ]
+    assert logged == [
+        ("WARNING", "prism-harness.run_index_write_failed", session.key(), run_id, "LookupError")
+    ]
+
+
 def test_a_dead_run_whose_cancel_was_requested_ends_cancelled() -> None:
     r = Rig()
     run_id = r.crashed()

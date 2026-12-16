@@ -21,6 +21,10 @@
   counted, and the next sweep emits `run.index_overflowed`
   (`RunIndexOverflowed(session_key, dropped, max)`) once. Runs that ended on
   their own leave the index in one write per sweep.
+- A run that could not be indexed is logged at WARNING under the stable key
+  `prism-harness.run_index_write_failed` (extra `session_key`, `run_id`,
+  `error`, the exception's class name only). Such a run is never reaped:
+  alert on the key.
 - On an installation that reaps, a run's end is read and written under the
   session's cancel lock, the lock the reaper ends a run under, so a worker
   finishing while the reaper sweeps ends the run exactly once.
