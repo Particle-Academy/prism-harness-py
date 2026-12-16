@@ -2729,7 +2729,11 @@ def _finite_cost(response: object) -> float | None:
         return None
     if not isinstance(cost, (int, float)) or type(cost) not in (int, float):
         return None
-    value = float(cost)
+    try:
+        # An int past a float's range (10**400) is no number a ledger can hold.
+        value = float(cost)
+    except (OverflowError, ValueError):
+        return None
     return value if math.isfinite(value) else None
 
 

@@ -527,6 +527,7 @@ def test_a_late_result_charges_its_reported_cost_and_one_without_is_unmetered(
         (math.nan, False),
         (math.inf, False),
         (-math.inf, False),
+        (10**400, False),
     ):
         context = RunContext.root("late", RunBudget(10, 5.0, 3600))
 
@@ -802,3 +803,21 @@ def test_labels_only_the_row_of_the_run_that_stopped(clock: FakeClock) -> None:
     second_run = second.run()
     assert second_run is not None and second_run["status"] == "failed"
     assert "deadline_failure" not in second_run
+
+
+def test_a_late_answer_with_a_cost_past_a_floats_range_still_ends_the_run_on_time(
+    clock: FakeClock,
+) -> None:
+    def late(_request: LlmRequest) -> LlmResponse:
+        clock.now += 61
+        return LlmResponse(text="too late", finish_reason="stop", cost_usd=10**400)
+
+    session = a_session().with_step_deadline(840)
+    context = RunContext.root("late-huge", RunBudget(10, None, 60))
+    response = a_runtime(late).send(session, "go", context=context)
+
+    assert response.finish_reason == "budget_exhausted"
+    assert context.ledger.unmetered_runs == 1
+    run = session.run()
+    assert run is not None and run.get("deadline_failure") == "late answer"
+    assert assistant_rows(session) == []
