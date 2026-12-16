@@ -57,6 +57,7 @@ from prism_harness.runs import (
     RunReaper,
     StoreWorkerRegistry,
     WorkerRegistry,
+    hides_pids,
     run_owner_from,
 )
 from prism_harness.runs import decide as decide_reap
@@ -256,6 +257,7 @@ __all__ = [
     "decide_reap",
     "diagnose",
     "ended_by_start_row",
+    "hides_pids",
     "is_person_only_tool",
     "is_well_formed_tool_name",
     "normalise_tool_name",

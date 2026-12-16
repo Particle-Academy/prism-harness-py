@@ -15,6 +15,8 @@
   (`run.suspect`) and never ended. Off until an installation id is set.
 - A run the reaper ended is never overwritten: a worker that wakes after it
   raises `session_lock_lost`, writes no failure and emits no `run.failed`.
+- A pid the reaper cannot see because `/proc` is mounted with `hidepid` is
+  never read as a dead worker (`unknown`, so the run stays `suspect`).
 
 ### Changed
 

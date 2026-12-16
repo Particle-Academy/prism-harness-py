@@ -205,16 +205,60 @@ class RunProbe(Protocol):
     def status(self, owner: Mapping[str, Any]) -> ProbeStatus: ...
 
 
+def hides_pids(mountinfo: str) -> bool:
+    """Whether a /proc/self/mountinfo text mounts /proc with ``hidepid`` set to anything but ``0`` or ``off``.
+
+    The LAST proc mount on exactly ``/proc`` is the one a read sees. No such
+    mount, or an unreadable text, reads as hidden: what cannot be confirmed
+    visible never yields a death signal.
+    """
+    options: str | None = None
+    for line in mountinfo.split("\n"):
+        split = line.find(" - ")
+        if split < 0:
+            continue
+        before = line[:split].split(" ")
+        after = line[split + 3 :].split(" ")
+        if len(before) > 4 and before[4] == "/proc" and after[0] == "proc" and len(after) > 2:
+            options = after[2]
+    if options is None:
+        return True
+    return any(
+        option.startswith("hidepid=") and option[8:] not in ("0", "off")
+        for option in options.split(",")
+    )
+
+
+def pids_hidden() -> bool:
+    """Whether this process's /proc hides other users' processes; True when that cannot be read."""
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8") as handle:
+            mounts = handle.read()
+    except OSError:
+        mounts = ""
+    return hides_pids(mounts)
+
+
 class ProcRunProbe:
-    """The default probe: /proc on Linux, ``unknown`` anywhere else. Both reads are injectable."""
+    """The default probe: /proc on Linux, ``unknown`` anywhere else. The reads are injectable.
+
+    A pid this process cannot see is a death signal ONLY when /proc shows it
+    every process: under ``hidepid``, another user's live worker is invisible,
+    so its absence answers ``unknown``. With an injected ``ticks_of`` and no
+    ``hidden``, the table is taken to show everything.
+    """
 
     def __init__(
         self,
         ticks_of: Callable[[int], str | None] | None = None,
         identity: Callable[[], str | None] | None = None,
+        hidden: Callable[[], bool] | None = None,
     ) -> None:
         self._ticks_of = ticks_of or start_ticks
         self._identity = identity or (lambda: start_identity(os.getpid()))
+        self._hidden = (
+            hidden if hidden is not None else (pids_hidden if ticks_of is None else (lambda: False))
+        )
 
     def status(self, owner: Mapping[str, Any]) -> ProbeStatus:
         recorded = owner.get("process_started_at")
@@ -231,7 +275,12 @@ class ProcRunProbe:
         if theirs.group(1) != ours.group(1):
             # The machine has rebooted since: every process of that boot is gone.
             return "gone"
-        return "alive" if self._ticks_of(int(owner["pid"])) == theirs.group(3) else "gone"
+        ticks = self._ticks_of(int(owner["pid"]))
+        if ticks is None and self._hidden():
+            # Invisible is not gone: /proc hides other users' processes.
+            return "unknown"
+        # No such pid, or the pid now names a process that started at another time.
+        return "alive" if ticks == theirs.group(3) else "gone"
 
 
 class WorkerRegistry(Protocol):

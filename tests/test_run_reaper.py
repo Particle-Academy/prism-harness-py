@@ -36,6 +36,7 @@ from prism_harness import (
     StoreWorkerRegistry,
     ToolRegistry,
     decide_reap,
+    hides_pids,
     record_approval,
 )
 
@@ -314,6 +315,46 @@ def test_the_probe_answers_the_identity_questions_exactly() -> None:
     assert probe_of({}).status(owner(None)) == "unknown"
     assert ProcRunProbe(lambda pid: None, lambda: None).status(owner(WORKER_START)) == "unknown"
     assert probe_of({}).status(owner("darwin:something")) == "unknown"
+
+
+def test_a_pid_hidden_by_hidepid_is_never_read_as_dead() -> None:
+    owner = {
+        "installation_id": "inst-a",
+        "host": "host-a",
+        "pid": 4242,
+        "process_started_at": WORKER_START,
+    }
+    # Another user's live worker is invisible under hidepid: that is not a death signal.
+    assert (
+        ProcRunProbe(lambda pid: None, lambda: WORKER_START, lambda: True).status(owner)
+        == "unknown"
+    )
+    # A reboot is still read from the boot id, which hidepid does not hide.
+    rebooted = "linux:00000000-0000-4000-8000-000000000000:pid:[4026531836]:1"
+    assert ProcRunProbe(lambda pid: None, lambda: rebooted, lambda: True).status(owner) == "gone"
+
+    def line(point: str, kind: str, options: str) -> str:
+        return f"22 26 0:21 / {point} rw,nosuid,nodev,noexec,relatime shared:12 - {kind} {kind} {options}"
+
+    assert hides_pids(line("/proc", "proc", "rw")) is False
+    assert hides_pids(line("/proc", "proc", "rw,hidepid=0")) is False
+    assert hides_pids(line("/proc", "proc", "rw,hidepid=off")) is False
+    assert hides_pids(line("/proc", "proc", "rw,hidepid=2")) is True
+    assert hides_pids(line("/proc", "proc", "rw,hidepid=invisible")) is True
+    assert hides_pids(line("/proc", "proc", "rw,hidepid=1")) is True
+    # The last mount on /proc is the one a read sees.
+    assert (
+        hides_pids(line("/proc", "proc", "rw") + "\n" + line("/proc", "proc", "rw,hidepid=2"))
+        is True
+    )
+    # Another file system or mount point never decides it; no /proc mount at all is unknown, so hidden.
+    assert (
+        hides_pids(line("/proc", "proc", "rw") + "\n" + line("/proc/sys", "proc", "rw,hidepid=2"))
+        is False
+    )
+    assert hides_pids(line("/srv/proc", "proc", "rw")) is True
+    assert hides_pids("") is True
+    assert hides_pids("garbage\n- proc proc") is True
 
 
 def test_never_touches_another_installations_run_or_a_malformed_owner() -> None:
