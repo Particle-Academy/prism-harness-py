@@ -240,7 +240,7 @@ def _as_stored(sent: dict[str, Any], stored: Mapping[str, Any]) -> dict[str, Any
     arguments carried VERBATIM, as the row stores them, and flagged
     ``arguments_malformed`` (G-387 round 18, thr-0055; the reference's key
     order). The harness never rewrites them to ``{}``: a client must not
-    send such a call as it is (prism-py refuses it)."""
+    send such a call as it is."""
     if usable_arguments(stored.get("arguments")) is not None:
         return sent
     shown: dict[str, Any] = {}

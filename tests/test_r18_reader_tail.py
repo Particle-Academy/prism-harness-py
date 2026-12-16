@@ -8,7 +8,7 @@ reference's fifth-edition shapes; harness-thread-rows thr-0055, thr-0056).
 - Arguments that cannot be used (not JSON, not a map) are carried VERBATIM,
   as the row stores them, flagged ``arguments_malformed``, to a reader and to
   the client alike: the harness never rewrites them to ``{}``, and the flag
-  tells the client not to send the call as it is (prism-py refuses it).
+  tells the client not to send the call as it is.
 """
 
 from __future__ import annotations

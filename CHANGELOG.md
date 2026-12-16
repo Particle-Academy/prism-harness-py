@@ -24,7 +24,15 @@
   may have run". Restart workers after upgrading, so that no worker runs an
   older version beside one that writes the lease.
 
+- `placed_rows()`: the thread as a reader takes it. It is `placed_view()`
+  except that a call of the step at the end of the thread that has no result
+  is left open; every request still answers it.
+
 ### Changed
+
+- A tool call whose stored arguments cannot be used reaches the model client
+  verbatim, with `arguments_malformed: true`, instead of as `{}`. A client
+  must not send such a call as it is (see "What your model client receives").
 
 - A host's assistant row is sent with only its own provider content:
   reasoning it cannot verify, and provider items or blocks that are not

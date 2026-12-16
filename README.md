@@ -374,6 +374,19 @@ stores Prism's messages:
 | `assistant` | `content`, `tool_calls` (`id`, `name`, `arguments`, `result_id`, `reasoning_id`, `reasoning_summary`), `additional_content`, `tool_approval_requests` |
 | `tool_result` | `tool_results` (`tool_call_id`, `tool_name`, `args`, `result`, `tool_call_result_id`, `artifacts`), `tool_approval_responses` |
 
+A tool call whose stored `arguments` cannot be used (text that is not JSON, a
+number, a list of values) reaches the client exactly as it is stored, with
+`arguments_malformed: true` beside it; the harness never rewrites it to `{}`.
+**A client must not send such a call to a provider as it is.** Refuse the
+request, or send `{}` where the provider's API accepts that; never put the
+stored text on the wire. An empty string is no arguments, and reaches the
+client as `{}`.
+
+A step at the end of the thread whose call has no result yet is answered in
+the request: "Tool call was interrupted, it may have run" on a resume, the
+replaced result once a new message has replaced the step. `placed_rows()`, the
+thread as a reader takes it, leaves such a call open: nothing has answered it.
+
 Consecutive tool result rows reach the client as one, so each call's result is
 sent to the provider once. Return a call's provider ids on `LlmToolCall`
 (`result_id`, `reasoning_id`, `reasoning_summary`), and provider state for the
@@ -574,8 +587,10 @@ Handle both.
 A live turn holds a run lease on its session, renewed before each model step
 and each tool and dropped when it ends. A resume (an empty prompt) while
 another run on the session holds an unexpired lease is refused with
-`HarnessError` coded `run_live` and writes nothing: it never answers a step
-whose run is still running. A new message is still taken beside a live run,
+`HarnessError` coded `run_live` ("run_live: another run on this session is
+still running.") and writes nothing: it never answers a step whose run is
+still running. Two resumes at once: the second is refused the same way. Retry
+it once the live turn ends (its response comes back, or its lease lapses). A new message is still taken beside a live run,
 unless it would deny one of that run's calls. A worker that died leaves its
 lease to lapse after the agent's `lock_ttl`. A run whose lease another worker
 took meanwhile writes nothing more of its turn and fails
