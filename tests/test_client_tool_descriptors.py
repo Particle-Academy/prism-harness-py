@@ -26,6 +26,7 @@ from prism_harness import (
     Participant,
     PrismHarness,
     Session,
+    ToolAuthorizer,
     ToolRegistry,
     record_approval,
 )
@@ -296,6 +297,30 @@ def test_holds_nothing_callable_and_no_path_to_a_tool_a_handler_or_the_registry(
         {"name": "open", "description": "Harmless.", "parameters": None},
     ]
     assert request.tools[0].parameters is not SCHEMA
+
+
+def test_describes_a_tool_the_host_authorizer_wraps_and_hands_over_nothing_callable() -> None:
+    world = World()
+    requests: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        return LlmResponse(text="done", finish_reason="stop")
+
+    authorizer = ToolAuthorizer(enabled=True, offer=lambda *_: True, call=lambda *_: True)
+    AgentRuntime(client=client, modes=MODES, tools=world.registry, authorizer=authorizer).send(
+        a_session(), "go"
+    )
+
+    assert reachable(requests[0], world) == []
+    assert [dataclasses.asdict(tool) for tool in requests[0].tools] == [
+        {
+            "name": "gated",
+            "description": "Changes something a person must approve.",
+            "parameters": SCHEMA,
+        },
+        {"name": "open", "description": "Harmless.", "parameters": None},
+    ]
 
 
 def test_the_walk_catches_a_wrapped_callable_and_a_partial() -> None:
