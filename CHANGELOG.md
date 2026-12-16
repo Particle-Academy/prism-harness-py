@@ -9,7 +9,7 @@
   `InjectOutcome` (`queued`, `not-running`, `refused`, `full`,
   `unsupported`). The message is queued in the session's durable inbox under
   the cancel lock, recorded in the thread as the person's `user` row (never
-  harness-written, with `injected: {origin, injected_at, after_step}`) at the
+  harness-written, with `injected: {id, origin, injected_at, after_step}`) at the
   run's next step boundary, after the step's tool results, and only then sent.
   A message the turn ends before delivering opens the next turn, or, with
   `injection={"on_turn_end": "continue"}`, the run takes one more step for it,
@@ -19,7 +19,9 @@
   (`injection.max_bytes`, hard maximum 65536), not blank by an explicit
   codepoint set; at most 5 pending (`injection.max_pending`, hard maximum 20).
   A run parked on an approval is `not-running`. Structured turns do not
-  deliver mid-turn. Pinned by the `harness-step-input` corpus.
+  deliver mid-turn. Delivery is effectively once: under the cancel lock, an
+  entry the thread already holds (same id and text) is cleared, never
+  delivered again. Pinned by the `harness-step-input` corpus.
 - Skills that bring tools (G-391.4): `AgentRuntime(skills=SkillRegistry(...))`
   wires the skills a mode names, as the reference does (each `SKILL.md` in the
   system prompt, `skill_read` offered through the same pipeline as every other

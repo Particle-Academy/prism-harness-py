@@ -1770,7 +1770,7 @@ class AgentRuntime:
             # Then a person's injected messages (G-391.4), on a turn whose
             # transcript is its thread (a structured turn delivers none: they
             # wait for the next turn that does).
-            if schema is None and self._deliver_injections(session, run, run_id, rows):
+            if schema is None and self._deliver_injections(session, run, run_id):
                 rows, entries = thread.snapshot()
 
             request = LlmRequest(
@@ -2715,9 +2715,7 @@ class AgentRuntime:
             injections_carried=carried,
         )
 
-    def _deliver_injections(
-        self, session: Session, run: RunContext, run_id: str, rows: Sequence[Mapping[str, Any]]
-    ) -> bool:
+    def _deliver_injections(self, session: Session, run: RunContext, run_id: str) -> bool:
         """Deliver the session's injected messages (G-391.4): recorded in the
         thread as the PERSON'S rows (user rows the harness did not write, so
         no trust the harness gives its own rows reaches them), after the
@@ -2725,29 +2723,41 @@ class AgentRuntime:
         The request is built from the thread, so it carries them. A crash
         before the record leaves them in the inbox; nothing is lost.
 
+        EFFECTIVELY ONCE: each row carries its inbox entry's random id, and a
+        delivery skips (and clears) an entry the thread already holds, under
+        the cancel lock, so a crash between the record and the inbox write
+        never delivers twice.
+
         Never while a step on the session waits on a person: a user row would
         replace that step, and chat must never stand in for a decision."""
-        pending = session.pending_injections()
-        if not pending or pending_approval_ids(list(rows)):
+        # A cheap read first: no lock at a boundary with nothing queued.
+        if not session.pending_injections():
             return False
         step = run.ledger.steps
-        session.thread().record(
-            [
-                {
-                    "type": "user",
-                    "content": entry["text"],
-                    ROW_KEY: {
-                        "origin": "person",
-                        "injected_at": entry["injected_at"],
-                        "after_step": step,
-                    },
-                }
-                for entry in pending
-            ],
-            run_id,
-        )
-        session.acknowledge_injections([entry["id"] for entry in pending])
-        for _ in pending:
+
+        def deliver(entries: list[dict[str, str]]) -> bool:
+            if pending_approval_ids(session.thread().rows()):
+                return False
+            session.thread().record(
+                [
+                    {
+                        "type": "user",
+                        "content": entry["text"],
+                        ROW_KEY: {
+                            "id": entry["id"],
+                            "origin": "person",
+                            "injected_at": entry["injected_at"],
+                            "after_step": step,
+                        },
+                    }
+                    for entry in entries
+                ],
+                run_id,
+            )
+            return True
+
+        delivered = session.deliver_injections(deliver)
+        for _ in delivered:
             self._emit(
                 RunInputInjected(
                     session_key=session.key(),
@@ -2758,7 +2768,7 @@ class AgentRuntime:
                     harness_agent=session.agent,
                 )
             )
-        return True
+        return bool(delivered)
 
     def _more_input(self, session: Session) -> bool:
         """Whether a finished turn takes one more step for injected input

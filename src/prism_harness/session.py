@@ -28,6 +28,8 @@ from prism_harness.injected_input import (
     DEFAULT_MAX_PENDING,
     HARD_MAX_BYTES,
     HARD_MAX_PENDING,
+    ROW_KEY,
+    already_recorded,
     bounded,
     text_of,
 )
@@ -1451,21 +1453,46 @@ class Session:
         Internal: read by the runtime at a step boundary and when a run ends."""
         return self._injection_entries()
 
-    def acknowledge_injections(self, ids: Sequence[str]) -> None:
-        """Remove delivered messages from the inbox, once the thread holds
-        them (G-391.4). Internal: called by the runtime."""
+    def deliver_injections(
+        self, deliver: Callable[[list[dict[str, str]]], bool]
+    ) -> list[dict[str, str]]:
+        """Deliver the inbox EFFECTIVELY ONCE (G-391.4), under the cancel
+        lock: entries a delivery already recorded in the thread (a worker died
+        before clearing them) are removed, never delivered again; the rest are
+        handed to ``deliver``, which records them, and removed once it returns
+        True. False: not now (they stay queued). What was delivered now.
+        Internal: called by the runtime at a step boundary."""
+
+        def under_lock() -> list[dict[str, str]]:
+            entries = self._injection_entries()
+            if not entries:
+                return []
+            ids = {entry["id"] for entry in entries}
+            rows = [
+                {"type": item.message.get("type"), "run_id": item.run_id, "payload": item.message}
+                for item in self._read_thread().messages()
+                if item.message.get("type") == "user"
+                and item.run_id is not None
+                and isinstance(item.message.get(ROW_KEY), dict)
+                and item.message[ROW_KEY].get("id") in ids
+            ]
+            recorded = already_recorded(entries, rows)
+            fresh = [entry for entry in entries if entry["id"] not in recorded]
+            delivered = bool(fresh) and deliver(fresh)
+            self._remove_injections([*recorded, *([e["id"] for e in fresh] if delivered else [])])
+            return fresh if delivered else []
+
+        return self._under_cancel_lock(under_lock)
+
+    def _remove_injections(self, ids: Sequence[str]) -> None:
         if not ids:
             return
-        delivered = set(ids)
-
-        def drop() -> None:
-            kept = [entry for entry in self._injection_entries() if entry["id"] not in delivered]
-            if not kept:
-                self._durable.forget(self._inject_key())
-                return
-            self._durable.put(self._inject_key(), {"entries": kept})
-
-        self._under_cancel_lock(drop)
+        gone = set(ids)
+        kept = [entry for entry in self._injection_entries() if entry["id"] not in gone]
+        if not kept:
+            self._durable.forget(self._inject_key())
+            return
+        self._durable.put(self._inject_key(), {"entries": kept})
 
     def _injection_entries(self) -> list[dict[str, str]]:
         """The inbox, malformed entries skipped."""

@@ -10,7 +10,7 @@ person's text.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 __all__ = [
@@ -21,6 +21,7 @@ __all__ = [
     "HARD_MAX_PENDING",
     "ON_TURN_END",
     "ROW_KEY",
+    "already_recorded",
     "bounded",
     "is_blank",
     "text_of",
@@ -98,6 +99,41 @@ def text_of(message: str | Mapping[str, Any], max_bytes: int) -> str | None:
 def is_blank(text: str) -> bool:
     """Whether ``text`` holds nothing but :data:`BLANK_CODEPOINTS`."""
     return all(ord(char) in _BLANK for char in text)
+
+
+def already_recorded(
+    entries: Sequence[Mapping[str, Any]], rows: Iterable[Mapping[str, Any]]
+) -> list[str]:
+    """Of the inbox ``entries``, the ids a delivery ALREADY recorded in the
+    thread (effectively-once delivery): a worker that died between recording
+    them and clearing the inbox must not deliver them again.
+
+    ``rows``: ``{"type", "run_id", "payload"}``. A row counts only when it is
+    a ``user`` row with a run id, its ``injected.id`` is the entry's id AND
+    its ``content`` is the entry's text. The id is random and never published,
+    and a row with other words never matches, so a row a host wrote cannot
+    suppress a different message. Pure, so the cross-language corpus drives
+    it. In inbox order.
+    """
+    seen: dict[str, list[str]] = {}
+    for row in rows:
+        payload = row.get("payload")
+        injected = payload.get(ROW_KEY) if isinstance(payload, Mapping) else None
+        if (
+            row.get("type") != "user"
+            or not isinstance(row.get("run_id"), str)
+            or not isinstance(injected, Mapping)
+            or not isinstance(injected.get("id"), str)
+            or not isinstance(payload, Mapping)
+            or not isinstance(payload.get("content"), str)
+        ):
+            continue
+        seen.setdefault(injected["id"], []).append(payload["content"])
+    return [
+        entry["id"]
+        for entry in entries
+        if isinstance(entry.get("id"), str) and entry.get("text") in seen.get(entry["id"], [])
+    ]
 
 
 def bounded(value: object, default: int, hard: int) -> int:

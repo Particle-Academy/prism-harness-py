@@ -697,12 +697,16 @@ message)` alone uses the defaults.
   next model request: after the tool results, the only place a provider
   accepts new user text there.
 - **Recorded as the person's words, first.** The thread gets a `user` row
-  before the request that carries it is sent, with `injected: {origin:
+  before the request that carries it is sent, with `injected: {id, origin:
   "person", injected_at, after_step}` beside the message. It is NEVER a
   harness-written row: no trust the harness gives its own rows reaches it. A
   worker that dies before the boundary loses nothing; the inbox still holds
-  it. (A worker that dies between the record and the inbox update can deliver
-  a message twice.)
+  it.
+- **Effectively once.** Each queued message has a random id, carried on its
+  row. A delivery, under the cancel lock, skips and clears any queued message
+  the thread already holds under its id and text, so a worker that dies
+  between recording a message and clearing the inbox never delivers it twice.
+  A row a host writes with other words never suppresses a real message.
 - **When the turn ends first.** A message the turn finished before delivering
   is not lost. By default (`on_turn_end="next_turn"`) the session's next turn
   delivers it at its first request, after that turn's own prompt. With
@@ -719,7 +723,9 @@ message)` alone uses the defaults.
   it.
 - **The outcome.** `queued`. `not-running`: this session's run (its current
   one or one of its last 20), but ended, cancelled or parked on an approval.
-  `refused`: the id is not one of this session's runs, or the message is not
+  `refused`: the id is not one of this session's runs (also when the session
+  has no run at all, where `cancel()` says `no-turn`: an id the session never
+  issued is refused), or the message is not
   plain text within the cap (attachments, attributes, provider options, any
   other key, invalid UTF-8 such as a lone surrogate, blank, or over
   `max_bytes` UTF-8 bytes, default 16384, hard maximum 65536). Blank means
