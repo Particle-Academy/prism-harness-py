@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Documented: the store lock contract; no out-of-process tool calls (round-16 final review)
+
+- The README and `SessionStore.with_lock` now state the store lock contract:
+  what runs inside the lock, that it is not reentrant on one key, that the
+  thread-row readers stay synchronous, and what a custom store must guarantee.
+  Tests pin the built-in memory and file stores to it.
+- Info 5a (PHP journals calls core runs in child processes from the parent)
+  has no Python counterpart: every ungated call runs in this process and
+  thread, one at a time, after its started row. A test proves it at `send()`,
+  and a scan fails if src ever adds a process or thread pool outside the file
+  store's identity query.
+
 ### Changed
 
 - Each step's results are replayed directly after it, oldest first, past any

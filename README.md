@@ -526,7 +526,10 @@ and whose result was never recorded also reads interrupted, never "not run".
 That write checks each call is still open: one a row recorded since the step
 was written already replaced keeps that one outcome and never runs. One whose
 started row could not be written never ran, and is answered "Not run: the
-call could not be started.".
+call could not be started.". Every such call runs in this process and thread,
+one after another: unlike PHP, where core runs a `concurrent()` tool in a child
+process and the parent writes its journal row, Python has no process or thread
+pool for tool calls, and a tool that says `concurrent = True` is run the same way.
 In what the model is sent, every call of a step that is no longer waiting on
 a person has a result: the one recorded, or (none recorded) "Tool call was
 interrupted, it may have run", so no provider request carries a tool call
@@ -823,6 +826,30 @@ the PHP reference is synchronous too, and a caller who needs this off the event
 loop can wrap it in `asyncio.to_thread` — which is what `prism-workspace-py`
 does for the same reason. Forcing async here would make every consumer of a
 plain WSGI application write `asyncio.run` around a dictionary lookup.
+
+## Store lock contract
+
+`SessionStore.with_lock(key, callback, ttl_seconds, wait_seconds)` is what
+every "must not happen twice" in the harness stands on. What it promises, and
+what a custom store must keep:
+
+- **Inside the lock:** every read-decide-write that must not happen twice. Read
+  the state *after* the lock is acquired; a value read before it may be stale.
+- **Not reentrant.** A `with_lock()` on the same key from inside its own
+  callback waits and then raises `HarnessError` code `session_locked`; it never
+  runs the inner callback without the lock. Nest only different keys, always in
+  the same order.
+- **Readers stay synchronous.** The thread-row readers work on rows already read
+  and never call the store, yield or await partway through a read: their index
+  cache is per thread and lives until the outermost reader returns. A store is
+  never called from inside a reader; do not make one fetch lazily.
+- **A custom store must:** be exclusive per key across every process that shares
+  it; never run the callback without the lock; bound the wait by
+  `wait_seconds` and then raise `session_locked`; release the lock on every
+  exit, an exception included; let a dead holder's lock expire after
+  `ttl_seconds`; release only its own hold, never a lock another holder took
+  after its own expired; and return the callback's value, or re-raise its
+  exception, unchanged.
 
 ## Drivers
 
