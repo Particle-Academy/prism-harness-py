@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- Sequential provider fallback (G-391.6 B): a mode's `fallback` list,
+  `step_retries`, `fallback_backoff_ms`, `pricing` and `provider_urls` config,
+  `ProviderUnavailable`, `LimitWindows`, `RunContext.with_fallback()`, and the
+  `run.fell_back` / `run.fallback_skipped` events. Only availability failures
+  fall back; every attempt is a counted model step; a chain must be priced at
+  start (`budget_unpriced`); a binding is never sent another binding's own
+  content, with or without a chain.
+- Tools that outlast their turn (G-391.6 A): `pending_tool()`,
+  `AgentRuntime.complete_tool()`, `expire_pending_tools()`,
+  `cancel_awaiting_tool()`, `pending_tools()`, the `awaiting_tool` run status
+  and refusal, the `run.awaiting_tool` event, `AgentResponse.awaiting_tool`,
+  and the `held` task state. Capabilities are stored only as SHA-256 and
+  compared in constant time.
+
 ### Changed
 
 - Each step's results are replayed directly after it, oldest first, past any

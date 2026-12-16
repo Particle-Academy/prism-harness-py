@@ -380,6 +380,102 @@ sent to the provider once. Return a call's provider ids on `LlmToolCall`
 turn as `LlmResponse.additional_content`: they are recorded and come back in
 `messages`.
 
+## Sequential provider fallback
+
+A mode may list the bindings a step falls back to when its provider is not
+available. Explicit lists only: no list, no fallback, and such a run is
+exactly the run it was before.
+
+```python
+modes = ModeRegistry({
+    "default": "chat",
+    "modes": {"chat": {
+        "tools": ["search"],
+        "fallback": [
+            {"provider": "openai", "model": "gpt-a"},
+            {"provider": "mistral", "model": "mistral-large", "account": "team-b"},
+        ],
+    }},
+})
+runtime = AgentRuntime(client=client, modes=modes, tools=tools, config={
+    "pricing": {"anthropic": {"claude-a": {"inputPerMTok": 3.0, "outputPerMTok": 15.0}},
+                "openai": {"gpt-a": {"inputPerMTok": 1.0, "outputPerMTok": 2.0}},
+                "mistral": {"mistral-large": {"inputPerMTok": 2.0, "outputPerMTok": 6.0}}},
+    "step_retries": 2,          # attempts per step beyond the first (default 2)
+    "fallback_backoff_ms": 0,   # waited between attempts (default 0)
+    "provider_urls": {"openai": "https://api.openai.com/v1"},
+})
+```
+
+- **Only availability failures fall back**: a rate limit (429), an overloaded
+  provider (529), a 5xx, or a connection failure. A 4xx, a refusal, a timeout
+  or deadline, a harness error, or a cancelled run never does; the original
+  failure is raised.
+- **Your client tells the harness which failure it was.** Raise
+  `ProviderUnavailable(kind=..., status=..., retry_after=..., rate_limits=...)`
+  (`kind` is `rate_limited`, `overloaded`, `server_error` or `connection`), or
+  any exception with an integer `status` or `status_code` attribute, which is
+  read by the same status rule. The exception's `__cause__` / `__context__`
+  chain is read too. `TimeoutError`, a message saying "timed out", and a
+  `code` of `response_refused` or a deadline code never fall back.
+- **Every attempt is a model step**: admitted, counted and charged, so a
+  fallback never resets a budget. A run with a chain refuses to start
+  (`budget_unpriced`) unless every binding, the primary included, is priced in
+  `pricing`.
+- The run stays on the binding that answered; the next run starts on the
+  primary. A step answered by a fallback binding is marked
+  `additional_content.harness_answered_by`, and a binding is never sent another
+  binding's own content (reasoning, signatures, provider options, provider
+  result ids), with or without a chain.
+- Limit windows are read from 429s and from `LlmResponse.rate_limits`, per
+  account, provider and base URL (`provider_urls`). A window never read is
+  unknown, never full; an empty one with no reset holds for 60 seconds.
+- `run.fell_back` and `run.fallback_skipped` say what happened.
+- A host context may narrow the chain for one run: `context.with_fallback([...])`.
+
+## Tools that outlast their turn
+
+A tool whose work takes longer than a turn returns `pending_tool(start,
+deadline_seconds, handle)`. The harness records the call durably, then calls
+`start(capability)` once with a fresh capability (`phc_` and 64 hex digits).
+Only its SHA-256 is stored; the capability is never logged, evented or kept.
+
+```python
+from prism_harness import CompleteOutcome, pending_tool
+
+class WriteDoc:
+    name = "write_doc"
+
+    def handle(self, args):
+        return pending_tool(lambda capability: queue.push("write", args, capability), 1800)
+
+response = runtime.send(session, "Write the report.")
+response.finish_reason      # "awaiting_tool"
+response.awaiting_tool      # [{"tool_call_id", "tool_name", "deadline_at", "handle"}]
+
+# Later, from the job:
+runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
+```
+
+- `complete_tool` returns `ok`, `expired` (past its deadline: the result is the
+  deadline error), `already_done`, or `unknown` (malformed, forged, another
+  session's, or not yet parked: send it again). Who may complete is your
+  decision: the capability is the only proof the harness asks for.
+- Once no call is pending, the step is recorded and the turn resumes as an
+  empty-prompt send, offered only the tools the run was offered and counting
+  against the same step cap. A turn sent under your own `RunContext` is
+  settled but never resumed automatically: resume it with your context.
+- `expire_pending_tools(session)` settles calls past their deadline;
+  `cancel_awaiting_tool(session, run_id)` ends them "Not run: the run was
+  cancelled before this tool completed." and the run `cancelled`, with no
+  resume. `pending_tools(session)` lists them, never with a hash.
+- While a call is pending, a new message, a decision and clearing the thread
+  are refused (`awaiting_tool`). Deadlines are 1 second to 1 day (default one
+  hour).
+- Tasks claimed by a worker the run's `complete_task` tool acts as are `held`
+  while the call runs: never reclaimed or lease-expired, and back to the same
+  worker when it settles.
+
 ## Structured turns
 
 When the answer is a document rather than prose, hand the turn a schema:
