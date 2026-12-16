@@ -17,6 +17,7 @@ import os
 import re
 import tempfile
 import time
+import urllib.parse
 import warnings
 from collections.abc import Callable
 from typing import Any
@@ -43,7 +44,7 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
-from prism_harness.events import RunAwaitingTool, RunFinished, RunResumed, RunStarted
+from prism_harness.events import RunAwaitingTool, RunFinished, RunStarted
 from prism_harness.pending_tools import (
     BAD_DEADLINE,
     BAD_HANDLE,
@@ -185,6 +186,14 @@ class World:
         """The durable pending-tool record, read from the store itself."""
         return FileSessionStore(self.directory).get(f"{self.session.key()}:pending-tools")
 
+    def resumes(self, held_run: str) -> list[RunStarted]:
+        """The runs started after ``held_run`` went pending: a resume is
+        exactly an empty-prompt send, with its usual run.started (no
+        run.resumed, amendment 1)."""
+        starts = self.of(RunStarted)
+        ids = [event.run_id for event in starts]
+        return starts[ids.index(held_run) + 1 :] if held_run in ids else []
+
     def of(self, kind: type[Any]) -> list[Any]:
         return [event for event in self.seen if isinstance(event, kind)]
 
@@ -248,9 +257,7 @@ def test_a_fifteen_minute_writer_completes_exactly_once() -> None:
     assert outcome is CompleteOutcome.OK
     assert outcome.value == "ok"
     assert world.results_for("c1") == ["doc written"]
-    assert len(world.of(RunResumed)) == 1
-    resumed = world.of(RunResumed)[0]
-    assert resumed.run_id == response.run_id
+    assert len(world.resumes(response.run_id)) == 1
     assert len(client.sent) == 2
     assert "doc written" in json.dumps(client.sent[1].messages)
     run = world.session.run()
@@ -259,7 +266,9 @@ def test_a_fifteen_minute_writer_completes_exactly_once() -> None:
     assert runtime.pending_tools(world.session) == []
     # The result row is attributed to the run that went pending.
     rows = world.session.thread().messages()
-    answer = [m for m in rows if m.message.get("type") == "tool_result" and m.message.get("tool_results")]
+    answer = [
+        m for m in rows if m.message.get("type") == "tool_result" and m.message.get("tool_results")
+    ]
     assert answer[-1].run_id == response.run_id
     # Once settled, a repeat finds nothing to complete.
     assert runtime.complete_tool(world.session, writer.capabilities[0], "again") is (
@@ -275,6 +284,7 @@ def test_a_duplicate_completion_is_already_done() -> None:
     runtime = world.runtime(client, writer)
 
     response = runtime.send(world.session, "two jobs")
+    held_run = response.run_id
     assert [entry["tool_call_id"] for entry in response.awaiting_tool] == ["c1", "c2"]
     first, second = writer.capabilities
 
@@ -282,13 +292,13 @@ def test_a_duplicate_completion_is_already_done() -> None:
     assert runtime.complete_tool(world.session, first, "one again") is CompleteOutcome.ALREADY_DONE
     # Nothing recorded and nothing resumed until every call is settled.
     assert world.results_for("c1") == []
-    assert world.of(RunResumed) == []
+    assert world.resumes(held_run) == []
     assert [view["status"] for view in runtime.pending_tools(world.session)] == ["done", "pending"]
 
     assert runtime.complete_tool(world.session, second, "two") is CompleteOutcome.OK
     assert world.results_for("c1") == ["one"]
     assert world.results_for("c2") == ["two"]
-    assert len(world.of(RunResumed)) == 1
+    assert len(world.resumes(held_run)) == 1
 
 
 def test_a_forged_guessed_or_foreign_capability_is_unknown() -> None:
@@ -332,7 +342,7 @@ def test_a_passed_deadline_records_the_error_and_the_turn_continues() -> None:
     writer = Writer(deadline=60)
     client = Script(calls(("c1", DOC)), done("carried on"))
     runtime = world.runtime(client, writer)
-    runtime.send(world.session, "go")
+    held_run = runtime.send(world.session, "go").run_id
 
     world.clock.now += 60
     outcome = runtime.complete_tool(world.session, writer.capabilities[0], "too late")
@@ -340,7 +350,7 @@ def test_a_passed_deadline_records_the_error_and_the_turn_continues() -> None:
     assert outcome is CompleteOutcome.EXPIRED
     assert world.results_for("c1") == [EXPIRED_TEXT]
     assert EXPIRED_TEXT == "Error: the tool did not complete before its deadline."
-    assert len(world.of(RunResumed)) == 1
+    assert len(world.resumes(held_run)) == 1
     assert len(client.sent) == 2
     assert "too late" not in json.dumps(client.sent[1].messages)
 
@@ -350,16 +360,16 @@ def test_expire_pending_tools_settles_and_resumes() -> None:
     writer = Writer(deadline=60)
     client = Script(calls(("c1", DOC), ("c2", DOC)), done("carried on"))
     runtime = world.runtime(client, writer)
-    runtime.send(world.session, "go")
+    held_run = runtime.send(world.session, "go").run_id
 
     assert runtime.expire_pending_tools(world.session) == 0
-    assert world.of(RunResumed) == []
+    assert world.resumes(held_run) == []
     world.clock.now += 61
     assert runtime.expire_pending_tools(world.session) == 2
 
     assert world.results_for("c1") == [EXPIRED_TEXT]
     assert world.results_for("c2") == [EXPIRED_TEXT]
-    assert len(world.of(RunResumed)) == 1
+    assert len(world.resumes(held_run)) == 1
     assert runtime.complete_tool(world.session, writer.capabilities[0], "late") is (
         CompleteOutcome.UNKNOWN
     )
@@ -391,9 +401,7 @@ def test_the_deadline_bounds_are_inclusive(deadline: int) -> None:
     assert response.awaiting_tool[0]["deadline_at"] == world.clock.now + deadline
 
 
-@pytest.mark.parametrize(
-    "handle", ["", " job", "job\n", "jöb", "a" * 129, "job one", 7, ["job"]]
-)
+@pytest.mark.parametrize("handle", ["", " job", "job\n", "jöb", "a" * 129, "job one", 7, ["job"]])
 def test_a_malformed_handle_is_refused(handle: object) -> None:
     world = World()
     writer = Writer(handle=handle)
@@ -419,14 +427,15 @@ def test_a_start_that_raises_is_not_run_and_its_text_is_never_echoed() -> None:
     assert world.session.pending_tools() == []
 
 
-def test_a_job_that_finishes_while_its_turn_runs_never_parks() -> None:
+def test_a_job_that_finishes_before_its_turn_parks_must_complete_again() -> None:
+    """A completion while the call is still starting finds no pending call
+    (amendment 5: only pending, done or expired match), so it is unknown and
+    the job sends it again once the turn has parked."""
     world = World()
-    holder: dict[str, AgentRuntime] = {}
+    holder: dict[str, Any] = {}
 
     def finish_now(capability: str) -> None:
-        assert holder["runtime"].complete_tool(world.session, capability, "instant") is (
-            CompleteOutcome.OK
-        )
+        holder["early"] = holder["runtime"].complete_tool(world.session, capability, "instant")
 
     writer = Writer(on_start=finish_now)
     client = Script(calls(("c1", DOC)), done("all done"))
@@ -434,11 +443,13 @@ def test_a_job_that_finishes_while_its_turn_runs_never_parks() -> None:
 
     response = holder["runtime"].send(world.session, "go")
 
-    assert response.finish_reason == "stop"
-    assert response.text == "all done"
+    assert holder["early"] is CompleteOutcome.UNKNOWN
+    assert response.finish_reason == "awaiting_tool"
+    assert holder["runtime"].complete_tool(world.session, writer.capabilities[0], "instant") is (
+        CompleteOutcome.OK
+    )
     assert world.results_for("c1") == ["instant"]
-    assert world.of(RunAwaitingTool) == []
-    assert world.session.pending_tools() == []
+    assert client.sent[-1] is not client.sent[0]
 
 
 # -- while pending ----------------------------------------------------------------
@@ -532,7 +543,7 @@ def test_a_held_step_that_also_asks_a_person_does_not_resume() -> None:
     assert runtime.complete_tool(world.session, writer.capabilities[0], "doc") is CompleteOutcome.OK
 
     assert world.results_for("c1") == ["doc"]
-    assert world.of(RunResumed) == []
+    assert world.resumes(response.run_id) == []
     assert len(client.sent) == 1
     # The session now waits on the person, as usual.
     runtime.decide(world.session, response.pending_approvals[0].id, True)
@@ -662,6 +673,7 @@ def _encodings(capability: str) -> list[str]:
         base64.b64encode(raw).decode(),
         base64.urlsafe_b64encode(raw).decode().rstrip("="),
         raw.hex(),
+        urllib.parse.quote(capability, safe=""),
     ]
 
 
@@ -697,6 +709,9 @@ def test_the_capability_never_leaks_through_events_logs_store_or_thread() -> Non
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             held = runtime.send(world.session, "go")
+            record = world.stored_record()
+            assert record is not None
+            stored_hashes = sorted(str(call["hash"]) for call in record["calls"])
             snapshots.append(_everything_stored(world))
             snapshots.append(repr(held))
             snapshots.append(json.dumps(runtime.pending_tools(world.session)))
@@ -715,7 +730,7 @@ def test_the_capability_never_leaks_through_events_logs_store_or_thread() -> Non
         root.setLevel(previous)
 
     assert len(writer.capabilities) == 2
-    assert len(world.of(RunResumed)) == 1
+    assert len(world.resumes(held.run_id)) == 1
     haystack = "\n".join(
         [
             *snapshots,
@@ -732,6 +747,7 @@ def test_the_capability_never_leaks_through_events_logs_store_or_thread() -> Non
             assert form not in haystack, f"capability leaked as {form[:12]}..."
     # The store held only the hash while the calls were pending.
     hashes = [hashlib.sha256(capability.encode()).hexdigest() for capability in writer.capabilities]
+    assert stored_hashes == sorted(hashes)
     assert all(digest in snapshots[0] for digest in hashes)
 
 
@@ -753,3 +769,31 @@ def test_pending_tool_is_a_value() -> None:
     assert isinstance(value, PendingTool)
     assert value.deadline_seconds == 3600
     assert value.handle is None
+
+
+def test_a_resume_that_fails_is_reported_by_class_and_the_completion_still_counts(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    world = World()
+    writer = Writer()
+    first = calls(("c1", DOC))
+
+    class Failing(Script):
+        def __call__(self, request: LlmRequest) -> LlmResponse:
+            self.sent.append(request)
+            if len(self.sent) > 1:
+                raise RuntimeError("provider said secret-detail")
+            return first
+
+    client = Failing()
+    runtime = world.runtime(client, writer)
+    runtime.send(world.session, "go")
+
+    with caplog.at_level(logging.WARNING):
+        outcome = runtime.complete_tool(world.session, writer.capabilities[0], "the doc")
+
+    assert outcome is CompleteOutcome.OK
+    assert world.results_for("c1") == ["the doc"]
+    assert len(client.sent) == 2
+    assert "RuntimeError" in caplog.text
+    assert "secret-detail" not in caplog.text

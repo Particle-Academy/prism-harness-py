@@ -17,7 +17,6 @@ __all__ = [
     "RunFallbackSkipped",
     "RunFellBack",
     "RunFinished",
-    "RunResumed",
     "RunStarted",
     "ToolApprovalAsked",
     "ToolApproved",
@@ -139,24 +138,6 @@ class RunAwaitingTool:
 
 
 @dataclass(frozen=True)
-class RunResumed:
-    """The turn a run held on pending tools continues (G-391.6 A): every held
-    call settled, and the turn resumes as a NEW run, whose own ``run.started``
-    follows. ``run_id`` is the run that went pending."""
-
-    type: str = field(default="run.resumed", init=False)
-    session_key: str = ""
-    run_id: str = ""
-    parent_run_id: str | None = None
-    root_run_id: str = ""
-    mode: str = ""
-    provider: str = ""
-    model: str = ""
-    at: str = ""
-    harness_agent: str | None = None
-
-
-@dataclass(frozen=True)
 class PlanUpdated:
     """A plan was written (G-360): drafted, decided, settled, answered, resumed,
     cancelled or swept, inside a run or outside one.
@@ -269,7 +250,6 @@ HarnessEvent = (
     | RunFellBack
     | RunFallbackSkipped
     | RunAwaitingTool
-    | RunResumed
 )
 HarnessListener = Callable[[HarnessEvent], None]
 

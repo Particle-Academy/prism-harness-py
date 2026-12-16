@@ -36,6 +36,9 @@ class ErrorCode(str, Enum):
     AGENT_SPEND_CEILING_EXCEEDED = "agent_spend_ceiling_exceeded"
     #: A call under a cost cap reported no cost, so the cap cannot be enforced.
     BUDGET_UNPRICED = "budget_unpriced"
+    #: The session's turn waits on a tool that outlasts it (G-391.6 A): no new
+    #: message, resume or decision until each call completes or expires.
+    AWAITING_TOOL = "awaiting_tool"
     #: A failed model step is terminal and cannot authorize tool execution.
     MODEL_STEP_FAILED = "model_step_failed"
     #: A stored payload could not be mapped back into a value object.
@@ -163,6 +166,15 @@ class HarnessError(Exception):
             ErrorCode.TOOL_NOT_AVAILABLE,
             f"The tool [{name}] is not available to this session "
             f"(has: {', '.join(available) or 'none'}).",
+        )
+
+    @classmethod
+    def awaiting_tool(cls) -> HarnessError:
+        """A request on a session whose turn waits on a tool that outlasts it."""
+        return cls(
+            ErrorCode.AWAITING_TOOL,
+            "This run may not proceed (awaiting_tool): a tool of this session's turn is still "
+            "running; complete it or let its deadline pass first.",
         )
 
     @classmethod

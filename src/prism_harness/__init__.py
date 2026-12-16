@@ -14,6 +14,7 @@ from prism_harness.events import (
     HarnessEvent,
     HarnessEvents,
     HarnessListener,
+    RunAwaitingTool,
     RunFailed,
     RunFallbackSkipped,
     RunFellBack,
@@ -28,6 +29,7 @@ from prism_harness.events import (
 from prism_harness.fallback import FallbackBinding, LimitWindows, ProviderUnavailable, RateLimit
 from prism_harness.harness import AgentHarness, AgentHarnessConfig, PendingSession, PrismHarness
 from prism_harness.modes import AgentMode, ModeRegistry
+from prism_harness.pending_tools import CompleteOutcome, PendingTool, pending_tool
 from prism_harness.plans import (
     AdvanceOutcome,
     PlanBudgetExhausted,
@@ -140,6 +142,7 @@ __all__ = [
     "AuthorizedTool",
     "CallPolicy",
     "ChildBinding",
+    "CompleteOutcome",
     "DoctorFinding",
     "DoctorReport",
     "Durability",
@@ -166,6 +169,7 @@ __all__ = [
     "ParticipantRef",
     "PendingApproval",
     "PendingSession",
+    "PendingTool",
     "PlanBudgetExhausted",
     "PlanBudgetInvalid",
     "PlanHandle",
@@ -179,6 +183,7 @@ __all__ = [
     "ProviderUnavailable",
     "RateLimit",
     "RegistrationCollision",
+    "RunAwaitingTool",
     "RunBudget",
     "RunContext",
     "RunFailed",
@@ -232,6 +237,7 @@ __all__ = [
     "is_person_only_tool",
     "is_well_formed_tool_name",
     "normalise_tool_name",
+    "pending_tool",
     "record_approval",
     "schema_name",
     "schema_problems",

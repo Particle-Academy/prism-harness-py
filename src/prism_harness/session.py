@@ -15,6 +15,8 @@ from typing import Any, TypeVar
 from prism_harness.address import ParticipantRef, SessionAddress
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
 from prism_harness.errors import HarnessError
+from prism_harness.pending_tools import RECORD_SUFFIX
+from prism_harness.pending_tools import view as pending_view
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
 from prism_harness.thread import Thread
@@ -1059,6 +1061,37 @@ class Session:
 
     def fail_run(self, run_id: str, failure: str) -> Session:
         return self._finish_run(run_id, "failed", {"failure": failure})
+
+    def await_tool(self, run_id: str, tool_calls: Sequence[str] = ()) -> Session:
+        """The run parked on tools that outlast its turn (G-391.6 A): status
+        ``awaiting_tool``. Not ``running``, so no reaper takes it for a dead
+        run."""
+        return self._finish_run(
+            run_id,
+            "awaiting_tool",
+            {"finish_reason": "awaiting_tool", "tool_calls": list(tool_calls)},
+        )
+
+    # -- tools that outlast their turn (G-391.6 A) ----------------------------
+
+    def pending_tools(self) -> list[dict[str, Any]]:
+        """The calls this session's turn is waiting on: ``tool_call_id``,
+        ``tool_name``, ``deadline_at``, ``handle``, ``status``. Never a
+        capability and never its hash."""
+        return pending_view(self.pending_tool_record())
+
+    def pending_tool_record(self) -> dict[str, Any] | None:
+        """Internal: the durable record at ``<sessionKey>:pending-tools``."""
+        record = self._durable.get(self.key() + RECORD_SUFFIX)
+        return record if isinstance(record, dict) and record else None
+
+    def put_pending_tool_record(self, record: dict[str, Any] | None) -> None:
+        """Internal: write (or, with None, remove) the pending-tool record."""
+        self._assert_writable()
+        if record is None:
+            self._durable.forget(self.key() + RECORD_SUFFIX)
+        else:
+            self._durable.put(self.key() + RECORD_SUFFIX, record)
 
     def lock(
         self,

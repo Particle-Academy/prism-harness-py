@@ -6,6 +6,7 @@ import functools
 import json
 import logging
 import math
+import time
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
@@ -19,6 +20,7 @@ from prism_harness.errors import HarnessError
 from prism_harness.events import (
     HarnessEvent,
     HarnessEvents,
+    RunAwaitingTool,
     RunFailed,
     RunFinished,
     RunStarted,
@@ -40,6 +42,21 @@ from prism_harness.fallback import (
     narrowed,
 )
 from prism_harness.modes import AgentMode, ModeRegistry
+from prism_harness.pending_tools import (
+    EXPIRED_TEXT,
+    MARKER,
+    NOT_HERE,
+    NOT_STARTED,
+    CompleteOutcome,
+    PendingTool,
+    call_for,
+    calls_of,
+    deadline_of,
+    mint,
+    refusal_of,
+    well_formed,
+)
+from prism_harness.pending_tools import view as pending_view
 from prism_harness.plans import budget as plan_budget
 from prism_harness.plans.refusal import PlanRefused
 from prism_harness.plans.service import Plans
@@ -230,6 +247,10 @@ class AgentResponse:
     #: cancelled. What a model is told about a stop is chosen from this code,
     #: never from ``stopped_because`` (G-387).
     stopped_code: str | None = None
+    #: Set when the run parked on tools that outlast its turn (G-391.6 A):
+    #: ``tool_call_id``, ``tool_name``, ``deadline_at``, ``handle`` of each
+    #: call it waits on. Never a capability or its hash.
+    awaiting_tool: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -354,6 +375,7 @@ class AgentRuntime:
         plans: Plans | Mapping[str, Any] | None = None,
         limit_windows: LimitWindows | None = None,
         fallback_timer: FallbackTimer | None = None,
+        pending_clock: Callable[[], int] | None = None,
     ) -> None:
         if narrow_requested_tools is not None and not isinstance(narrow_requested_tools, bool):
             raise TypeError("narrow_requested_tools must be a boolean")
@@ -393,6 +415,9 @@ class AgentRuntime:
         # wait between attempts goes through. Both injectable.
         self._windows = limit_windows if limit_windows is not None else LimitWindows()
         self._timer = fallback_timer if fallback_timer is not None else default_timer()
+        # The clock pending tool deadlines are read from (G-391.6 A), unix
+        # seconds. Injectable so a test moves it deterministically.
+        self._pending_clock = pending_clock
 
     @property
     def limit_windows(self) -> LimitWindows:
@@ -440,6 +465,7 @@ class AgentRuntime:
             reason,
             options.get("lock_ttl", _RESOLUTION_LOCK_SECONDS),
             options.get("lock_wait", _RESOLUTION_WAIT_SECONDS),
+            self._pending_now(),
         )
         self._plans.decided(session)
 
@@ -714,13 +740,16 @@ class AgentRuntime:
         context: RunContext | None = None,
         additional_content: Sequence[object] = (),
         schema: dict[str, Any] | None = None,
+        resume_scope: Sequence[str] | None = None,
     ) -> AgentResponse:
         # A turn is never a runner start's OWN run, even one entered from
         # inside one (a hook or a host callback sending on a session): every
         # reader in it keeps the provisional rule until its own start, if it
         # is one, commits (G-387 round 11).
         with outside_any_start():
-            return self._run_turn(session, prompt, tool_names, context, additional_content, schema)
+            return self._run_turn(
+                session, prompt, tool_names, context, additional_content, schema, resume_scope
+            )
 
     def _run_turn(
         self,
@@ -730,10 +759,22 @@ class AgentRuntime:
         context: RunContext | None,
         additional_content: Sequence[object],
         schema: dict[str, Any] | None,
+        resume_scope: Sequence[str] | None = None,
     ) -> AgentResponse:
         # Refused before a run exists: a bad attachment is a mistake in the call,
         # and it should not cost a run, events or budget.
         attachments = admit_attachments(prompt, additional_content)
+        # A turn waiting on a tool that outlasts it takes no new message, no
+        # resume and no runner start (G-391.6 A): refused before any run row.
+        # Calls past their deadline settle as expired first; once none is
+        # pending the held step is recorded and this turn proceeds.
+        entry = self._settings(session)
+        _settle_at_entry(
+            session,
+            self._pending_now(),
+            entry.get("lock_ttl", _RESOLUTION_LOCK_SECONDS),
+            entry.get("lock_wait", _RESOLUTION_WAIT_SECONDS),
+        )
         kind = self._trees.context_kind(context)
         # A runner start names the child's mode on its context: the session's
         # mode is written only once the start is committed (G-387 start gate).
@@ -897,6 +938,10 @@ class AgentRuntime:
                 offered = self._offer(session, mode, tool_names)[0]
             stored = thread.rows()
             scope = approval_tool_scope(stored)
+            if scope is None and resume_scope is not None:
+                # The turn a settled pending tool resumes offers no tool the
+                # run that went pending was not offered (G-391.6 A).
+                scope = (list(resume_scope), False)
             # The run's step allowance (G-387), from facts the harness wrote
             # itself: what the parked run this turn resumes had used (its own
             # row's count, children included), a child's saved ceiling, the
@@ -1805,13 +1850,19 @@ class AgentRuntime:
             else:
                 allowed = set()
 
-            for call in calls:
+            # The tools that outlast this turn (G-391.6 A): only a call run
+            # here, inside the model step, may go pending.
+            opened: list[dict[str, Any]] = []
+            opener = functools.partial(self._open_pending, session, run_id, opened)
+            indexes: list[int] = []
+            for index, call in enumerate(calls):
                 if call in gated:
                     continue
 
                 if call.id not in unusable and id(call) not in allowed:
                     continue  # replaced before it started: its outcome stands
 
+                indexes.append(index)
                 if call.id in unusable:
                     results.append(
                         tool_result_entry(
@@ -1836,7 +1887,26 @@ class AgentRuntime:
                     self._tool_decision(ToolAutoAllowed, session, run_id, call, declared, "policy")
 
                 called.append(call.name)
-                results.append(self._invoke(offered, call))
+                results.append(self._invoke(offered, call, opener))
+
+            if opened:
+                # The step is HELD, not written: its results wait for the
+                # calls that outlast the turn, and the run parks.
+                return self._hold(
+                    session,
+                    run,
+                    run_id,
+                    step_position,
+                    results,
+                    indexes,
+                    opened,
+                    offered,
+                    requests,
+                    gated,
+                    called,
+                    text,
+                    schema,
+                )
 
             if results:
                 _record_in_run(
@@ -2521,7 +2591,14 @@ class AgentRuntime:
             raise
 
     @staticmethod
-    def _invoke(offered: Sequence[HarnessTool], call: ToolCallInput) -> dict[str, Any]:
+    def _invoke(
+        offered: Sequence[HarnessTool],
+        call: ToolCallInput,
+        opener: Callable[[ToolCallInput, PendingTool], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Run one call. ``opener`` is given only inside a model step: a tool
+        that returns :func:`~prism_harness.pending_tools.pending_tool` anywhere
+        else is refused with a fixed text, and its ``start`` never runs."""
         tool = next((candidate for candidate in offered if candidate.name == call.name), None)
 
         if tool is None:
@@ -2529,13 +2606,18 @@ class AgentRuntime:
                 call.name, [candidate.name for candidate in offered]
             )
 
+        pending: PendingTool | None = None
         try:
             result = tool.handle(dict(call.arguments))
-            # Written down inside the same guard: a result that cannot be
-            # recorded is the tool's failure too. Escaping here would leave
-            # every call resolved before it unrecorded, to run again on the
-            # next resume.
-            text = result if isinstance(result, str) else json.dumps(result)
+            if isinstance(result, PendingTool):
+                pending = result
+                text = ""
+            else:
+                # Written down inside the same guard: a result that cannot be
+                # recorded is the tool's failure too. Escaping here would leave
+                # every call resolved before it unrecorded, to run again on the
+                # next resume.
+                text = result if isinstance(result, str) else json.dumps(result)
         except HarnessError as error:
             # A refused call propagates. A refusal fed back to the model reads
             # as a retryable failure, which is the opposite of a guard.
@@ -2548,7 +2630,288 @@ class AgentRuntime:
             # recover, and losing the whole turn to one bad call is worse.
             return tool_result_entry(call, f"The tool failed: {_text_of(error)}")
 
+        if pending is not None:
+            return tool_result_entry(call, NOT_HERE) if opener is None else opener(call, pending)
         return tool_result_entry(call, text)
+
+    # -- tools that outlast their turn (G-391.6 A) -------------------------------
+
+    def _pending_now(self) -> int:
+        return int(self._pending_clock()) if self._pending_clock is not None else int(time.time())
+
+    def _locks(self, session: Session, wait: float | None = None) -> tuple[float, float]:
+        options = self._settings(session)
+        return (
+            options.get("lock_ttl", _RESOLUTION_LOCK_SECONDS),
+            options.get("lock_wait", _RESOLUTION_WAIT_SECONDS) if wait is None else wait,
+        )
+
+    def _open_pending(
+        self,
+        session: Session,
+        run_id: str,
+        opened: list[dict[str, Any]],
+        call: ToolCallInput,
+        pending: PendingTool,
+    ) -> dict[str, Any]:
+        """A call of run ``run_id`` returned a pending value: record it
+        DURABLY, then start it with a fresh capability, once. The capability
+        lives only in this frame and ``start``'s argument; the record keeps
+        its hash. Returns the call's marked result (the nonce only)."""
+        refusal = refusal_of(pending)
+        if refusal is not None:
+            return tool_result_entry(call, refusal)
+        deadline = pending.deadline_seconds
+        assert isinstance(deadline, int)
+        nonce, capability, hashed = mint()
+        entry: dict[str, Any] = {
+            "id": nonce,
+            "hash": hashed,
+            "tool_call_id": None,
+            "tool_name": call.name,
+            "deadline_at": self._pending_now() + deadline,
+            "handle": pending.handle,
+            "status": "starting",
+            "output": None,
+        }
+
+        def write(live: Session) -> bool:
+            record = live.pending_tool_record()
+            if record is not None and record.get("run_id") != run_id:
+                if record.get("held"):
+                    return False
+                record = None  # a run that died before holding its step
+            record = record or {"run_id": run_id, "held": [], "calls": []}
+            record["calls"] = [*calls_of(record), dict(entry)]
+            live.put_pending_tool_record(record)
+            return True
+
+        # DURABLE BEFORE THE JOB STARTS.
+        if not session.lock(write, *self._locks(session)):
+            return tool_result_entry(call, NOT_HERE)
+        try:
+            pending.start(capability)
+        except Exception:  # noqa: BLE001 - its text is never read: it may carry the capability
+            _quietly(functools.partial(_forget_pending, session, nonce, *self._locks(session)))
+            return tool_result_entry(call, NOT_STARTED)
+        finally:
+            capability = ""
+        opened.append(entry)
+        return tool_result_entry(call, MARKER + nonce)
+
+    def _hold(
+        self,
+        session: Session,
+        run: RunContext,
+        run_id: str,
+        position: int,
+        results: list[dict[str, Any]],
+        indexes: list[int],
+        opened: list[dict[str, Any]],
+        offered: Sequence[HarnessTool],
+        requests: list[dict[str, Any]],
+        gated: list[ToolCallInput],
+        called: list[str],
+        text: str,
+        schema: dict[str, Any] | None,
+    ) -> AgentResponse:
+        """Park the run on the step's pending calls (G-391.6 A): the step's
+        results, marked where a call is pending, are HELD in the record
+        rather than written; the claimed tasks are held; the run's status is
+        ``awaiting_tool``; ``run.awaiting_tool`` is emitted, never
+        ``run.finished``."""
+        by_nonce = {entry["id"]: entry for entry in opened}
+        marked = [
+            (str(result["result"])[len(MARKER) :], str(result["tool_call_id"]))
+            for result in results
+            if isinstance(result.get("result"), str)
+            and result["result"].startswith(MARKER)
+            and result["result"][len(MARKER) :] in by_nonce
+        ]
+
+        def change(live: Session) -> list[dict[str, Any]]:
+            record = live.pending_tool_record()
+            if record is None or record.get("run_id") != run_id:
+                record = {"run_id": run_id, "held": [], "calls": []}
+            calls = calls_of(record)
+            stored = {call.get("id"): call for call in calls}
+            held: list[dict[str, Any]] = []
+            for nonce, call_id in marked:
+                found = stored.get(nonce)
+                if found is None:
+                    # Its entry was dropped meanwhile: written again from what
+                    # this run recorded (the hash only).
+                    found = dict(by_nonce[nonce])
+                    calls.append(found)
+                found["tool_call_id"] = call_id
+                if found.get("status") == "starting":
+                    found["status"] = "pending"
+                held.append(dict(found))
+            record.update(
+                {
+                    "calls": calls,
+                    "held": [answering_step(tool_result_row(results), position)],
+                    "step_position": position,
+                    "call_indexes": list(indexes),
+                    "asks": bool(requests),
+                    "child": run.parent_run_id is not None,
+                    "tool_names": [tool.name for tool in offered],
+                }
+            )
+            live.put_pending_tool_record(record)
+            return held
+
+        held = session.lock(change, *self._locks(session))
+        deadlines = [deadline_of(call) for call in held] or [self._pending_now()]
+        call_ids = [str(call.get("tool_call_id")) for call in held]
+        # The session's claimed tasks wait with the turn: never reclaimed or
+        # lease-expired while their tool runs outside it.
+        session.tasks().hold_claimed(run_id, call_ids[0] if call_ids else None, max(deadlines))
+        session.await_tool(run_id, called)
+        self._plans.after_turn(session)
+        self._settle_child(session, run_id)
+        self._trees.finished(session, run_id)
+        self._emit(
+            RunAwaitingTool(
+                session_key=session.key(),
+                run_id=run_id,
+                parent_run_id=run.parent_run_id,
+                root_run_id=run.root_run_id,
+                tool_call_ids=tuple(call_ids),
+                deadline_at=min(deadlines),
+                at=_now(),
+                harness_agent=session.agent,
+            )
+        )
+        still = set(pending_approval_ids(session.thread().rows()))
+        parked = AgentResponse(
+            run_id=run_id,
+            text=text,
+            steps=run.ledger.steps,
+            tool_calls=called,
+            finish_reason="awaiting_tool",
+            pending_approvals=[
+                PendingApproval(
+                    id=request["approval_id"],
+                    tool=call.name,
+                    arguments=dict(call.arguments),
+                    tool_call_id=call.id,
+                )
+                for call, request in zip(gated, requests, strict=True)
+                if request["approval_id"] in still
+            ],
+            awaiting_tool=[
+                {key: view[key] for key in ("tool_call_id", "tool_name", "deadline_at", "handle")}
+                for view in pending_view({"calls": held})
+            ],
+        )
+        return parked if schema is None else _structured(parked, None)
+
+    def complete_tool(self, session: Session, capability: str, output: object) -> CompleteOutcome:
+        """Complete a tool that outlasted its turn, with the capability its
+        ``start`` was handed and the job's output (a string, or anything
+        JSON-encodable).
+
+        ``unknown`` for a malformed, forged, guessed or another session's
+        capability (nothing is written); ``already_done`` for a call settled
+        before; ``expired`` when its deadline had passed (its result is then
+        the deadline error); ``ok`` otherwise. Once every pending call of the
+        step is settled the step is recorded, the held tasks return to their
+        worker, and the turn resumes as an empty-prompt send (unless the step
+        also asks a person, or the run is a subagent child's). A resume that
+        fails is reported by class and swallowed: the result stays recorded.
+
+        Who may complete is the application's decision: the capability is the
+        only proof this package asks for."""
+        if not well_formed(capability):
+            return CompleteOutcome.UNKNOWN
+        if isinstance(output, PendingTool):
+            raise TypeError("A pending tool's output cannot itself be pending.")
+        text = output if isinstance(output, str) else json.dumps(output)
+        now = self._pending_now()
+
+        def change(live: Session) -> tuple[CompleteOutcome, dict[str, Any] | None]:
+            record = live.pending_tool_record()
+            index = call_for(record, capability) if record is not None else None
+            if record is None or index is None:
+                return CompleteOutcome.UNKNOWN, None
+            calls = calls_of(record)
+            call = calls[index]
+            status = call.get("status")
+            if status in ("done", "expired"):
+                return CompleteOutcome.ALREADY_DONE, None
+            if status != "pending":
+                return CompleteOutcome.UNKNOWN, None
+            if deadline_of(call) <= now:
+                call["status"], call["output"] = "expired", EXPIRED_TEXT
+                outcome = CompleteOutcome.EXPIRED
+            else:
+                call["status"], call["output"] = "done", text
+                outcome = CompleteOutcome.OK
+            _expire_overdue(record, now)
+            return outcome, _settle_or_keep(live, record)
+
+        outcome, settled = session.lock(
+            change, *self._locks(session, self._completion_wait(session))
+        )
+        if settled is not None:
+            self._resume(session, settled)
+        return outcome
+
+    def expire_pending_tools(self, session: Session) -> int:
+        """Settle every pending call whose deadline has passed with the
+        deadline error, and resume the turn once none is left. How many it
+        settled."""
+        now = self._pending_now()
+
+        def change(live: Session) -> tuple[int, dict[str, Any] | None]:
+            record = live.pending_tool_record()
+            if record is None or not record.get("held"):
+                return 0, None
+            count = _expire_overdue(record, now)
+            return count, _settle_or_keep(live, record)
+
+        count, settled = session.lock(change, *self._locks(session, self._completion_wait(session)))
+        if settled is not None:
+            self._resume(session, settled)
+        return count
+
+    def pending_tools(self, session: Session) -> list[dict[str, Any]]:
+        """The calls this session's turn is waiting on. Never a capability
+        and never its hash."""
+        return session.pending_tools()
+
+    def _completion_wait(self, session: Session) -> float:
+        value = self._settings(session).get("lock_wait", 0)
+        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+    def _resume(self, session: Session, settled: Mapping[str, Any]) -> None:
+        """The turn continues as exactly an empty-prompt send, unless the
+        held step asks a person, the run is a subagent child's (its parent
+        decides), or the session's run is no longer that run awaiting tools."""
+        if settled.get("asks") or settled.get("child"):
+            return
+        session._cached_state = None
+        current = session.run()
+        if (
+            current is None
+            or current.get("id") != settled.get("run_id")
+            or current.get("status") != "awaiting_tool"
+        ):
+            return
+        names = settled.get("tool_names")
+        try:
+            self._turn(
+                session,
+                "",
+                resume_scope=[name for name in names if isinstance(name, str)]
+                if isinstance(names, list)
+                else None,
+            )
+        except Exception as failure:  # noqa: BLE001 - reported; the result stays recorded
+            logging.getLogger(__name__).warning(
+                "A turn resumed after its pending tools settled failed: %s.", class_label(failure)
+            )
 
     @staticmethod
     def _assert_document(schema: dict[str, Any], response: LlmResponse) -> None:
@@ -2642,6 +3005,113 @@ _Unresolved = tuple[
     bool,
     list[int],
 ]
+
+
+def _expire_overdue(record: dict[str, Any], now: int) -> int:
+    """Settle every pending call of ``record`` past its deadline as expired."""
+    count = 0
+    for call in calls_of(record):
+        if call.get("status") == "pending" and deadline_of(call) <= now:
+            call["status"], call["output"] = "expired", EXPIRED_TEXT
+            count += 1
+    return count
+
+
+def _settle_or_keep(live: Session, record: dict[str, Any]) -> dict[str, Any] | None:
+    """Under the session lock: record the held step when no call is pending
+    any more (returning the record), else save the record (None)."""
+    if not record.get("held") or any(
+        call.get("status") in ("pending", "starting") for call in calls_of(record)
+    ):
+        live.put_pending_tool_record(record)
+        return None
+    _record_held(live, record)
+    return record
+
+
+def _record_held(live: Session, record: Mapping[str, Any]) -> None:
+    """Write the held step's results, each marked one replaced by its call's
+    output, attributed to the run that went pending; return its tasks to
+    their worker; remove the record. A result whose call has an outcome
+    already (a row a host wrote meanwhile) is not written again."""
+    outputs = {
+        call.get("id"): call.get("output")
+        for call in calls_of(record)
+        if isinstance(call.get("id"), str)
+    }
+    run_id = str(record.get("run_id"))
+    position = record.get("step_position")
+    indexes = record.get("call_indexes")
+    rows = record.get("held")
+    held = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+    entries: list[dict[str, Any]] = []
+    for result in held.get("tool_results", []) if isinstance(held, dict) else []:
+        if not isinstance(result, dict):
+            continue
+        value = result.get("result")
+        if isinstance(value, str) and value.startswith(MARKER):
+            output = outputs.get(value[len(MARKER) :])
+            result = {**result, "result": output if isinstance(output, str) else EXPIRED_TEXT}
+        entries.append(result)
+    by_index = (
+        list(zip(indexes, entries, strict=False))
+        if isinstance(indexes, list) and len(indexes) == len(entries)
+        else list(enumerate(entries))
+    )
+
+    def rows_for(stored: list[dict[str, Any]], positions: list[int]) -> list[dict[str, Any]] | None:
+        if not isinstance(position, int):
+            return None
+        at = _at_position(stored, positions, position)
+        if at is None:
+            return None
+        done = set(call_results(step_calls(stored[at]), owned_rows(stored, at)))
+        keep = [entry for index, entry in by_index if index not in done]
+        return [answering_step(tool_result_row(keep), position)] if keep else None
+
+    _record_in_run(live.thread(), [], run_id, rows_for)
+    live.tasks().release_held(run_id)
+    live.put_pending_tool_record(None)
+
+
+def _forget_pending(session: Session, nonce: str, ttl: float, wait: float) -> None:
+    """Drop the entry of a call whose start raised."""
+
+    def change(live: Session) -> None:
+        record = live.pending_tool_record()
+        if record is None:
+            return
+        record["calls"] = [call for call in calls_of(record) if call.get("id") != nonce]
+        live.put_pending_tool_record(
+            None if not record["calls"] and not record.get("held") else record
+        )
+
+    session.lock(change, ttl, wait)
+
+
+def _settle_at_entry(session: Session, now: int, ttl: float, wait: float) -> None:
+    """Before a new message, a resume or a decision (G-391.6 A), under the
+    session lock: a record whose run never held its step is dropped; calls
+    past their deadline expire; any still pending refuses the request
+    (``awaiting_tool``); once none is, the held step is recorded WITHOUT a
+    resume, and the request proceeds."""
+    if session.pending_tool_record() is None:
+        return
+
+    def change(live: Session) -> None:
+        record = live.pending_tool_record()
+        if record is None:
+            return
+        if not record.get("held"):
+            live.put_pending_tool_record(None)
+            return
+        _expire_overdue(record, now)
+        if any(call.get("status") == "pending" for call in calls_of(record)):
+            live.put_pending_tool_record(record)
+            raise HarnessError.awaiting_tool()
+        _record_held(live, record)
+
+    session.lock(change, ttl, wait)
 
 
 def _dicts_of(value: object) -> list[dict[str, Any]]:
@@ -2821,6 +3291,7 @@ def _structured(response: AgentResponse, document: Any) -> StructuredAgentRespon
         pending_approvals=response.pending_approvals,
         stopped_because=response.stopped_because,
         stopped_code=response.stopped_code,
+        awaiting_tool=response.awaiting_tool,
         structured=document,
     )
 
@@ -2879,6 +3350,7 @@ def _record_decision(
     reason: str | None,
     ttl_seconds: float,
     wait_seconds: float,
+    now: int | None = None,
 ) -> None:
     """The pending check and the write, together under the session lock.
 
@@ -2940,6 +3412,8 @@ def _record_decision(
     own = (_RESOLVING.get() or {}).get(session.key())
     if own is not None:
         ttl_seconds, wait_seconds = own
+    # No decision while the turn waits on a tool that outlasts it (G-391.6 A).
+    _settle_at_entry(session, int(time.time()) if now is None else now, ttl_seconds, wait_seconds)
     # A decision is never a runner start's own run: it reads the child's
     # records by the provisional rule, even from inside one (G-387 round 11).
     with outside_any_start():
