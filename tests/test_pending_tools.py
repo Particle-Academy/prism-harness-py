@@ -1078,7 +1078,6 @@ def test_f2_a_system_exit_from_start_keeps_its_exit_code() -> None:
     assert raised.value.code == 3
 
 
-
 def test_r1_the_resume_record_is_the_harness_shape() -> None:
     world = World("capped")
     writer = Writer()

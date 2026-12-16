@@ -894,7 +894,6 @@ def test_f10_windows_are_keyed_by_the_providers_base_url_too() -> None:
     assert [event.reason for event in skipped] == ["limit_exhausted"]
 
 
-
 def _pairing(messages: list[dict[str, Any]], call_id: str) -> tuple[object, object]:
     """The call's result id (its call_id on OpenAI's wire) on the
     function_call, and the one on its function_call_output."""

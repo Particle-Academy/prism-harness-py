@@ -166,28 +166,17 @@ def call_for(record: Mapping[str, Any], capability: str) -> int | None:
     return found
 
 
-def was_cancelled(record: Mapping[str, Any], capability: str) -> bool:
-    """Whether ``capability`` was one of a cancelled run's calls (F3): its
-    hash kept, beside no call, only so a late completion reads
-    ``already_done``. Compared in constant time against every kept hash."""
-    wanted = digest(capability)
-    kept = record.get("cancelled")
-    found = False
-    for stored in kept if isinstance(kept, list) else []:
-        if not isinstance(stored, str) or len(stored) != 64:
-            stored = "0" * 64
-        found = hmac.compare_digest(stored, wanted) or found
-    return found
-
-
 def calls_of(record: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     calls = record.get("calls") if record is not None else None
     return [call for call in calls if isinstance(call, dict)] if isinstance(calls, list) else []
 
 
 def view(record: Mapping[str, Any] | None) -> list[dict[str, Any]]:
-    """What a host may read: never a hash, never a capability."""
+    """What a host may read: never a hash, never a capability. Nothing for
+    the record a cancelled run leaves (its hashes only, R2)."""
     out: list[dict[str, Any]] = []
+    if record is not None and record.get("cancelled") is True:
+        return out
     for call in calls_of(record):
         call_id, name = call.get("tool_call_id"), call.get("tool_name")
         deadline, handle, status = call.get("deadline_at"), call.get("handle"), call.get("status")

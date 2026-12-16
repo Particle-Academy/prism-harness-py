@@ -33,6 +33,7 @@ from prism_harness.events import (
 from prism_harness.failures import class_label, failure_of, harness_code
 from prism_harness.fallback import (
     ANSWERED_BY,
+    MAX_BACKOFF_MS,
     FallbackBinding,
     FallbackPlan,
     FallbackTimer,
@@ -56,7 +57,6 @@ from prism_harness.pending_tools import (
     deadline_of,
     mint,
     refusal_of,
-    was_cancelled,
     well_formed,
 )
 from prism_harness.pending_tools import view as pending_view
@@ -441,7 +441,8 @@ class AgentRuntime:
     def fallback_backoff_ms(self, session: Session) -> int:
         """Milliseconds waited between two attempts of one step (G-391.6)."""
         value = self._settings(session).get("fallback_backoff_ms", 0)
-        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+        wait = value if isinstance(value, int) and not isinstance(value, bool) else 0
+        return min(MAX_BACKOFF_MS, max(0, wait))
 
     @property
     def plans(self) -> Plans:
@@ -1048,6 +1049,16 @@ class AgentRuntime:
             # Narrowed ONCE, and recorded beside the membership: the loop's
             # step gate, the paused row, a runner start's gate and a child's
             # tree hold all read this and nothing else.
+            if resume is not None:
+                # Never more than the run that went pending had left (R1).
+                allowed = {
+                    **allowed,
+                    "allowance": min(int(allowed["allowance"]), int(resume["steps_left"])),
+                }
+                if resume["cost_left"] is not None:
+                    run = replace(
+                        run, budget=replace(run.budget, max_cost_usd=float(resume["cost_left"]))
+                    )
             run = replace(
                 run, budget=replace(run.budget, max_steps=begin_steps + allowed["allowance"])
             )
@@ -2774,7 +2785,7 @@ class AgentRuntime:
             and result["result"][len(MARKER) :] in by_nonce
         ]
 
-        resume = self._resume_facts(run, run_id, offered)
+        resume = self._resume_facts(run, run_id)
 
         def change(live: Session) -> list[dict[str, Any]]:
             record = live.pending_tool_record()
@@ -2860,27 +2871,29 @@ class AgentRuntime:
         )
         return parked if schema is None else _structured(parked, None)
 
-    def _resume_facts(
-        self, run: RunContext, run_id: str, offered: Sequence[HarnessTool]
-    ) -> dict[str, Any] | None:
+    def _resume_facts(self, run: RunContext, run_id: str) -> dict[str, Any] | None:
         """What an automatic resume needs to continue this run as the SAME
-        run (F1): its effective offer, the steps it has used and what its
-        agent has spent. None when any part of the run's context cannot be
-        persisted faithfully: a context the host handed in (its ledger, cap,
-        allowance and fallback narrowing live in the host's object) or a run
-        with no recorded allowance. Such a turn is settled, never resumed
-        here: the host resumes it with its own context."""
+        run (R1): its actor, the steps and cost it has left (the offer is
+        the record's ``tool_names``), and, for this port's allowance, the
+        steps it used and its agent's spend. None when the run's context is
+        not the runtime's own (a host context, a child, a fallback
+        narrowing) or it has no recorded allowance: such a turn is settled
+        and the resume left to the host."""
         member = self._trees.member(run_id)
         at_park = self._at_park(run, run_id)
         if (
             member is None
             or member.get("context_kind") != "none"
+            or run.parent_run_id is not None
             or run.fallback is not None
             or at_park is None
         ):
             return None
+        cost = run.ledger.remaining_cost(run.budget)
         return {
-            "offer": [tool.name for tool in offered],
+            "actor": run.agent,
+            "steps_left": max(0, int(at_park["left_at_park"])),
+            "cost_left": cost,
             "steps_used": int(at_park["used_at_park"]),
             "agent_spend": (
                 {
@@ -2918,8 +2931,6 @@ class AgentRuntime:
         def change(live: Session) -> tuple[CompleteOutcome, dict[str, Any] | None]:
             record = live.pending_tool_record()
             index = call_for(record, capability) if record is not None else None
-            if record is not None and index is None and was_cancelled(record, capability):
-                return CompleteOutcome.ALREADY_DONE, None
             if record is None or index is None:
                 return CompleteOutcome.UNKNOWN, None
             calls = calls_of(record)
@@ -2974,7 +2985,6 @@ class AgentRuntime:
 
         This port has no general run cancel yet (G-285): this is the one
         state in which a run can be cancelled from outside its process."""
-        now = self._pending_now()
 
         def change(live: Session) -> bool:
             record = live.pending_tool_record()
@@ -2984,19 +2994,17 @@ class AgentRuntime:
                 if call.get("status") in ("pending", "starting"):
                     call["status"], call["output"] = "cancelled", CANCELLED_TEXT
             _record_held(live, record)
-            # Kept, with every call settled and no hash, so a late completion
-            # reads already_done rather than unknown.
+            # Only the hashes stay (R2), so a late completion reads
+            # already_done; the next request drops the record.
             live.put_pending_tool_record(
                 {
                     "run_id": run_id,
                     "held": [],
-                    "calls": [],
-                    "cancelled": [
-                        call.get("hash")
+                    "cancelled": True,
+                    "calls": [
+                        {"id": call.get("id"), "hash": call.get("hash"), "status": "cancelled"}
                         for call in calls_of(record)
-                        if isinstance(call.get("hash"), str)
                     ],
-                    "cancelled_at": now,
                 }
             )
             live.cancel_awaiting_run(run_id)
@@ -3017,7 +3025,7 @@ class AgentRuntime:
         """The turn continues as exactly an empty-prompt send, unless the
         held step asks a person, the run is a subagent child's (its parent
         decides), or the session's run is no longer that run awaiting tools."""
-        facts = _resume_facts_of(settled.get("resume"))
+        facts = _resume_facts_of(settled.get("resume"), settled.get("tool_names"), session.agent)
         if settled.get("asks") or settled.get("child") or facts is None:
             return
         session._cached_state = None
@@ -3129,23 +3137,51 @@ _Unresolved = tuple[
 ]
 
 
-def _resume_facts_of(value: object) -> dict[str, Any] | None:
-    """The stored resume facts, only in the exact shape the harness writes:
-    an offer of tool names, a whole non-negative steps-used count and the
-    agent's spend (or None). Anything else: no automatic resume (F1)."""
-    if not isinstance(value, Mapping) or set(value) != {"offer", "steps_used", "agent_spend"}:
-        return None
-    offer, used, spend = value["offer"], value["steps_used"], value["agent_spend"]
+def _resume_facts_of(value: object, tool_names: object, actor: str | None) -> dict[str, Any] | None:
+    """The stored resume facts (R1), read strictly: ``actor`` (this
+    session's agent, or None), ``steps_left`` (at least one), ``cost_left``
+    (None or more than zero), the record's ``tool_names`` as the offer, and
+    this port's optional ``steps_used`` / ``agent_spend``. Anything else, or
+    nothing left: no automatic resume."""
+    known = {"actor", "steps_left", "cost_left", "steps_used", "agent_spend"}
     if (
-        not isinstance(offer, list)
-        or not all(isinstance(name, str) for name in offer)
+        not isinstance(value, Mapping)
+        or not {"actor", "steps_left", "cost_left"} <= set(value)
+        or not set(value) <= known
+    ):
+        return None
+    left, cost, who = value["steps_left"], value["cost_left"], value["actor"]
+    used, spend = value.get("steps_used", 0), value.get("agent_spend")
+    if (
+        not isinstance(tool_names, list)
+        or not all(isinstance(name, str) for name in tool_names)
+        or isinstance(left, bool)
+        or not isinstance(left, int)
+        or left < 1
+        or (
+            cost is not None
+            and (
+                isinstance(cost, bool)
+                or not isinstance(cost, (int, float))
+                or not math.isfinite(cost)
+                or cost <= 0
+            )
+        )
+        or (who is not None and not isinstance(who, str))
+        or who != actor
         or isinstance(used, bool)
         or not isinstance(used, int)
         or used < 0
         or (spend is not None and not isinstance(spend, Mapping))
     ):
         return None
-    return {"offer": list(offer), "steps_used": used, "agent_spend": spend}
+    return {
+        "offer": list(tool_names),
+        "steps_left": left,
+        "cost_left": None if cost is None else float(cost),
+        "steps_used": used,
+        "agent_spend": spend,
+    }
 
 
 def _minted() -> tuple[str, list[str], str]:

@@ -10,7 +10,8 @@
   `run.fell_back` / `run.fallback_skipped` events. Only availability failures
   fall back; every attempt is a counted model step; a chain must be priced at
   start (`budget_unpriced`); a binding is never sent another binding's own
-  content, with or without a chain.
+  content, with or without a chain, while every call keeps its `call_id`
+  pairing; the wait between attempts is at most 5000 ms.
 - Tools that outlast their turn (G-391.6 A): `pending_tool()`,
   `AgentRuntime.complete_tool()`, `expire_pending_tools()`,
   `cancel_awaiting_tool()`, `pending_tools()`, the `awaiting_tool` run status

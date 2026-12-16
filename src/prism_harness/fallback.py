@@ -31,6 +31,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 __all__ = [
     "ANSWERED_BY",
     "CONNECTION",
+    "MAX_BACKOFF_MS",
     "MAX_BINDINGS",
     "OVERLOADED",
     "RATE_LIMITED",
@@ -57,6 +58,8 @@ RATE_LIMITED = "rate_limited"
 OVERLOADED = "overloaded"
 SERVER_ERROR = "server_error"
 CONNECTION = "connection"
+#: The longest wait between two attempts of one step, in milliseconds.
+MAX_BACKOFF_MS = 5000
 #: G-391.5's liveness verdict. Reserved: nothing in this package produces it.
 STALLED = "stalled"
 
@@ -504,14 +507,16 @@ def _belongs(
 
 
 def _stripped(message: Mapping[str, Any]) -> dict[str, Any]:
-    """A request copy: same text, same calls (ids, names, arguments; the
-    provider's result ids and reasoning dropped, F7), same approval requests,
-    the harness's own additional_content only, no provider options."""
+    """A request copy: same text, same calls (ids, names, arguments and the
+    provider's result ids, which pair a call with its output on the wire, as
+    OpenAI's call_id; never dropped), reasoning dropped, same approval
+    requests, the harness's own additional_content only, no provider
+    options."""
     copy = dict(message)
     calls = message.get("tool_calls")
     if isinstance(calls, list):
         copy["tool_calls"] = [
-            {**call, "result_id": None, "reasoning_id": None, "reasoning_summary": None}
+            {**call, "reasoning_id": None, "reasoning_summary": None}
             if isinstance(call, Mapping)
             else call
             for call in calls
@@ -535,41 +540,16 @@ def for_binding(
 
     An assistant step goes unchanged to the binding that answered it (its
     ``harness_answered_by``), or, with no mark, to the run's PRIMARY; every
-    other binding gets a stripped copy, and the results answering that step's
-    calls lose the provider's result ids (F7). Copies are request-only: the
-    thread keeps the original. Approval requests are never dropped."""
-    foreign: set[object] = set()
-    out: list[dict[str, Any]] = []
-    for message in messages:
-        if message.get("type") == "assistant" and not _belongs(message, target, primary):
-            calls = message.get("tool_calls")
-            if isinstance(calls, list):
-                foreign.update(
-                    call.get("id")
-                    for call in calls
-                    if isinstance(call, Mapping) and isinstance(call.get("id"), str)
-                )
-            out.append(_stripped(message))
-        elif message.get("type") == "tool_result" and foreign:
-            out.append(_without_result_ids(message, foreign))
-        else:
-            out.append(message)
-    return out
-
-
-def _without_result_ids(message: Mapping[str, Any], calls: set[object]) -> dict[str, Any]:
-    results = message.get("tool_results")
-    if not isinstance(results, list):
-        return dict(message)
-    return {
-        **message,
-        "tool_results": [
-            {**entry, "tool_call_result_id": None}
-            if isinstance(entry, Mapping) and entry.get("tool_call_id") in calls
-            else entry
-            for entry in results
-        ],
-    }
+    other binding gets a stripped copy. Results are never changed: a call's
+    result id and its output's are the pairing the provider reads. Copies
+    are request-only: the thread keeps the original. Approval requests are
+    never dropped."""
+    return [
+        _stripped(message)
+        if message.get("type") == "assistant" and not _belongs(message, target, primary)
+        else message
+        for message in messages
+    ]
 
 
 def portable_for(

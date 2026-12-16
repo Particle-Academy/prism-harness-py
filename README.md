@@ -402,7 +402,7 @@ runtime = AgentRuntime(client=client, modes=modes, tools=tools, config={
                 "openai": {"gpt-a": {"inputPerMTok": 1.0, "outputPerMTok": 2.0}},
                 "mistral": {"mistral-large": {"inputPerMTok": 2.0, "outputPerMTok": 6.0}}},
     "step_retries": 2,          # attempts per step beyond the first (default 2)
-    "fallback_backoff_ms": 0,   # waited between attempts (default 0)
+    "fallback_backoff_ms": 0,   # waited between attempts (default 0, at most 5000)
     "provider_urls": {"openai": "https://api.openai.com/v1"},
 })
 ```
@@ -425,8 +425,9 @@ runtime = AgentRuntime(client=client, modes=modes, tools=tools, config={
 - The run stays on the binding that answered; the next run starts on the
   primary. A step answered by a fallback binding is marked
   `additional_content.harness_answered_by`, and a binding is never sent another
-  binding's own content (reasoning, signatures, provider options, provider
-  result ids), with or without a chain.
+  binding's own content (reasoning, signatures, provider options), with or
+  without a chain. A call's result id and its output's (OpenAI's `call_id`)
+  are kept: they pair the call with its result on the wire.
 - Limit windows are read from 429s and from `LlmResponse.rate_limits`, per
   account, provider and base URL (`provider_urls`). A window never read is
   unknown, never full; an empty one with no reset holds for 60 seconds.
@@ -464,7 +465,8 @@ runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
 - Once no call is pending, the step is recorded and the turn resumes as an
   empty-prompt send, offered only the tools the run was offered and counting
   against the same step cap. A turn sent under your own `RunContext` is
-  settled but never resumed automatically: resume it with your context.
+  settled but never resumed automatically: resume it with your context. A
+  run with no steps left is settled and not resumed.
 - `expire_pending_tools(session)` settles calls past their deadline;
   `cancel_awaiting_tool(session, run_id)` ends them "Not run: the run was
   cancelled before this tool completed." and the run `cancelled`, with no
