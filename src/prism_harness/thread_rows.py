@@ -52,7 +52,12 @@ _R = TypeVar("_R")
 
 def _reading(reader: Callable[_P, _R]) -> Callable[_P, _R]:
     """A public reader: the scope of one top-level call, inside which the
-    index of a list is checked once (see :func:`_index`)."""
+    index of a list is checked once (see :func:`_index`).
+
+    Readers MUST stay synchronous (G-387 round 18, A12): the per-call index
+    cache is thread-local and scoped by call depth, so a reader that awaited,
+    or handed its rows to another thread mid-call, could read an index
+    another call built for a list since changed in place."""
 
     @functools.wraps(reader)
     def read(*args: _P.args, **kwargs: _P.kwargs) -> _R:
