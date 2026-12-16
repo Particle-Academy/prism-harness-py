@@ -1110,3 +1110,126 @@ def test_r1_a_stored_offer_only_narrows() -> None:
     assert len(client.sent) == 2
     assert {tool.name for tool in client.sent[1].tools} <= {DOC, "echo"}
     assert "shell" not in {tool.name for tool in client.sent[1].tools}
+
+
+# -- fresh PHP review (structured seam, failed after hold, cost_left) -------------
+
+
+SCHEMA = {
+    "type": "object",
+    "properties": {"answer": {"type": "string"}},
+    "required": ["answer"],
+}
+
+
+def _paired_call(call_id: str) -> LlmResponse:
+    return LlmResponse(
+        text="",
+        finish_reason="tool_calls",
+        cost_usd=0.0,
+        tool_calls=[LlmToolCall(call_id, DOC, {}, result_id=f"fc_{call_id}")],
+    )
+
+
+@pytest.mark.parametrize("mode", ["chat", "capped"])
+def test_a_structured_turn_holds_its_step_and_never_sends_the_marker(mode: str) -> None:
+    from prism_harness.pending_tools import MARKER
+
+    world = World(mode)
+    writer = Writer()
+    client = Script(_paired_call("c1"), done("resumed"))
+    runtime = world.runtime(client, writer)
+
+    held = runtime.send_structured(world.session, "go", SCHEMA)
+
+    assert held.finish_reason == "awaiting_tool"
+    assert [entry["tool_call_id"] for entry in held.awaiting_tool] == ["c1"]
+    assert held.structured is None
+    with pytest.raises(HarnessError) as refused:
+        runtime.send_structured(world.session, "again", SCHEMA)
+    assert refused.value.code == "awaiting_tool"
+    assert MARKER not in json.dumps(world.session.thread().rows())
+
+    assert runtime.complete_tool(world.session, writer.capabilities[0], "the doc") is (
+        CompleteOutcome.OK
+    )
+
+    assert len(client.sent) == 2
+    for request in client.sent:
+        assert MARKER not in json.dumps(request.messages)
+    outputs = [
+        entry
+        for message in client.sent[1].messages
+        if message.get("type") == "tool_result"
+        for entry in message.get("tool_results", [])
+        if entry.get("tool_call_id") == "c1"
+    ]
+    assert [(entry["tool_call_result_id"], entry["result"]) for entry in outputs] == [
+        ("fc_c1", "the doc")
+    ]
+    assert MARKER not in json.dumps(world.session.thread().rows())
+
+
+def test_a_run_that_fails_after_its_step_was_held_can_be_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A listener cannot fail a run here (events are delivered guarded), so
+    the failure after the hold is a store write: the task hold that follows
+    the held record."""
+    world = World()
+
+    def broken(*_args: object, **_kwargs: object) -> list[str]:
+        raise RuntimeError("the task store is down")
+
+    monkeypatch.setattr(StoreTaskSource, "hold_claimed", broken)
+    writer = Writer()
+    client = Script(calls(("c1", DOC)), done("never"))
+    runtime = world.runtime(client, writer)
+
+    with pytest.raises(RuntimeError):
+        runtime.send(world.session, "go")
+    run = world.session.run()
+    assert run is not None and run["status"] == "failed"
+    held_run = str(run["id"])
+    with pytest.raises(HarnessError) as refused:
+        runtime.send(world.session, "next")
+    assert refused.value.code == "awaiting_tool"
+
+    assert runtime.cancel_awaiting_tool(world.session, held_run) is True
+
+    assert world.results_for("c1") == [CANCELLED_TEXT]
+    assert runtime.complete_tool(world.session, writer.capabilities[0], "late") is (
+        CompleteOutcome.ALREADY_DONE
+    )
+    after = world.session.run()
+    assert after is not None and after["status"] == "failed"
+    assert len(client.sent) == 1
+    assert world.resumes(held_run) == []
+    assert world.session.pending_tools() == []
+
+
+@pytest.mark.parametrize(("cost_left", "calls_after"), [(1e9, 3), (0.5, 2), (None, 3)])
+def test_a_stored_cost_left_only_narrows_what_the_resume_may_spend(
+    cost_left: float | None, calls_after: int
+) -> None:
+    """cost_left is the min with the configured cap. A turn the runtime
+    resumes on its own has no host context, so its configured cost cap is
+    none: a forged 1e9 changes nothing (the same calls as no cap), and a
+    smaller one stops the resume once crossed (the call that crosses it is
+    paid for)."""
+    world = World()
+    writer = Writer()
+    step = LlmResponse(
+        text="", finish_reason="tool_calls", cost_usd=0.4, tool_calls=[LlmToolCall("e", "echo", {})]
+    )
+    client = Script(calls(("c1", DOC)), step, step, done("end"))
+    runtime = world.runtime(client, writer)
+    runtime.send(world.session, "go")
+    record = world.session.pending_tool_record()
+    assert record is not None and isinstance(record.get("resume"), dict)
+    record["resume"]["cost_left"] = cost_left
+    world.session.put_pending_tool_record(record)
+
+    runtime.complete_tool(world.session, writer.capabilities[0], "doc")
+
+    assert len(client.sent) - 1 == calls_after
