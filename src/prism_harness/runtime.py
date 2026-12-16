@@ -1777,6 +1777,17 @@ class AgentRuntime:
                 if call.id not in unusable and id(call) not in allowed:
                     continue  # replaced before it started: its outcome stands
 
+                if (
+                    call.id not in unusable
+                    and call is not batch[0]
+                    and not self._still_open(thread, run_id, step_position, calls, call)
+                ):
+                    # Answered while an earlier call of the batch ran (G-387
+                    # round 18, A19): the row recorded meanwhile is its one
+                    # outcome, so it never runs, and no call ever has an
+                    # outcome while it is running.
+                    continue
+
                 if call.id in unusable:
                     results.append(
                         tool_result_entry(
@@ -1895,6 +1906,34 @@ class AgentRuntime:
             and entries[index].written_by_harness
             and entries[index].run_id == run_id
         )
+
+    @staticmethod
+    def _still_open(
+        thread: Thread,
+        run_id: str,
+        position: int,
+        calls: Sequence[ToolCallInput],
+        call: ToolCallInput,
+    ) -> bool:
+        """Whether ``call`` of the step at thread ``position`` has no outcome
+        yet among the rows its step owns, read UNDER the thread's lock (and
+        the run's lease) right before it runs (G-387 round 18, A19). Writes
+        nothing."""
+        found: list[bool] = []
+
+        def check(
+            rows: list[dict[str, Any]], positions: list[int]
+        ) -> list[dict[str, Any]] | None:
+            at = _at_position(rows, positions, position)
+            index = next(i for i, c in enumerate(calls) if c is call)
+            found.append(
+                at is not None
+                and index not in call_results(step_calls(rows[at]), owned_rows(rows, at))
+            )
+            return None
+
+        _record_in_run(thread, [], run_id, check)
+        return found == [True]
 
     @staticmethod
     def _start_batch(
