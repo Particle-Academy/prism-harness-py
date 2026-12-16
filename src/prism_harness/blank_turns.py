@@ -25,6 +25,7 @@ __all__ = [
     "DEFAULT_TEXT",
     "INVISIBLE",
     "MAX",
+    "PLACEHOLDER",
     "REASON",
     "ROW_BLANK",
     "ROW_ORIGIN",
@@ -70,6 +71,13 @@ INVISIBLE: tuple[int, ...] = (
 )
 
 _INVISIBLE = frozenset(INVISIBLE)
+
+#: What a blank turn is SENT as (G-391.3 section 10, measured 2026-12-16):
+#: one assistant message holding this text and nothing else (no tool call, no
+#: additional content, no thinking), live and on replay, so a continuation
+#: never lands right after tool results. Never stored, never configurable:
+#: the thread keeps the blank turn as it was, empty and flagged.
+PLACEHOLDER = "(no reply)"
 
 #: Row keys, beside (never inside) the message content. Honoured only on a
 #: row the runtime wrote itself (see :mod:`prism_harness.thread`).
