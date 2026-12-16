@@ -399,6 +399,8 @@ def test_a_host_step_asking_the_same_call_again_after_its_answer_is_a_step_run_o
         ('{"n": 1}', {"n": 1}, True),
         ("[1]", [1], True),
         (None, {}, True),
+        ("", {}, True),
+        ("", "not json", False),
     ],
 )
 def test_a_call_key_never_gives_two_different_raw_arguments_one_key(

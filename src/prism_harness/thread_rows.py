@@ -427,13 +427,15 @@ def _copy_key(call: object) -> tuple[str, str, str] | None:
     decode, or decodes to a scalar; a number; a boolean) is keyed by a
     marker and its RAW value, never as ``{}``, so two different raw values
     never share a key (coordinator ruling, round 18). No arguments (absent,
-    ``null``, an empty list) key as ``{}``."""
+    ``null``, an empty string, an empty list) key as ``{}``."""
     if not isinstance(call, dict) or not isinstance(call.get("id"), str) or not call["id"]:
         return None
     name = call["name"] if isinstance(call.get("name"), str) else ""
     raw = call.get("arguments")
     arguments: object = raw
-    if isinstance(raw, str):
+    if raw == "":
+        arguments = {}  # no arguments (coordinator ruling, round 18)
+    elif isinstance(raw, str):
         try:
             arguments = json.loads(raw)
         except ValueError:
