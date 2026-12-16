@@ -39,7 +39,10 @@ from prism_harness import (
     PrismHarness,
     Session,
     StoreTaskSource,
+    RunBudget,
+    RunContext,
     TaskOutcome,
+    TaskCompletionTool,
     TaskState,
     ToolRegistry,
     record_approval,
@@ -51,6 +54,7 @@ from prism_harness.pending_tools import (
     EXPIRED_TEXT,
     NOT_HERE,
     NOT_STARTED,
+    CANCELLED_TEXT,
     CompleteOutcome,
     PendingTool,
     pending_tool,
@@ -138,6 +142,8 @@ MODES = ModeRegistry(
         "default": "chat",
         "modes": {
             "chat": {"system_prompt": "", "tools": [DOC, "echo"], "max_steps": 6},
+            "capped": {"system_prompt": "", "tools": [DOC, "echo"], "max_steps": 2},
+            "tasks": {"system_prompt": "", "tools": [DOC, "echo", "complete_task"], "max_steps": 6},
             "guarded": {
                 "system_prompt": "",
                 "tools": [DOC, "echo"],
@@ -173,11 +179,14 @@ class World:
         session.using_mode("chat").using_provider("anthropic").using_model("claude-a")
         return session
 
-    def runtime(self, client: Script, writer: Writer) -> AgentRuntime:
+    def runtime(self, client: Script, writer: Writer, *extra: Any) -> AgentRuntime:
+        registry = ToolRegistry().register(writer).register(Echo())
+        for tool in extra:
+            registry.register(tool)
         return AgentRuntime(
             client=client,
             modes=MODES,
-            tools=ToolRegistry().register(writer).register(Echo()),
+            tools=registry,
             events=self.events,
             pending_clock=self.clock,
         )
@@ -573,14 +582,16 @@ def test_the_other_calls_of_the_held_step_run_once_and_are_recorded_with_it() ->
 
 
 def test_a_held_task_is_never_reclaimed_and_returns_to_its_worker() -> None:
-    world = World()
+    world = World("tasks")
     tasks = world.session.tasks(lease_seconds=60)
     tasks.add("write the doc", "t-1")
     tasks.add("something else", "t-2")
     claimed = tasks.claim("worker-a")
     assert claimed is not None and claimed.id == "t-1"
     writer = Writer(deadline=7200)
-    runtime = world.runtime(Script(calls(("c1", DOC)), done()), writer)
+    runtime = world.runtime(
+        Script(calls(("c1", DOC)), done()), writer, TaskCompletionTool(tasks, "worker-a")
+    )
     response = runtime.send(world.session, "go")
 
     held = tasks.find("t-1")
@@ -797,3 +808,195 @@ def test_a_resume_that_fails_is_reported_by_class_and_the_completion_still_count
     assert len(client.sent) == 2
     assert "RuntimeError" in caplog.text
     assert "secret-detail" not in caplog.text
+
+
+
+# -- independent review of G-391.6 (F1, F2, F3, F8, F11) ---------------------------
+
+
+def test_f1_a_resume_keeps_the_narrowed_offer_and_spends_against_the_original_cap() -> None:
+    """F1: the resumed turn is offered only what the run that went pending
+    was offered, and its steps count against the same cap (max_steps 2):
+    two steps in all, however many resumes."""
+    world = World("capped")
+    writer = Writer()
+    client = Script(calls(("c1", DOC)), calls(("c2", DOC)), done("never reached"))
+    runtime = world.runtime(client, writer)
+
+    held = runtime.send(world.session, "go", tool_names=[DOC])
+    assert [tool.name for tool in client.sent[0].tools] == [DOC]
+    runtime.complete_tool(world.session, writer.capabilities[0], "one")
+
+    assert len(client.sent) == 2
+    assert [tool.name for tool in client.sent[1].tools] == [DOC]
+    assert len(world.resumes(held.run_id)) == 1
+    runtime.complete_tool(world.session, writer.capabilities[1], "two")
+
+    # The cap was two steps: the second resume takes none.
+    assert len(client.sent) == 2
+    assert world.results_for("c2") == ["two"]
+
+
+def test_f1_a_turn_under_a_host_context_is_settled_and_never_auto_resumed() -> None:
+    """F1: a host's context (its ledger, cap, fallback narrowing) cannot be
+    persisted faithfully, so its turn is settled and the resume left to the
+    host, which sends again with its own context."""
+    world = World()
+    writer = Writer()
+    client = Script(calls(("c1", DOC)), done("after"))
+    runtime = world.runtime(client, writer)
+    context = RunContext.root("host-run", RunBudget(4, max_cost_usd=1.0))
+
+    held = runtime.send(world.session, "go", context=context)
+    assert held.finish_reason == "awaiting_tool"
+    assert runtime.complete_tool(world.session, writer.capabilities[0], "doc") is (
+        CompleteOutcome.OK
+    )
+
+    assert len(client.sent) == 1
+    assert world.resumes(held.run_id) == []
+    assert world.results_for("c1") == ["doc"]
+    resumed = runtime.send(world.session, "", context=context)
+    assert resumed.text == "after"
+    assert context.ledger.steps == 2
+
+
+class Abort(BaseException):
+    """Host code stopping the process from inside start."""
+
+
+def test_f2_the_capability_never_reaches_an_exception_a_traceback_or_a_repr() -> None:
+    world = World()
+    seen: list[str] = []
+
+    def start(capability: str) -> None:
+        seen.append(capability)
+        raise Abort(f"stopping with {capability}")
+
+    class Stopper:
+        name = DOC
+
+        def handle(self, args: dict[str, Any]) -> Any:
+            return pending_tool(start, 60)
+
+    runtime = AgentRuntime(
+        client=Script(calls(("c1", DOC)), done()),
+        modes=MODES,
+        tools=ToolRegistry().register(Stopper()).register(Echo()),
+        events=world.events,
+        pending_clock=world.clock,
+    )
+    with pytest.raises(Abort) as raised:
+        runtime.send(world.session, "go")
+
+    import traceback
+
+    formatted = "".join(
+        traceback.TracebackException.from_exception(raised.value, capture_locals=True).format()
+    )
+    assert len(seen) == 1
+    for form in _encodings(seen[0]):
+        assert form not in formatted
+        assert form not in repr(raised.value)
+        assert form not in str(raised.value)
+    assert world.session.pending_tools() == []
+
+
+def test_f3_cancelling_a_run_awaiting_tools_settles_every_call_and_never_resumes() -> None:
+    world = World("tasks")
+    tasks = world.session.tasks(lease_seconds=60)
+    tasks.add("write the doc", "t-1")
+    tasks.claim("worker-a")
+    writer = Writer()
+    client = Script(calls(("c1", DOC), ("c2", DOC)), done("never"))
+    runtime = world.runtime(client, writer, TaskCompletionTool(tasks, "worker-a"))
+    held = runtime.send(world.session, "go")
+    task = tasks.find("t-1")
+    assert task is not None and task.state is TaskState.HELD
+
+    assert runtime.cancel_awaiting_tool(world.session, held.run_id) is True
+
+    assert CANCELLED_TEXT == "Not run: the run was cancelled before this tool completed."
+    assert world.results_for("c1") == [CANCELLED_TEXT]
+    assert world.results_for("c2") == [CANCELLED_TEXT]
+    assert len(client.sent) == 1
+    assert world.resumes(held.run_id) == []
+    assert world.session.pending_tools() == []
+    assert world.stored_record() is None
+    run = world.session.run()
+    assert run is not None and run["status"] == "cancelled"
+    back = tasks.find("t-1")
+    assert back is not None and back.state is TaskState.CLAIMED
+    for capability in writer.capabilities:
+        assert runtime.complete_tool(world.session, capability, "late") is (
+            CompleteOutcome.ALREADY_DONE
+        )
+    assert "late" not in json.dumps(world.session.thread().rows())
+    # Not twice, and never another run.
+    assert runtime.cancel_awaiting_tool(world.session, held.run_id) is False
+    assert runtime.cancel_awaiting_tool(world.session, "some-other-run") is False
+
+
+def test_f8_the_conversation_is_not_cleared_while_a_call_is_pending() -> None:
+    world = World()
+    writer = Writer()
+    runtime = world.runtime(Script(calls(("c1", DOC)), done()), writer)
+    runtime.send(world.session, "go")
+    rows = world.session.thread().rows()
+
+    with pytest.raises(HarnessError) as refused:
+        world.session.thread().clear()
+
+    assert refused.value.code == "awaiting_tool"
+    assert world.session.thread().rows() == rows
+    runtime.complete_tool(world.session, writer.capabilities[0], "doc")
+    world.session.thread().clear()
+    assert world.session.thread().rows() == []
+
+
+def test_f11_only_claims_this_run_can_answer_for_are_held_until_the_latest_deadline() -> None:
+    world = World("tasks")
+    tasks = world.session.tasks(lease_seconds=60)
+    tasks.add("ours", "t-1")
+    tasks.add("someone else's", "t-2")
+    assert tasks.claim("worker-a") is not None
+    assert tasks.claim("worker-x") is not None
+    writer = Writer(deadline=60)
+
+    deadlines = iter([60, 7200])
+
+    class Two:
+        name = DOC
+
+        def handle(self, args: dict[str, Any]) -> Any:
+            return pending_tool(writer.start, next(deadlines))
+
+    runtime = AgentRuntime(
+        client=Script(calls(("c1", DOC), ("c2", DOC)), done()),
+        modes=MODES,
+        tools=ToolRegistry()
+        .register(Two())
+        .register(Echo())
+        .register(TaskCompletionTool(tasks, "worker-a")),
+        events=world.events,
+        pending_clock=world.clock,
+    )
+    runtime.send(world.session, "go")
+
+    ours, theirs = tasks.find("t-1"), tasks.find("t-2")
+    assert ours is not None and ours.state is TaskState.HELD
+    assert ours.held_until == world.clock.now + 7200
+    assert theirs is not None and theirs.state is TaskState.CLAIMED
+    assert theirs.claimed_by == "worker-x"
+
+
+def test_f11_a_run_with_no_task_identity_holds_no_claim() -> None:
+    world = World()
+    tasks = world.session.tasks(lease_seconds=60)
+    tasks.add("a host's job", "t-1")
+    tasks.claim("worker-a")
+    writer = Writer()
+    world.runtime(Script(calls(("c1", DOC)), done()), writer).send(world.session, "go")
+
+    task = tasks.find("t-1")
+    assert task is not None and task.state is TaskState.CLAIMED

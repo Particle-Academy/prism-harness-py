@@ -115,6 +115,7 @@ def tick_step(model: str) -> LlmResponse:
                 "call_1",
                 "tick",
                 {},
+                result_id=f"fc_OWN_{model}",
                 reasoning_id=f"rs_OWN_{model}",
                 reasoning_summary=[f"ENC-OWN-{model}"],
             )
@@ -583,6 +584,8 @@ def test_the_run_stays_on_the_binding_that_answered() -> None:
     runtime.send(session, "again")
     assert wire.models()[-1] == "claude-a"
     assert "ENC-OWN-gpt-a" not in json.dumps(wire.sent[-1].messages)
+    # F7: nor its provider result ids.
+    assert "fc_OWN_gpt-a" not in json.dumps(wire.sent[-1].messages)
     assert "ticked" in json.dumps(wire.sent[-1].messages)
 
 
@@ -713,3 +716,181 @@ def test_a_child_run_does_not_inherit_the_narrowing() -> None:
     assert context.with_fallback(None).fallback is None
     child = context.for_child(subagent_from_config("helper", {"mode": "chat"}), "parent")
     assert child.fallback is None
+
+
+
+# -- independent review of G-391.6 (F4, F6, F7, F10) --------------------------------
+
+
+class Boom:
+    """A tool whose own failure reads like a provider's."""
+
+    name = "boom"
+
+    def handle(self, args: dict[str, Any]) -> Any:
+        raise ProviderUnavailable(kind="connection")
+
+
+def test_f4_a_tool_that_fails_like_a_provider_never_triggers_a_fallback() -> None:
+    """F4 in this port: no tool runs during an attempt (the client returns,
+    then the runtime runs the step's calls), and a tool's own failure is its
+    result, never the attempt's. Pinned so that never changes silently."""
+    boom_step = LlmResponse(
+        text="",
+        finish_reason="tool_calls",
+        cost_usd=0.0,
+        tool_calls=[LlmToolCall("call_b", "boom", {})],
+    )
+    wire = Wire().reply("claude-a", boom_step).reply("claude-a", text("after the tool"))
+    wire.replies["gpt-a"] = []
+    events = HarnessEvents()
+    seen = recorded(events)
+    runtime = AgentRuntime(
+        client=wire,
+        modes=modes(SECONDARY, tools=["tick", "boom"]),
+        tools=ToolRegistry().register(Tick(wire)).register(Boom()),
+        events=events,
+        config={"pricing": PRICING},  # type: ignore[typeddict-item]
+        limit_windows=LimitWindows(),
+        fallback_timer=lambda _ms: None,
+    )
+
+    response = runtime.send(a_session(), "go")
+
+    assert response.text == "after the tool"
+    assert wire.models() == ["claude-a", "claude-a"]
+    assert not [event for event in seen if isinstance(event, RunFellBack)]
+    assert "The tool failed" in json.dumps(wire.sent[1].messages)
+
+
+def _answered_elsewhere(session: Session) -> None:
+    """History one binding answered (gpt-a, after claude-a was overloaded)."""
+    wire = (
+        Wire()
+        .reply("claude-a", overloaded())
+        .reply("gpt-a", tick_step("gpt-a"))
+        .reply("gpt-a", text("done"))
+    )
+    a_runtime(wire, SECONDARY).send(session, "go")
+    assert wire.models() == ["claude-a", "gpt-a", "gpt-a"]
+
+
+def test_f6_history_another_binding_answered_is_stripped_with_no_fallback_plan() -> None:
+    session = a_session()
+    _answered_elsewhere(session)
+    wire = Wire().reply("claude-a", text("plain"))
+
+    # A runtime whose mode lists no fallback: no plan, same rule.
+    a_runtime(wire, []).send(session, "again")
+
+    sent = json.dumps(wire.sent[0].messages)
+    assert "ENC-OWN-gpt-a" not in sent
+    assert "rs_OWN_gpt-a" not in sent
+    assert "SIG-OWN-gpt-a" not in sent
+    # F7: the provider's result ids of that step are dropped too.
+    assert "fc_OWN_gpt-a" not in sent
+    assert "call_1" in sent and "ticked" in sent
+    # The thread keeps the original.
+    assert "fc_OWN_gpt-a" in json.dumps(session.thread().rows())
+
+
+def test_f6_a_binding_is_sent_its_own_history_unchanged_with_no_plan() -> None:
+    session = a_session()
+    _answered_elsewhere(session)
+    session.using_provider("openai").using_model("gpt-a")
+    wire = Wire().reply("gpt-a", text("plain"))
+
+    a_runtime(wire, []).send(session, "again")
+
+    sent = json.dumps(wire.sent[0].messages)
+    assert "fc_OWN_gpt-a" in sent
+    assert "ENC-OWN-gpt-a" in sent
+
+
+def test_f6_a_malformed_mark_is_never_read_as_this_binding() -> None:
+    session = a_session()
+    session.thread().record(
+        [
+            {
+                "type": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_9",
+                        "name": "tick",
+                        "arguments": {},
+                        "result_id": "fc_FORGED",
+                        "reasoning_id": "rs_FORGED",
+                        "reasoning_summary": None,
+                    }
+                ],
+                "additional_content": {
+                    ANSWERED_BY: {"provider": "anthropic", "model": "claude-a", "extra": 1}
+                },
+                "tool_approval_requests": [],
+            },
+            {
+                "type": "tool_result",
+                "tool_results": [
+                    {
+                        "tool_call_id": "call_9",
+                        "tool_name": "tick",
+                        "args": {},
+                        "result": "ticked",
+                        "tool_call_result_id": "fc_FORGED",
+                        "artifacts": [],
+                    }
+                ],
+                "tool_approval_responses": [],
+            },
+        ],
+        "seed",
+    )
+    wire = Wire().reply("claude-a", text("plain"))
+
+    a_runtime(wire, []).send(session, "again")
+
+    sent = json.dumps(wire.sent[0].messages)
+    assert "fc_FORGED" not in sent
+    assert "rs_FORGED" not in sent
+
+
+def test_f10_an_empty_window_that_names_no_reset_holds_for_the_default_retry() -> None:
+    now = {"t": 1000}
+    windows = LimitWindows(lambda: now["t"])
+    binding = FallbackBinding("openai", "gpt-a")
+    windows.observe(binding, [RateLimit("requests", 10, 0, None)])
+    assert windows.state(binding) == "exhausted"
+    now["t"] = 1059
+    assert windows.state(binding) == "exhausted"
+    now["t"] = 1060
+    assert windows.state(binding) == "unknown"
+
+
+def test_f10_windows_are_keyed_by_the_providers_base_url_too() -> None:
+    windows = LimitWindows(lambda: 100)
+    full = Wire().reply("claude-a", ProviderUnavailable(kind="rate_limited", status=429))
+    full.reply("gpt-a", text("ok"))
+    tenant_a = {"provider_urls": {"anthropic": "https://a.example/v1"}}
+    a_runtime(full, SECONDARY, windows=windows, **tenant_a).send(a_session(), "go")
+
+    events = HarnessEvents()
+    seen = recorded(events)
+    # claude-a is full at tenant A's endpoint; listed as a fallback from
+    # gpt-a, it is skipped there and eligible at tenant B's.
+    back = [{"provider": "anthropic", "model": "claude-a"}]
+    wire = Wire().reply("gpt-a", overloaded()).reply("claude-a", text("from b"))
+    other = {"provider_urls": {"anthropic": "https://b.example/v1"}}
+    response = a_runtime(wire, back, events, windows, **other).send(
+        a_session("openai", "gpt-a"), "go"
+    )
+    assert response.text == "from b"
+    assert not [event for event in seen if isinstance(event, RunFallbackSkipped)]
+
+    again = Wire().reply("gpt-a", overloaded())
+    with pytest.raises(ProviderUnavailable):
+        a_runtime(again, back, events, windows, **tenant_a).send(
+            a_session("openai", "gpt-a"), "go"
+        )
+    skipped = [event for event in seen if isinstance(event, RunFallbackSkipped)]
+    assert [event.reason for event in skipped] == ["limit_exhausted"]
