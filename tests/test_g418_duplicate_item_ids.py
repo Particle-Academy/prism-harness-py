@@ -152,12 +152,11 @@ def test_an_exact_host_copy_of_a_step_never_sends_an_item_id_twice(
     provider: str, when: str
 ) -> None:
     session, runtime, requests, counts = parked(provider)
-    approval = runtime.send  # keep the runtime referenced for clarity
-    pending = [
+    pending = next(
         e
         for e in session.thread().rows()
         if e.get("type") == "assistant" and e.get("tool_approval_requests")
-    ][0]["tool_approval_requests"][0]["approval_id"]
+    )["tool_approval_requests"][0]["approval_id"]
 
     if when == "before-the-decision":
         session.thread().record([exact_copy(session)])
@@ -173,7 +172,7 @@ def test_an_exact_host_copy_of_a_step_never_sends_an_item_id_twice(
         runtime.send(session, "")
         session.thread().record([exact_copy(session)])
         runtime.send(session, "Next.")
-    approval(session, "Later.")
+    runtime.send(session, "Later.")
 
     assert counts.get("echo", 0) <= 1
     assert len(requests) >= 2
@@ -342,7 +341,9 @@ def test_a_host_copy_of_a_harness_text_row_sends_its_message_item_once(provider:
     assert ids.count("msg_1") == 1
 
 
-def test_a_host_step_asking_the_same_call_again_after_its_answer_is_a_step_run_only_by_a_person() -> None:
+def test_a_host_step_asking_the_same_call_again_after_its_answer_is_a_step_run_only_by_a_person() -> (
+    None
+):
     """Fourth edition (the PHP reference's seam test "keeps a host step that
     asks the same call again after its answer (a Gemini-style id), and runs
     it only with a person"): the model asks the same thing again under the

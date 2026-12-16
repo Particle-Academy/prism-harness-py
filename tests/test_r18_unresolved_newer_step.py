@@ -153,16 +153,20 @@ def test_a_host_step_written_mid_turn_never_takes_the_runs_own_step_identity(
     its write), never the denial: its ungated call runs once, its gated call
     (when there is one) parks listed, and every request is valid."""
     world = Both()
-    world.during = lambda: world.root().thread().record(
-        [
-            {
-                "type": "assistant",
-                "content": "",
-                "tool_calls": [{"id": "h1", "name": "lookup", "arguments": {"n": 50}}],
-                "additional_content": {},
-                "tool_approval_requests": [],
-            }
-        ]
+    world.during = lambda: (
+        world.root()
+        .thread()
+        .record(
+            [
+                {
+                    "type": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "h1", "name": "lookup", "arguments": {"n": 50}}],
+                    "additional_content": {},
+                    "tool_approval_requests": [],
+                }
+            ]
+        )
     )
     say(world, ("u1", "lookup", {"n": 1}))
     if gated_too:
@@ -200,21 +204,25 @@ def test_a_call_answered_while_an_earlier_call_of_its_batch_runs_never_runs() ->
     is its one outcome, both for the readers and for what is sent, and no
     call ever has an outcome while it is running."""
     world = Both()
-    world.during = lambda: world.root().thread().record(
-        [
-            {
-                "type": "tool_result",
-                "tool_results": [
-                    {
-                        "tool_call_id": "c3",
-                        "tool_name": "lookup",
-                        "args": {"n": 3},
-                        "result": "FAKE",
-                    }
-                ],
-                "tool_approval_responses": [],
-            }
-        ]
+    world.during = lambda: (
+        world.root()
+        .thread()
+        .record(
+            [
+                {
+                    "type": "tool_result",
+                    "tool_results": [
+                        {
+                            "tool_call_id": "c3",
+                            "tool_name": "lookup",
+                            "args": {"n": 3},
+                            "result": "FAKE",
+                        }
+                    ],
+                    "tool_approval_responses": [],
+                }
+            ]
+        )
     )
     say(world, ("c2", "lookup", {"n": 2}), ("c3", "lookup", {"n": 3}))
     world.text("Done.")
