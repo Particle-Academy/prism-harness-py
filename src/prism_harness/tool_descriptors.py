@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from prism_harness.tools import HarnessTool
 
-__all__ = ["LlmToolDescriptor", "tool_descriptors"]
+__all__ = ["LlmToolDescriptor", "tool_descriptors", "tool_schema"]
 
 
 @dataclass(frozen=True)
@@ -47,11 +47,16 @@ def _describe(tool: HarnessTool) -> LlmToolDescriptor:
     return LlmToolDescriptor(
         name=str(tool.name),
         description=description if isinstance(description, str) else None,
-        parameters=_schema_of(tool),
+        parameters=tool_schema(tool),
     )
 
 
-def _schema_of(tool: HarnessTool) -> dict[str, Any] | None:
+def tool_schema(tool: HarnessTool) -> dict[str, Any] | None:
+    """The tool's argument schema as a JSON copy, or None.
+
+    Also carried through :class:`~prism_harness.tools.AuthorizedTool`, so a
+    wrapped tool is described with its schema.
+    """
     as_schema = getattr(tool, "parameters_as_schema", None)
     declared: object = as_schema() if callable(as_schema) else getattr(tool, "parameters", None)
     if not isinstance(declared, dict):

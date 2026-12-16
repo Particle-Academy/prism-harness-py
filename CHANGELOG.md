@@ -14,6 +14,8 @@
   model asked for; it never runs them.
 - `parameters` is read from the tool's `parameters_as_schema()` when it has one,
   else from a `parameters` dict, and is a copy made by a JSON round trip.
+- A tool the host `ToolAuthorizer` wraps keeps its `description` and schema,
+  so it is described like any other.
 - Migration: a client that read `tool.handle`, or any other attribute of the
   tool object, reads the descriptor instead. A client built on an SDK that
   executes tool calls itself (for example `prism-ai-core` with more than one
