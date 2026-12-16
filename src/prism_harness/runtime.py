@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from prism_harness import step_deadline as step_deadline_module
 from prism_harness.address import validate_agent
 from prism_harness.attachments import admit_attachments
 from prism_harness.errors import HarnessError
@@ -37,6 +38,7 @@ from prism_harness.run_budgets import allowance, fail_closed, steps_used
 from prism_harness.run_starts import StartRefused, gate
 from prism_harness.run_trees import RunTrees, kept_refs, saved_refs
 from prism_harness.session import CHILD_TURN_LIVE, Session, outside_any_start
+from prism_harness.step_deadline import partial_text_of, step_deadline_for, step_deadline_seconds
 from prism_harness.structured import schema_name, schema_problems
 from prism_harness.subagents import (
     MAX_DEPTH,
@@ -161,6 +163,16 @@ class LlmRequest:
         value: object = getattr(self, "_max_output_tokens", None)
         return value if isinstance(value, int) else None
 
+    @property
+    def step_deadline(self) -> float | None:
+        """The longest this step may take, in seconds (G-430), when one applies:
+        the caller's, the mode's or the runtime's ``step_deadline``, cut to the
+        run's remaining ``max_seconds``. A client on prism-ai-core passes it as
+        ``client_options={"timeout": ...}``. A result returned after it is
+        refused and never recorded. Absent from dataclass serialization."""
+        value: object = getattr(self, "_step_deadline", None)
+        return value if isinstance(value, float) else None
+
 
 @dataclass(frozen=True)
 class LlmResponse:
@@ -215,6 +227,16 @@ class AgentResponse:
     #: cancelled. What a model is told about a stop is chosen from this code,
     #: never from ``stopped_because`` (G-387).
     stopped_code: str | None = None
+
+    @property
+    def partial_text(self) -> str | None:
+        """Set only when the run's time ran out DURING a model step (G-430): the
+        text that step delivered, from a client error's ``partial_text`` or a
+        result that came back too late. Not in the thread; it never replays as
+        an answer. Model output: untrusted data. Absent from dataclass
+        serialization."""
+        value: object = getattr(self, "_partial_text", None)
+        return value if isinstance(value, str) else None
 
 
 @dataclass(frozen=True)
@@ -295,6 +317,10 @@ class RuntimeConfig(TypedDict, total=False):
     #: Positive finite USD this NAMED agent may spend per root run tree, against
     #: the tree's own ledger. Read only from ``agents=``; no per-day window.
     spend_ceiling: float | None
+    #: The longest one model step may take, in seconds (G-430): 0.001 to 86400.
+    #: A mode's ``step_deadline`` and ``Session.with_step_deadline()`` outrank
+    #: it; the run's remaining ``max_seconds`` always cuts it.
+    step_deadline: float | None
 
 
 class AgentRuntime:
@@ -1561,7 +1587,38 @@ class AgentRuntime:
                 object.__setattr__(
                     request, "_max_output_tokens", run.budget.max_output_tokens_per_call
                 )
-            response = self._client(request)
+            # Recomputed before every step: the run's remaining time shrinks (G-430).
+            deadline = step_deadline_for(self._requested_step_deadline(session, mode), run)
+            if deadline is not None:
+                object.__setattr__(request, "_step_deadline", deadline.seconds)
+            started = step_deadline_module.clock()
+            try:
+                response = self._client(request)
+            except Exception as failure:
+                if deadline is None or step_deadline_module.clock() - started < deadline.seconds:
+                    raise
+                # The request was sent and ran until it was stopped: it is
+                # counted, and its cost is unknown, so it is charged as
+                # unmetered (a cost cap fails closed on it, as PHP settles a
+                # failed call).
+                run.ledger.record_steps(1)
+                run.ledger.record_cost(None, run.agent)
+                if deadline.bound == "step":
+                    raise HarnessError.step_deadline_exceeded(
+                        deadline.seconds, partial_text_of(failure)
+                    ) from failure
+                return self._ran_out_of_time(
+                    session, run_id, called, text, run, schema, partial_text_of(failure)
+                )
+            if deadline is not None and step_deadline_module.clock() - started >= deadline.seconds:
+                # The client ignored the deadline: its result came too late and
+                # is refused, never recorded or returned (as the TypeScript port
+                # drops a late answer). It was paid for, so it is charged.
+                run.ledger.record_steps(1)
+                run.ledger.record_cost(response.cost_usd, run.agent)
+                if deadline.bound == "step":
+                    raise HarnessError.step_deadline_exceeded(deadline.seconds, None)
+                return self._ran_out_of_time(session, run_id, called, text, run, schema, None)
 
             run.ledger.record_steps(1)
             run.ledger.record_cost(response.cost_usd, run.agent)
@@ -2389,6 +2446,43 @@ class AgentRuntime:
         if problems:
             raise HarnessError.structured_schema_violation(response.text, problems)
 
+    def _requested_step_deadline(self, session: Session, mode: AgentMode) -> float | None:
+        """The step deadline this session's run asks for (G-430): this object's,
+        the mode's, the agent's or the runtime's. Validated before the run began."""
+        if session.step_deadline() is not None:
+            return session.step_deadline()
+        if mode.step_deadline is not None:
+            return mode.step_deadline
+        return step_deadline_seconds(self._settings(session).get("step_deadline"), "runtime config")
+
+    def _ran_out_of_time(
+        self,
+        session: Session,
+        run_id: str,
+        called: list[str],
+        text: str,
+        run: RunContext,
+        schema: dict[str, Any] | None,
+        partial_text: str | None,
+    ) -> AgentResponse:
+        """A step cut to the run's remaining time ran out (G-430): the run ends
+        exactly as the between-steps check ends a spent time budget.
+
+        The stop is decided here as ``time``, never re-derived from the ledger:
+        its clock can disagree by a millisecond with the one that timed the
+        step, and the step just counted could make it report the step cap."""
+        exhausted = (
+            f"time budget exhausted ({int(run.ledger.elapsed_seconds())}s of "
+            f"{run.budget.max_seconds}s used)"
+        )
+        spent = self._finish(
+            session, run_id, called, "budget_exhausted", text, run, exhausted, "time"
+        )
+        result = spent if schema is None else _structured(spent, None)
+        if partial_text:
+            object.__setattr__(result, "_partial_text", partial_text)
+        return result
+
     def _finish(
         self,
         session: Session,
@@ -2828,6 +2922,7 @@ def _call_input(call: LlmToolCall) -> ToolCallInput:
 
 
 def _validate_runtime_config(config: Mapping[str, object]) -> None:
+    step_deadline_seconds(config.get("step_deadline"), "runtime config")
     for key in ("provider", "model"):
         value = config.get(key)
         if value is not None and (not isinstance(value, str) or not value):

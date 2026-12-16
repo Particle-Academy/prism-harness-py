@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added: a per-step deadline (G-430)
+
+- `step_deadline` in the runtime config, an agent's config or a mode, and
+  `session.with_step_deadline(seconds)` for the calls made through that
+  Session object (never stored). Precedence: the session object, the mode, the
+  agent, the runtime. From 0.001 to 86400 seconds; anything else, zero and
+  `True` included, is refused before anything is sent.
+- Each step is cut to the run tree's remaining `max_seconds`, which is also
+  the deadline when none is set. The client receives it as
+  `request.step_deadline`; the harness times the step against it and refuses a
+  result that came back after it.
+- A step's own deadline ends the run with `step_deadline_exceeded`. A step cut
+  to the run's remaining time ends it as a spent time budget does between steps
+  (`budget_exhausted`, stop code `time`). Text a client reports on the error it
+  raises (`partial_text`) is on the error or the response, never in the
+  thread.
+- A step stopped by its deadline is counted and charged (as unmetered when its
+  cost is unknown), so a `max_cost_usd` or spend ceiling fails closed on it.
+
 ### Changed
 
 - Each step's results are replayed directly after it, oldest first, past any

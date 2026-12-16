@@ -36,6 +36,9 @@ class ErrorCode(str, Enum):
     AGENT_SPEND_CEILING_EXCEEDED = "agent_spend_ceiling_exceeded"
     #: A call under a cost cap reported no cost, so the cap cannot be enforced.
     BUDGET_UNPRICED = "budget_unpriced"
+    #: A model step did not finish within its own step deadline (G-430). Never a
+    #: run's spent time budget, which ends the run as ``budget_exhausted``.
+    STEP_DEADLINE_EXCEEDED = "step_deadline_exceeded"
     #: A failed model step is terminal and cannot authorize tool execution.
     MODEL_STEP_FAILED = "model_step_failed"
     #: A stored payload could not be mapped back into a value object.
@@ -96,6 +99,7 @@ class HarnessError(Exception):
         document: str | None = None,
         problems: Sequence[str] = (),
         finish_reason: Literal["error", "unknown"] | None = None,
+        partial_text: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code: str = code.value if isinstance(code, ErrorCode) else code
@@ -112,6 +116,10 @@ class HarnessError(Exception):
         self.document = document
         #: Every way a document missed its schema, rather than only the first.
         self.problems: list[str] = list(problems)
+        #: The text a model step had delivered when its deadline stopped it
+        #: (G-430), when its client said; None otherwise. NOT in the thread:
+        #: the step never finished. It is model output: untrusted data.
+        self.partial_text = partial_text or None
 
     def __repr__(self) -> str:
         return f"HarnessError(code={self.code!r}, message={self.message!r})"
@@ -218,6 +226,16 @@ class HarnessError(Exception):
     @classmethod
     def mode_malformed(cls, name: str, detail: str) -> HarnessError:
         return cls(ErrorCode.MODE_MALFORMED, f"Harness mode [{name}] is malformed: {detail}.")
+
+    @classmethod
+    def step_deadline_exceeded(cls, seconds: float, partial_text: str | None) -> HarnessError:
+        """One model step ran past its own deadline (G-430)."""
+        shown = f"{seconds:.3f}".rstrip("0").rstrip(".")
+        return cls(
+            ErrorCode.STEP_DEADLINE_EXCEEDED,
+            f"A model step did not finish within its {shown}-second step deadline.",
+            partial_text=partial_text,
+        )
 
     @classmethod
     def mode_declaration(cls, message: str) -> HarnessError:

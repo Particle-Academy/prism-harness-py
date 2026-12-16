@@ -15,6 +15,7 @@ from typing import Any, TypeVar
 from prism_harness.address import ParticipantRef, SessionAddress
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
 from prism_harness.errors import HarnessError
+from prism_harness.step_deadline import step_deadline_seconds
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
 from prism_harness.thread import Thread
@@ -92,6 +93,8 @@ class Session:
         self._cached_state: dict[str, Any] | None = None
         self._resolution_only = False
         self._resolved_mode: str | None = None
+        # This object's step deadline (G-430); never stored.
+        self._step_deadline: float | None = None
         # The runner start whose OWN run uses this Session object (G-387
         # round 11), and which Session objects count as this one: the
         # read-only views copied from it share the lineage.
@@ -193,6 +196,23 @@ class Session:
 
     def model(self) -> str | None:
         return self._read_str("model")
+
+    def with_step_deadline(self, seconds: float | None) -> Session:
+        """Hold every model step of the calls made through THIS object to
+        ``seconds`` (G-430): from 0.001 to 86400, or None to clear it. It
+        outranks the mode's and the runtime's ``step_deadline``, and never the
+        run's remaining ``max_seconds``.
+
+        Not written to the session's state: another worker, another Session
+        object for the same conversation, and a subagent's child never see it.
+        A value outside the bounds, zero included, is refused here.
+        """
+        self._step_deadline = step_deadline_seconds(seconds, "with_step_deadline()")
+        return self
+
+    def step_deadline(self) -> float | None:
+        """The step deadline set on this object, if one was."""
+        return self._step_deadline
 
     def using_model(self, model: str) -> Session:
         return self._write("model", model)

@@ -1,0 +1,83 @@
+"""The deadline of one model step (G-430).
+
+How long one call of the model client may take. Requested by the caller
+(:meth:`Session.with_step_deadline`), else the mode's ``step_deadline``, else
+the agent's or the runtime's; never longer than the time the run tree has left
+under its ``max_seconds``. With neither, nothing is set.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from prism_harness.subagents import RunContext
+
+#: The shortest step deadline accepted, in seconds: the PHP reference's (prism core's) own.
+MINIMUM_SECONDS = 0.001
+#: The longest step deadline accepted, in seconds (one day).
+MAXIMUM_SECONDS = 86400.0
+
+#: The clock a step is timed by. A test seam: replace it, never the system clock.
+clock: Callable[[], float] = time.monotonic
+
+
+def step_deadline_seconds(value: object, source: str) -> float | None:
+    """A configured or requested step deadline: None is unset; a finite number
+    from 0.001 to 86400 is itself. Anything else is refused, zero included: a
+    step cannot turn its deadline off. Numbers only; a bool or a string is
+    refused rather than read.
+    """
+    if value is None:
+        return None
+    message = (
+        f"A step_deadline ({source}) must be a number of seconds from 0.001 to 86400; "
+        "zero, negative, non-finite and other values are refused."
+    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(message)
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds < MINIMUM_SECONDS or seconds > MAXIMUM_SECONDS:
+        raise ValueError(message)
+    return seconds
+
+
+@dataclass(frozen=True)
+class StepDeadline:
+    """One model step's deadline, and which limit set it."""
+
+    seconds: float
+    #: ``step``: the step's own requested deadline. ``run``: the run tree's remaining time.
+    bound: Literal["step", "run"]
+
+
+def step_deadline_for(requested: float | None, run: RunContext) -> StepDeadline | None:
+    """The deadline of the run's next step: the requested one held to the time
+    the run tree has left, the time left alone when none was asked for, None
+    when there is neither. Never longer than a day."""
+    remaining = (
+        None
+        if run.budget.max_seconds is None
+        else max(MINIMUM_SECONDS, float(run.budget.max_seconds) - run.ledger.elapsed_seconds())
+    )
+    if requested is None:
+        seconds = remaining
+    elif remaining is None:
+        seconds = requested
+    else:
+        seconds = min(requested, remaining)
+    if seconds is None:
+        return None
+    # Decided after the one-day cap: a step the cap bound is the step's own limit.
+    capped = min(seconds, MAXIMUM_SECONDS)
+    return StepDeadline(capped, "run" if remaining is not None and capped == remaining else "step")
+
+
+def partial_text_of(failure: BaseException) -> str | None:
+    """The text a streaming client had received when it gave up, if its error says."""
+    text = getattr(failure, "partial_text", None)
+    return text if isinstance(text, str) and text != "" else None
