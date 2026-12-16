@@ -940,9 +940,20 @@ class AgentRuntime:
             # From here every tool the turn runs, a subagent included, runs
             # under this run context (G-366).
             turn_token = _TURN_RUN.set((session.key(), run, run_id))
+            # A step with NO trusted offer (a host's, an older worker's): every
+            # tool its approval requests name is offered PERSON-GATED for the
+            # whole resumed run, resolution and continuation alike (G-387
+            # round 18, A2, the reference's rule): a call to one runs only on
+            # a person's recorded approval of that exact call; neither the
+            # mode's gate setting nor the host's tool policy (wildcard trust
+            # included) waives it. A denied tool stays offered (the
+            # resolution answers its request), and is never callable without
+            # a new approval.
+            person_gated: frozenset[str] = frozenset()
             if scope is not None:
                 names, legacy = scope
                 if legacy:
+                    person_gated = frozenset(names)
                     logging.getLogger(__name__).warning(
                         "Pending approval has no valid stored tool scope; offering the requested tools only."
                     )
@@ -975,6 +986,7 @@ class AgentRuntime:
                     schema,
                     system_prompt,
                     plan_gates,
+                    person_gated=person_gated,
                 )
 
             # A resume (an empty prompt) acts on the decisions recorded since
@@ -1056,6 +1068,7 @@ class AgentRuntime:
                 system_prompt,
                 plan_gates,
                 read_rows=len(stored),
+                person_gated=person_gated,
             )
         except Exception as error:
             # THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A
@@ -1502,6 +1515,7 @@ class AgentRuntime:
         system_prompt: str | None = None,
         plan_gates: Mapping[str, PlanTool] | None = None,
         read_rows: int | None = None,
+        person_gated: frozenset[str] = frozenset(),
     ) -> AgentResponse:
         """``read_rows``: how many rows the thread held when the run read its
         history; a step recorded at or after that index by another writer
@@ -1586,6 +1600,11 @@ class AgentRuntime:
             gated: list[ToolCallInput] = []
             for call in [] if failed_finish else calls:
                 if call.id in unusable:
+                    continue
+                if call.name in person_gated:
+                    # Asked about on the resumed step with no trusted offer
+                    # (A2): a person decides this exact call.
+                    gated.append(call)
                     continue
                 gate = gates.get(call.name)
                 if gate is not None:
