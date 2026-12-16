@@ -410,7 +410,14 @@ def test_takes_no_continuation_the_step_budget_has_no_room_for() -> None:
     assert world.of(RunContinued) == []
 
 
-def test_a_cancel_that_lands_during_the_blank_step_wins_no_continuation_is_sent() -> None:
+@pytest.mark.parametrize("limit", [0, 1, 3])
+def test_a_cancel_that_lands_during_the_blank_step_wins_no_continuation_is_sent(
+    limit: int,
+) -> None:
+    """The cancel is checked FIRST, before the blank_continuations bound (the
+    same order as G-391.4's continue step): with a limit left it sends no
+    continuation, and with none left (0) the run still ends on the cancel,
+    never as a plain ``empty``."""
     context = RunContext.root("cancel-blank", RunBudget(8))
 
     def cancel_on_first(request: int) -> None:
@@ -419,7 +426,11 @@ def test_a_cancel_that_lands_during_the_blank_step_wins_no_continuation_is_sent(
             # is in flight.
             context.ledger.cancel("the operator stopped it")
 
-    world = World([blank_step(), text_step()], on_request=cancel_on_first)
+    world = World(
+        [blank_step(), text_step()],
+        on_request=cancel_on_first,
+        mode_config={"blank_continuations": limit},
+    )
     session = a_session()
 
     response = world.runtime.send(session, "Hello?", context=context)
@@ -428,12 +439,50 @@ def test_a_cancel_that_lands_during_the_blank_step_wins_no_continuation_is_sent(
     assert world.of(RunContinued) == []
     # The run's end reads the cancel exactly as it does for any step.
     assert response.stopped_code == "cancelled"
+    assert response.finish_reason == "budget_exhausted"
     assert response.blank_continuations == 0
     assert response.is_empty is False
+    assert response.outcome != "empty"
+    assert world.finished().finish_reason != "empty"
     rows = session.thread().rows()
     # The blank turn is still kept, flagged; no continuation row was written.
     assert rows[-1].get(ROW_BLANK) is True
     assert not any(row.get(ROW_ORIGIN) == "harness" for row in rows)
+
+
+# G-285 (durable cross-process cancel) is not on this branch's base: there is
+# no Session.cancel() here, and the loop's pre-step gate ends a cancelled run
+# as budget_exhausted / stopped_code "cancelled" (the test above). Once G-285
+# merges, a person's cancel makes that same gate raise run_cancelled, and the
+# blank gate's cancel check reads the durable flag through
+# ledger.exhaustion_code(); this test then runs unchanged.
+@pytest.mark.skip(
+    reason="Waits on G-285: Session.cancel() and run_cancelled are not on this base yet."
+)
+def test_a_person_s_cancel_from_another_session_during_the_blank_step_ends_run_cancelled() -> None:
+    directory = tempfile.mkdtemp(prefix="prism-harness-blank-cancel-")
+    harness = PrismHarness(
+        drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
+        stores={"ephemeral": "memory", "durable": "files"},
+    )
+    worker = harness.for_(Participant("Ada", 1)).session("support")
+    worker.using_mode("chat").using_provider("anthropic").using_model("claude-sonnet-5-5")
+
+    def cancel_from_web(request: int) -> None:
+        if request == 1:
+            web: Any = harness.for_(Participant("Ada", 1)).session("support")
+            run = web.run()
+            web.cancel(run["id"] if isinstance(run, dict) else "")
+
+    world = World([blank_step(), text_step()], on_request=cancel_from_web)
+
+    with pytest.raises(HarnessError) as raised:
+        world.runtime.send(worker, "Hello?")
+
+    assert raised.value.code == "run_cancelled"
+    assert len(world.client.requests) == 1
+    assert world.of(RunContinued) == []
+    assert world.of(RunFinished) == []
 
 
 def test_a_listener_that_raises_on_run_continued_never_stops_the_run() -> None:
