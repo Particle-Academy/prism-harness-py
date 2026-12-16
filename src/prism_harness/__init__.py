@@ -46,6 +46,7 @@ from prism_harness.prompt_cache import (
     plan_breakpoints,
     prefix_digest,
     prompt_cache_key,
+    refuse_sensitive_marks,
 )
 from prism_harness.registration import RegistrationCollision
 from prism_harness.runtime import (
@@ -242,6 +243,7 @@ __all__ = [
     "prefix_digest",
     "prompt_cache_key",
     "record_approval",
+    "refuse_sensitive_marks",
     "schema_name",
     "schema_problems",
     "subagent_from_config",

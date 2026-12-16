@@ -393,7 +393,7 @@ automatic prompt-cache key:
 - `cache.system` is `off`, `5m` or `1h`; `cache.conversation` is `off` or
   `on`; `cache.key` is `off` or `auto`. An unknown key or value is refused
   with `mode_malformed`, never ignored.
-- `sensitive: true` defaults `conversation` to `off`.
+- `sensitive: true` never caches context or conversation (see below).
 - `context_position` is `conversation` (the default) or `system_prompt`, the
   old behaviour, where volatile context is appended to the system prompt.
 - A session may NARROW its mode's policy (`session.using_cache(CachePolicy.off())`), never widen it: a
@@ -422,7 +422,23 @@ the same JSON the PHP reference's `PromptLayout::toArray()` returns:
   first; the harness drops its own, never yours. Count any mark your client
   adds against the same four.
 
-A client that predates the layout reads `system_prompt` and is unchanged.
+Each request carries its own copy of the layout, so a client may change it
+freely. A client that predates the layout reads `system_prompt` and is unchanged.
+
+**Stable context and sensitive modes.** Context is Volatile unless its source
+explicitly declares it Stable; nothing is Stable by default. Stable text
+joins the cached system block, so it is shared with every later request that
+hits that cache: never declare per-user or per-tenant text Stable. A mode
+flagged `sensitive` goes further, whatever its sources declare:
+
+- every context is Volatile, so none of it sits in the cached block;
+- conversation caching is off (declaring it on is refused with
+  `mode_malformed`);
+- a host cache mark after the system prompt (`provider_options.cache_control`,
+  `tool_result_cache_type`, or a marked message) is refused with
+  `cache_policy_widened` before anything is sent, because it would cache the
+  context and the conversation;
+- context never feeds the prompt-cache key, sensitive or not.
 
 ## Structured turns
 

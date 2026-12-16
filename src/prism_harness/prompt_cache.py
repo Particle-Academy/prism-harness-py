@@ -25,6 +25,7 @@ __all__ = [
     "plan_breakpoints",
     "prefix_digest",
     "prompt_cache_key",
+    "refuse_sensitive_marks",
 ]
 
 _SYSTEM = ("off", "5m", "1h")
@@ -88,12 +89,19 @@ class CachePolicy:
         system = declared.get("system")
         conversation = declared.get("conversation")
         key = declared.get("key")
-
-        return cls(
+        policy = cls(
             defaults.system if system is None else system,
             defaults.conversation if conversation is None else conversation,
             defaults.key if key is None else key,
         )
+        # A sensitive conversation is never written to the provider's cache:
+        # declaring it on is refused, not quietly honoured.
+        if sensitive and policy.conversation != "off":
+            raise HarnessError(
+                ErrorCode.MODE_MALFORMED, "A sensitive mode may not cache its conversation."
+            )
+
+        return policy
 
     def narrowed_by(self, requested: CachePolicy | None) -> CachePolicy:
         """This policy narrowed by a run's request; a request wider on any axis
@@ -185,6 +193,23 @@ def host_marks_from_options(options: Mapping[str, Any]) -> list[dict[str, str]]:
     return marks
 
 
+def refuse_sensitive_marks(
+    provider_name: str, sensitive: bool, host: Sequence[Mapping[str, str]]
+) -> None:
+    """A sensitive mode's context and conversation never sit before a cache
+    mark. The harness places none after the mode prompt (its conversation mark
+    is off), so a host's mark after it would cache them: refused with
+    ``cache_policy_widened``. Only providers the harness marks."""
+    if not sensitive or _ascii_lower(provider_name) not in _MARK_PROVIDERS:
+        return
+    if any(mark["at"] != "tools" for mark in host):
+        raise HarnessError(
+            ErrorCode.CACHE_POLICY_WIDENED,
+            "A sensitive mode's context and conversation may not sit before a cache mark; "
+            "remove the host's cache marks after the system prompt from this mode.",
+        )
+
+
 def _blank(text: str) -> bool:
     return all(char in _PHP_TRIM for char in text)
 
@@ -262,6 +287,7 @@ def build_prompt_layout(
     host_marks: Sequence[Mapping[str, str]],
     position: str,
     new_user_turn: bool,
+    sensitive: bool = False,
 ) -> dict[str, Any]:
     """How one run's request is laid out for the provider's prompt cache.
 
@@ -273,6 +299,10 @@ def build_prompt_layout(
     ``messages``). ``system_prompt`` is the opt-back.
     """
     provider = _ascii_lower(provider_name)
+    # A sensitive conversation is never cached, however the policy was built (a
+    # mode constructed directly skips the declaration check).
+    if sensitive and policy.conversation != "off":
+        policy = CachePolicy(policy.system, "off", policy.key)
     stable: list[str] = []
     volatile: list[str] = []
     every: list[str] = [] if base == "" else [base]
@@ -281,7 +311,10 @@ def build_prompt_layout(
         if _blank(text):
             continue
         every.append(text)
-        (stable if context["stable"] is True else volatile).append(text)
+        # Stable only by an explicit True, and never in a sensitive mode:
+        # Stable text joins block #1, under the system mark.
+        (stable if context["stable"] is True and not sensitive else volatile).append(text)
+    refuse_sensitive_marks(provider, sensitive, host_marks)
     key = prompt_cache_key(provider, model, base, tool_names, policy)
 
     if position == "system_prompt":

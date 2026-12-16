@@ -9,6 +9,7 @@ import math
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -37,6 +38,7 @@ from prism_harness.prompt_cache import (
     build_prompt_layout,
     context_index,
     host_marks_from_options,
+    refuse_sensitive_marks,
 )
 from prism_harness.run_budgets import allowance, fail_closed, steps_used
 from prism_harness.run_starts import StartRefused, gate
@@ -856,6 +858,8 @@ class AgentRuntime:
             # G-391.2: refused before anything is recorded when the session
             # asks for more caching than the mode allows.
             cache_policy = mode.cache.narrowed_by(session.cache_policy())
+            host_marks = host_marks_from_options(mode.provider_options)
+            refuse_sensitive_marks(provider, mode.sensitive, host_marks)
             if session.agent is None and not self._narrow_requested_tools:
                 resolved = self._tools.resolve(
                     list(tool_names) if tool_names else mode.tools, session
@@ -987,9 +991,10 @@ class AgentRuntime:
                 [] if plan_context == "" else [{"text": plan_context, "stable": False}],
                 cache_policy,
                 [tool.name for tool in offered],
-                host_marks_from_options(mode.provider_options),
+                host_marks,
                 mode.context_position,
                 prompt != "",
+                mode.sensitive,
             )
 
             if started is None and (run.ledger.cancelled or _time_spent(run)):
@@ -1598,7 +1603,9 @@ class AgentRuntime:
                 model=model,
                 provider_options=mode.provider_options,
                 schema=schema,
-                layout=layout,
+                # Each request its own copy: a client that edits the layout it
+                # was handed never changes a later step of the same run.
+                layout=None if layout is None else deepcopy(layout),
                 context_index=None if layout is None else context_index(layout, messages),
             )
             if run.budget.max_output_tokens_per_call is not None:
