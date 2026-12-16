@@ -451,6 +451,62 @@ def test_a_listener_that_raises_on_run_continued_never_stops_the_run() -> None:
     assert response.outcome == "completed"
 
 
+def test_a_row_another_writer_records_before_the_continuation_is_never_followed_by_it() -> None:
+    world = World([blank_step(), text_step("Answered the host.")])
+    session = a_session()
+
+    def host_writes(event: HarnessEvent) -> None:
+        if isinstance(event, RunContinued):
+            session.thread().record([{"type": "user", "content": "A host note."}])
+
+    world.bus.listen(host_writes)
+
+    response = world.runtime.send(session, "Hello?")
+
+    rows, _ = transcript(session)
+    # No harness text after another writer's row: the next step is asked
+    # with the thread as it stands.
+    assert not any(row.get(ROW_ORIGIN) == "harness" for row in rows)
+    assert [row["type"] for row in rows] == ["user", "assistant", "user", "assistant"]
+    assert world.client.requests[1].messages[-1]["content"] == "A host note."
+    assert response.text == "Answered the host."
+
+
+def test_a_step_another_writer_parks_before_the_continuation_is_never_denied_by_it() -> None:
+    world = World([blank_step(), text_step()])
+    session = a_session()
+
+    def host_parks(event: HarnessEvent) -> None:
+        if isinstance(event, RunContinued):
+            session.thread().record(
+                [
+                    {
+                        "type": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": "host_1", "name": "lookup", "arguments": {"q": "x"}}],
+                        "additional_content": {},
+                        "tool_approval_requests": [
+                            {"approval_id": "apr_host", "tool_call_id": "host_1"}
+                        ],
+                    }
+                ]
+            )
+
+    world.bus.listen(host_parks)
+
+    with pytest.raises(HarnessError) as raised:
+        world.runtime.send(session, "Hello?")
+
+    assert raised.value.code == "run_not_permitted"
+    assert "(parked_elsewhere)" in str(raised.value)
+    assert len(world.client.requests) == 1
+    rows = session.thread().rows()
+    assert not any(row.get(ROW_ORIGIN) == "harness" for row in rows)
+    # The host's step still waits on its person: nothing denied it.
+    assert rows[-1]["type"] == "assistant"
+    assert not any(row.get("type") == "tool_result" for row in rows)
+
+
 # -- what counts as blank ---------------------------------------------------
 
 
