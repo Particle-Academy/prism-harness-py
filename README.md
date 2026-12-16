@@ -363,6 +363,44 @@ What one run tree is:
 Every event of a named agent's run carries `harness_agent`. A legacy run's events
 leave it out of `HarnessEvents.to_dict()`, so their shape is unchanged.
 
+## Media input bound
+
+`media_input_bound(parts, price, *, provider, base_tokens, server_tools=False,
+inspector=None, counter=None)` bounds what one call's documents, audio and video
+can cost before it is sent. It is the same function as PHP's
+`MediaInputBound::compute` and TypeScript's `mediaInputBound`, and the
+`harness-media-bound` corpus pins all three. The Python runtime has no USD call
+cap yet, so nothing in this package calls it.
+
+Each `MediaPart(kind, transport, bytes, media=None)` (`document`, `audio` or
+`video`; `inline`, `file_id`, `url` or `text`) is reserved at the smallest upper
+bound the price entry justifies, then the call is capped at
+`contextWindowTokens`:
+
+- `inspector`: the pages or seconds a host `inspector(part)` reports as
+  `MediaUnits`, rounded up;
+- `bytes`: inline audio or video at the host's `audioMinBytesPerSecond` /
+  `videoMinBytesPerSecond` (no default), and a `text` document at one token per
+  byte;
+- `provider_cap`: `maxDocumentPagesPerRequest`, `maxAudioSecondsPerRequest`,
+  `maxVideoSecondsPerRequest`;
+- `context_window`: the whole window, when nothing above bounds the part;
+- `counted`: with `countPolicy: "provider"`, a host `counter(part)` count plus
+  `countMargin` (default 25%), which can only lower a bound.
+
+`to_dict()` has the same camelCase keys as the other languages: `inputTokens`,
+`mediaTokens`, `mediaUsd`, `parts` (`kind`, `source`, `units`, `tokens`, `usd`)
+and `diagnostics` (`media_inspector_failed`, `input_counter_failed`,
+`input_window_bound`). An inspector or counter that raises or answers something
+unusable is ignored, never trusted, and never refuses the call.
+
+It raises `HarnessError` with `media_unsupported` for media the provider does
+not accept (audio and video on Anthropic), and `budget_input_unbounded` for a
+part with no bound (no structural bound and no window, or server tools, which
+can bill past the window), a per-page or per-minute USD rate with unknown units,
+or any present but invalid price key: a key is never read as unset because it
+was mistyped.
+
 ## What your model client receives
 
 `request.messages` is the thread, oldest first, in the shape the PHP reference

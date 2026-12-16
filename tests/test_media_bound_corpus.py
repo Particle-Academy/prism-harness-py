@@ -116,16 +116,17 @@ def test_an_unusable_inspector_value_is_ignored(reported: MediaUnits) -> None:
     assert bound.diagnostics == ("media_inspector_failed",)
 
 
-def test_a_huge_integer_from_the_inspector_saturates() -> None:
+def test_an_integer_too_large_for_a_double_is_ignored_like_infinity() -> None:
+    # PHP and JS cannot hold 10**400 as an integer; as a double it is infinite.
     bound = media_input_bound(
         [FILE_PDF],
-        {"documentPageTokenBound": 1},
+        CAPPED,
         provider="anthropic",
         base_tokens=0,
         inspector=lambda _p: MediaUnits(pages=10**400),
     )
-    assert bound.input_tokens == MAX_TOKENS
-    assert bound.diagnostics == ()
+    assert bound.parts[0].source == "provider_cap"
+    assert bound.diagnostics == ("media_inspector_failed",)
 
 
 @pytest.mark.parametrize("counted", [True, False, "1000", -1, 1.5, math.nan, MAX_TOKENS + 1, None])
@@ -165,7 +166,7 @@ def test_a_text_document_needs_a_whole_byte_count(size: Any) -> None:
 
 def test_boolean_inline_bytes_give_no_byte_bound() -> None:
     bound = media_input_bound(
-        [MediaPart("audio", "inline", True)],  # type: ignore[arg-type]
+        [MediaPart("audio", "inline", True)],
         {
             "audioSecondTokenBound": 32,
             "audioMinBytesPerSecond": 500,
