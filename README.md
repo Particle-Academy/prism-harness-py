@@ -652,6 +652,14 @@ nothing.
   turn on the child continues that tree. A plan whose step turn was
   cancelled, or whose step is held on an approval of a cancelled run, is
   blocked with `run_cancelled`, and `resume()` continues it with a new run.
+- **A cancelled run is never continued.** An empty-prompt turn on a session
+  whose current run was cancelled (parked, stopped while running, or in a
+  tree cancelled later) raises `run_cancelled` before anything begins: no
+  run, no thread row, no event, no provider call. A new message is a new turn
+  and runs. A turn that would continue a cancelled run tree is recorded as a
+  run that ended `cancelled`, with `run.cancelled` and no `run.started`.
+  Wherever `session.run()` reads `status == "cancelled"`, it also reads
+  `failure == "cancelled"`.
 - **The outcome.** `ok`: the flag is set (a repeat cancel of a run still
   running is `ok` again, and announces nothing). `not-running`: one of this
   session's runs (its current one or one of its last 20) that has already

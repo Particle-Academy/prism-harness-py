@@ -283,6 +283,27 @@ class RunTrees:
             member["begin_steps"] = begin_steps
             member["budget"] = run
 
+    def _route(self, session: Session, run_id: str, member: Mapping[str, Any]) -> str | None:
+        """How a starting run joins the tree its membership names: ``open``,
+        ``continue``, or None when it joins no durable tree."""
+        route = member["route"]
+        if route not in ("open", "continue"):
+            return None
+        tree: Tree = {"session": member["tree"]["session"], "run": member["tree"]["run"]}
+        resumed = route == "open" and tree["run"] != run_id
+        if route == "open" and (resumed or _record_of(session, tree) is not None):
+            return "continue"
+        return str(route)
+
+    def continues_cancelled(self, session: Session, run_id: str, member: Mapping[str, Any]) -> bool:
+        """Whether a run that has just begun continues a run tree a person
+        cancelled (G-285). Such a turn is closed cancelled with no RunStarted
+        (hrc-0014): it never started anything."""
+        if self._route(session, run_id, member) != "continue":
+            return False
+        tree: Tree = {"session": member["tree"]["session"], "run": member["tree"]["run"]}
+        return tree_cancelled(session, tree)
+
     def member(self, run_id: str) -> dict[str, Any] | None:
         """The recorded membership of a live run, or None."""
         found = self.members.get(run_id)
@@ -316,13 +337,11 @@ class RunTrees:
         decisions recorded for it, which makes no provider call (G-387). The
         runtime refuses a turn with a new prompt and nothing left.
         """
-        route = member["route"]
-        if route not in ("open", "continue"):
+        route = self._route(session, run_id, member)
+        if route is None:
             return run, None
         tree: Tree = {"session": member["tree"]["session"], "run": member["tree"]["run"]}
-        resumed = route == "open" and tree["run"] != run_id
-        if route == "open" and (resumed or _record_of(session, tree) is not None):
-            route = "continue"
+        resumed = member["route"] == "open" and tree["run"] != run_id
         # A turn continuing a run tree a person cancelled never runs (G-285):
         # the person stopped the whole tree, this run included.
         if route == "continue" and tree_cancelled(session, tree):

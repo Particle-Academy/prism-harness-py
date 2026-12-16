@@ -19,6 +19,11 @@
   yet acted on, is settled at once: its approvals read `cancelled`
   (`session.approval_status()`), deciding one raises `approval_not_pending`,
   and an empty-prompt resume raises `run_cancelled` with no provider call.
+- An empty-prompt resume of any cancelled run (parked, stopped while running,
+  or in a tree cancelled later) is refused before it begins: no run, no row,
+  no event. `session.run()` reads `failure: "cancelled"` wherever it reads
+  `status: "cancelled"`. A turn refused for continuing a cancelled run tree
+  ends `cancelled` with `run.cancelled` and no `run.started`.
 - Cancelling a run marks the run tree it began in: every run of that tree
   (children, a subagent child parked on an approval, a root parked on its own
   approval) stops, and no later turn continues it. A plan whose step turn was

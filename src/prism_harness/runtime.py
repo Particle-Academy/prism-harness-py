@@ -849,6 +849,11 @@ class AgentRuntime:
             # Recorded before any tool can run, so a child started from this
             # turn finds it; dropped when the run finishes.
             self._trees.record(session, run_id, member, run)
+            # A turn continuing a run tree a person cancelled began (it is in
+            # the record), but never starts: it is closed cancelled with its
+            # own run.cancelled and no run.started (G-285 R2, hrc-0014).
+            if self._trees.continues_cancelled(session, run_id, member):
+                raise HarnessError.run_cancelled()
             self._emit(
                 RunStarted(
                     run_id=run_id,
