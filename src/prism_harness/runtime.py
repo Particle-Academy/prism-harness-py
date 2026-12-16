@@ -21,6 +21,8 @@ from prism_harness.events import (
     HarnessEvent,
     HarnessEvents,
     RunAwaitingTool,
+    RunCancelled,
+    RunCancelRequested,
     RunFailed,
     RunFinished,
     RunStarted,
@@ -34,6 +36,7 @@ from prism_harness.failures import class_label, failure_of, harness_code
 from prism_harness.fallback import (
     ANSWERED_BY,
     MAX_BACKOFF_MS,
+    CountedTool,
     FallbackBinding,
     FallbackPlan,
     FallbackTimer,
@@ -49,7 +52,7 @@ from prism_harness.pending_tools import (
     EXPIRED_TEXT,
     MARKER,
     NOT_HERE,
-    NOT_STARTED,
+    RUN_CANCELLED,
     CompleteOutcome,
     PendingTool,
     call_for,
@@ -1893,7 +1896,7 @@ class AgentRuntime:
             # The tools that outlast this turn (G-391.6 A): only a call run
             # here, inside the model step, may go pending.
             opened: list[dict[str, Any]] = []
-            opener = functools.partial(self._open_pending, session, run_id, opened)
+            opener = functools.partial(self._open_pending, session, run, run_id, opened)
             indexes: list[int] = []
             for index, call in enumerate(calls):
                 if call in gated:
@@ -2140,6 +2143,12 @@ class AgentRuntime:
             binding = fallback.current
             attempted.append(binding)
             sent = fallback.request_for(request, binding)
+            # Every dispatch of an offered tool during the attempt is counted
+            # (round 3, F5): a client may run tools itself inside the call (a
+            # provider SDK's own tool loop). One that ran means the attempt
+            # never falls back, whatever its failure.
+            dispatched = [0]
+            sent = replace(sent, tools=[CountedTool(tool, dispatched) for tool in sent.tools])
             if request.max_output_tokens is not None:
                 object.__setattr__(sent, "_max_output_tokens", request.max_output_tokens)
             run.ledger.record_steps(1)
@@ -2147,7 +2156,12 @@ class AgentRuntime:
                 response = self._client(sent)
             except Exception as failure:
                 if (
-                    fallback.next(failure, request.messages, attempted, run.ledger.cancelled)
+                    fallback.next(
+                        failure,
+                        request.messages,
+                        attempted,
+                        run.ledger.cancelled or dispatched[0] > 0,
+                    )
                     is None
                 ):
                     raise
@@ -2701,6 +2715,7 @@ class AgentRuntime:
     def _open_pending(
         self,
         session: Session,
+        run: RunContext,
         run_id: str,
         opened: list[dict[str, Any]],
         call: ToolCallInput,
@@ -2713,6 +2728,10 @@ class AgentRuntime:
         refusal = refusal_of(pending)
         if refusal is not None:
             return tool_result_entry(call, refusal)
+        # A run cancelled by now (a tool earlier in the step, or this tool's
+        # own handler) starts no job and keeps no record (round 3, F1).
+        if run.ledger.cancelled:
+            return tool_result_entry(call, RUN_CANCELLED)
         deadline = pending.deadline_seconds
         assert isinstance(deadline, int)
         # The capability lives in ONE place, a list cleared on every exit of
@@ -2746,11 +2765,19 @@ class AgentRuntime:
             # DURABLE BEFORE THE JOB STARTS.
             if not session.lock(write, *self._locks(session)):
                 return tool_result_entry(call, NOT_HERE)
+            # Again right before the job starts: a cancel between the write
+            # and here starts nothing, and the entry is dropped.
+            if run.ledger.cancelled:
+                secret.clear()
+                _quietly(forget)
+                return tool_result_entry(call, RUN_CANCELLED)
             pending.start(secret[0])
         except Exception:  # noqa: BLE001 - its text is never read: it may carry the capability
+            # start may have dispatched the job before it raised (round 3,
+            # F4): the interrupted text, never "Not run".
             secret.clear()
             _quietly(forget)
-            return tool_result_entry(call, NOT_STARTED)
+            return tool_result_entry(call, INTERRUPTED_RESULT)
         except BaseException as stop:  # noqa: BLE001 - re-raised, stripped
             # Host code stopping the process: it propagates, but stripped of
             # anything start put in it (its message, its frames, its chain).
@@ -2995,10 +3022,23 @@ class AgentRuntime:
         This port has no general run cancel yet (G-285): this is the one
         state in which a run can be cancelled from outside its process."""
 
-        def change(live: Session) -> bool:
+        def change(live: Session) -> str | None:
             record = live.pending_tool_record()
             if record is None or record.get("run_id") != run_id or not record.get("held"):
-                return False
+                return None
+            live._cached_state = None
+            current = live.run()
+            status = current.get("status") if current is not None else None
+            if current is None or current.get("id") != run_id:
+                return None
+            # Waiting on its tools, or ENDED (only these named statuses) while
+            # its step was held, which still blocks the session (round 3, F3).
+            if status == "awaiting_tool":
+                state = "awaiting_tool"
+            elif status in ("failed", "completed"):
+                state = "ended_holding"
+            else:
+                return None
             for call in calls_of(record):
                 if call.get("status") in ("pending", "starting"):
                     call["status"], call["output"] = "cancelled", CANCELLED_TEXT
@@ -3016,19 +3056,40 @@ class AgentRuntime:
                     ],
                 }
             )
-            # A run that failed after its step was held keeps its failed
-            # status; only a run still awaiting its tools ends cancelled.
-            live._cached_state = None
-            current = live.run()
-            if (
-                current is not None
-                and current.get("id") == run_id
-                and current.get("status") == "awaiting_tool"
-            ):
-                live.cancel_awaiting_run(run_id)
-            return True
+            # The run reads cancelled, as the event pair says.
+            live.cancel_awaiting_run(run_id)
+            return state
 
-        return bool(session.lock(change, *self._locks(session, self._completion_wait(session))))
+        state = session.lock(change, *self._locks(session, self._completion_wait(session)))
+        if state is None:
+            return False
+        run = session.run() or {}
+        parent = run.get("parent_run_id")
+        root = run.get("root_run_id")
+        parent_id = parent if isinstance(parent, str) else None
+        root_id = root if isinstance(root, str) else None
+        self._emit(
+            RunCancelRequested(
+                run_id=run_id,
+                session_key=session.key(),
+                parent_run_id=parent_id,
+                root_run_id=root_id,
+                harness_agent=session.agent,
+                state=state,
+                at=_now(),
+            )
+        )
+        self._emit(
+            RunCancelled(
+                run_id=run_id,
+                session_key=session.key(),
+                parent_run_id=parent_id,
+                root_run_id=root_id,
+                harness_agent=session.agent,
+                at=_now(),
+            )
+        )
+        return True
 
     def pending_tools(self, session: Session) -> list[dict[str, Any]]:
         """The calls this session's turn is waiting on. Never a capability

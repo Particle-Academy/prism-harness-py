@@ -1325,7 +1325,6 @@ def test_a_cancel_from_inside_the_pending_tools_own_handler_starts_nothing() -> 
     assert world.of(RunAwaitingTool) == []
 
 
-
 def _cancel_pair(world: World) -> list[tuple[str, object]]:
     return [
         (HarnessEvents.to_dict(event)["type"], HarnessEvents.to_dict(event).get("state"))

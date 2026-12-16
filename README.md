@@ -431,6 +431,14 @@ runtime = AgentRuntime(client=client, modes=modes, tools=tools, config={
 - Limit windows are read from 429s and from `LlmResponse.rate_limits`, per
   account, provider and base URL (`provider_urls`). A window never read is
   unknown, never full; an empty one with no reset holds for 60 seconds.
+- **A tool that ran blocks the fallback.** With a chain, each attempt's
+  `request.tools` are counting wrappers around your tools (same name and
+  attributes; the tool itself is `__wrapped__`). If your client runs a tool
+  itself inside the call (a provider SDK's own tool loop) and the attempt then
+  fails, the step never falls back, whatever the failure, a rate limit
+  included. This port has no core dispatch hook to count through; the
+  wrappers are that count, and they go once a core `before_tool_dispatch`
+  hook counts every dispatch.
 - `run.fell_back` and `run.fallback_skipped` say what happened.
 - A host context may narrow the chain for one run: `context.with_fallback([...])`.
 
@@ -440,6 +448,11 @@ A tool whose work takes longer than a turn returns `pending_tool(start,
 deadline_seconds, handle)`. The harness records the call durably, then calls
 `start(capability)` once with a fresh capability (`phc_` and 64 hex digits).
 Only its SHA-256 is stored; the capability is never logged, evented or kept.
+If the run was cancelled by then (by this tool's own handler or a call before
+it in the step), `start` is not called, nothing is recorded, and the result
+reads "Not run: the run was cancelled.". If `start` raises, the result reads
+"Tool call was interrupted, it may have run", because it may have dispatched
+the job first; the error's text is never used.
 
 ```python
 from prism_harness import CompleteOutcome, pending_tool
@@ -469,9 +482,11 @@ runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
   run with no steps left is settled and not resumed.
 - `expire_pending_tools(session)` settles calls past their deadline;
   `cancel_awaiting_tool(session, run_id)` ends them "Tool call was
-  interrupted, it may have run" (each had started) and the run `cancelled`
-  (a run that failed after its step was held stays `failed`), with no
-  resume. `pending_tools(session)` lists them, never with a hash.
+  interrupted, it may have run" (each had started), emits
+  `run.cancel_requested` (state `awaiting_tool`) and `run.cancelled`, and the
+  run reads `cancelled`, with no resume. A run that ended (`failed` or
+  `completed`) while its step was held still blocks the session; cancel it the
+  same way (state `ended_holding`). `pending_tools(session)` lists them, never with a hash.
 - While a call is pending, a new message, a decision and clearing the thread
   are refused (`awaiting_tool`). Deadlines are 1 second to 1 day (default one
   hour).

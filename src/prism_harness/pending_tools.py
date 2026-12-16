@@ -40,8 +40,8 @@ __all__ = [
     "MAX_DEADLINE",
     "MIN_DEADLINE",
     "NOT_HERE",
-    "NOT_STARTED",
     "PENDING_TEXT",
+    "RUN_CANCELLED",
     "CompleteOutcome",
     "PendingTool",
     "pending_tool",
@@ -52,7 +52,9 @@ PENDING_TEXT = "Pending: this tool is still running; its result will follow when
 NOT_HERE = "Not run: this tool can go pending only inside a harness model step."
 BAD_DEADLINE = "Not run: a pending tool's deadline must be between 1 and 86400 seconds."
 BAD_HANDLE = "Not run: a pending tool's handle is malformed."
-NOT_STARTED = "Not run: the tool could not start."
+#: A pending call whose run was cancelled before its job could start
+#: (G-391.6 round 3): start is never called and nothing is recorded.
+RUN_CANCELLED = "Not run: the run was cancelled."
 EXPIRED_TEXT = "Error: the tool did not complete before its deadline."
 #: A pending call of a run cancelled while it waited (G-391.6 R2 as
 #: amended). Every held call STARTED, so it may have run: the standard

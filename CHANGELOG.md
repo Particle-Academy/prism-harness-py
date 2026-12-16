@@ -15,7 +15,8 @@
 - Tools that outlast their turn (G-391.6 A): `pending_tool()`,
   `AgentRuntime.complete_tool()`, `expire_pending_tools()`,
   `cancel_awaiting_tool()`, `pending_tools()`, the `awaiting_tool` run status
-  and refusal, the `run.awaiting_tool` event, `AgentResponse.awaiting_tool`,
+  and refusal, the `run.awaiting_tool` event, `run.cancel_requested` /
+  `run.cancelled` for a cancelled waiting run, `AgentResponse.awaiting_tool`,
   and the `held` task state. Capabilities are stored only as SHA-256 and
   compared in constant time.
 

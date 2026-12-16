@@ -13,6 +13,8 @@ __all__ = [
     "HarnessListener",
     "PlanUpdated",
     "RunAwaitingTool",
+    "RunCancelRequested",
+    "RunCancelled",
     "RunFailed",
     "RunFallbackSkipped",
     "RunFellBack",
@@ -117,6 +119,38 @@ class RunFallbackSkipped:
     reason: str = ""
     at: str = ""
     harness_agent: str | None = None
+
+
+@dataclass(frozen=True)
+class RunCancelRequested:
+    """A run was asked to stop, emitted BEFORE :class:`RunCancelled` (the
+    G-285 event, this port's subset). ``state`` here is ``awaiting_tool`` (it
+    waited on tools that outlast its turn) or ``ended_holding`` (it had
+    already ended, failed or completed, while its step was held); either
+    way its pending calls are settled and it never resumes (G-391.6)."""
+
+    type: str = field(default="run.cancel_requested", init=False)
+    run_id: str = ""
+    session_key: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
+    harness_agent: str | None = None
+    state: str = "running"
+    at: str = ""
+
+
+@dataclass(frozen=True)
+class RunCancelled:
+    """A run ended because it was cancelled (G-285). Emitted INSTEAD of
+    ``run.finished`` or ``run.failed``, never beside them."""
+
+    type: str = field(default="run.cancelled", init=False)
+    run_id: str = ""
+    session_key: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
+    harness_agent: str | None = None
+    at: str = ""
 
 
 @dataclass(frozen=True)
@@ -250,6 +284,8 @@ HarnessEvent = (
     | RunFellBack
     | RunFallbackSkipped
     | RunAwaitingTool
+    | RunCancelRequested
+    | RunCancelled
 )
 HarnessListener = Callable[[HarnessEvent], None]
 

@@ -37,6 +37,7 @@ __all__ = [
     "RATE_LIMITED",
     "SERVER_ERROR",
     "STALLED",
+    "CountedTool",
     "FallbackBinding",
     "FallbackPlan",
     "FallbackTimer",
@@ -660,6 +661,29 @@ def assert_priced(pricing: object, provider: str, model: str) -> None:
 
 
 # -- one run's plan ------------------------------------------------------------
+
+
+class CountedTool:
+    """An offered tool as an attempt's request carries it when the run has a
+    fallback chain (G-391.6 round 3, F5): the same name and attributes, and
+    every ``handle`` call counted, so a step whose failed attempt dispatched
+    a tool (a client that runs tools itself) never falls back. The tool
+    itself is ``__wrapped__``."""
+
+    def __init__(self, tool: Any, counter: list[int]) -> None:
+        self.__wrapped__ = tool
+        self._counter = counter
+
+    @property
+    def name(self) -> str:
+        return str(self.__wrapped__.name)
+
+    def handle(self, args: dict[str, Any]) -> Any:
+        self._counter[0] += 1
+        return self.__wrapped__.handle(args)
+
+    def __getattr__(self, attribute: str) -> Any:
+        return getattr(self.__wrapped__, attribute)
 
 
 class FallbackPlan:
