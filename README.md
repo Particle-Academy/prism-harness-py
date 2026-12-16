@@ -431,14 +431,6 @@ runtime = AgentRuntime(client=client, modes=modes, tools=tools, config={
 - Limit windows are read from 429s and from `LlmResponse.rate_limits`, per
   account, provider and base URL (`provider_urls`). A window never read is
   unknown, never full; an empty one with no reset holds for 60 seconds.
-- **A tool that ran blocks the fallback.** With a chain, each attempt's
-  `request.tools` are counting wrappers around your tools (same name and
-  attributes; the tool itself is `__wrapped__`). If your client runs a tool
-  itself inside the call (a provider SDK's own tool loop) and the attempt then
-  fails, the step never falls back, whatever the failure, a rate limit
-  included. This port has no core dispatch hook to count through; the
-  wrappers are that count, and they go once a core `before_tool_dispatch`
-  hook counts every dispatch.
 - `run.fell_back` and `run.fallback_skipped` say what happened.
 - A host context may narrow the chain for one run: `context.with_fallback([...])`.
 

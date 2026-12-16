@@ -37,7 +37,6 @@ from prism_harness.failures import class_label, failure_of, harness_code
 from prism_harness.fallback import (
     ANSWERED_BY,
     MAX_BACKOFF_MS,
-    CountedTool,
     FallbackBinding,
     FallbackPlan,
     FallbackTimer,
@@ -2123,9 +2122,10 @@ class AgentRuntime:
         charged what its client reported, so a fallback never resets a
         budget. A step falls back only when the failure is an availability
         failure, the run was not cancelled, and the step's cap
-        (``step_retries``) is not reached; no tool runs during an attempt here
-        (the step's calls run after its answer). Otherwise the ORIGINAL
-        failure is raised."""
+        (``step_retries``) is not reached. The harness runs no tool during an
+        attempt (the step's calls run after its answer); that no CLIENT can
+        either is G-470's (``request.tools`` carries descriptors only).
+        Otherwise the ORIGINAL failure is raised."""
         attempted: list[FallbackBinding] = []
         while True:
             if attempted:
@@ -2144,12 +2144,6 @@ class AgentRuntime:
             binding = fallback.current
             attempted.append(binding)
             sent = fallback.request_for(request, binding)
-            # Every dispatch of an offered tool during the attempt is counted
-            # (round 3, F5): a client may run tools itself inside the call (a
-            # provider SDK's own tool loop). One that ran means the attempt
-            # never falls back, whatever its failure.
-            dispatched = [0]
-            sent = replace(sent, tools=[CountedTool(tool, dispatched) for tool in sent.tools])
             if request.max_output_tokens is not None:
                 object.__setattr__(sent, "_max_output_tokens", request.max_output_tokens)
             run.ledger.record_steps(1)
@@ -2161,7 +2155,7 @@ class AgentRuntime:
                         failure,
                         request.messages,
                         attempted,
-                        run.ledger.cancelled or dispatched[0] > 0,
+                        run.ledger.cancelled,
                     )
                     is None
                 ):

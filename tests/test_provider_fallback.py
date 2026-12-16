@@ -955,7 +955,6 @@ def test_r8_the_backoff_is_capped_at_five_seconds() -> None:
     assert waits == [5000]
 
 
-
 @pytest.mark.xfail(strict=True, reason="awaits G-470")
 def test_f5_nothing_callable_is_reachable_from_request_tools() -> None:
     """The contract G-470 makes true: request.tools carries descriptors
