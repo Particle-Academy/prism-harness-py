@@ -215,6 +215,13 @@ class AgentResponse:
     #: cancelled. What a model is told about a stop is chosen from this code,
     #: never from ``stopped_because`` (G-387).
     stopped_code: str | None = None
+    #: True when the run is ``awaiting_approval`` with NO pending approval
+    #: listed: its own step is still the paused one, and every approval it
+    #: asked for was decided meanwhile (G-387 round 17 decision 8; round 18,
+    #: A20; the reference's ``decidedAwaitingResume``). A send with an empty
+    #: prompt acts on the decisions. A stream consumer must not wait for an
+    #: approval to appear.
+    decided_awaiting_resume: bool = False
 
 
 @dataclass(frozen=True)
@@ -1872,22 +1879,24 @@ class AgentRuntime:
                         stopped_because=why,
                     )
                     return ended if schema is None else _structured(ended, None)
+                listed = [
+                    PendingApproval(
+                        id=request["approval_id"],
+                        tool=call.name,
+                        arguments=dict(call.arguments),
+                        tool_call_id=call.id,
+                    )
+                    for call, request in zip(gated, requests, strict=True)
+                    if request["approval_id"] in still
+                ]
                 parked = AgentResponse(
                     run_id=run_id,
                     text=text,
                     steps=run.ledger.steps,
                     tool_calls=called,
                     finish_reason="awaiting_approval",
-                    pending_approvals=[
-                        PendingApproval(
-                            id=request["approval_id"],
-                            tool=call.name,
-                            arguments=dict(call.arguments),
-                            tool_call_id=call.id,
-                        )
-                        for call, request in zip(gated, requests, strict=True)
-                        if request["approval_id"] in still
-                    ],
+                    pending_approvals=listed,
+                    decided_awaiting_resume=listed == [],
                 )
                 # A structured turn that parks answers in the structured shape,
                 # with no document yet, as a spent one does.
@@ -2708,6 +2717,7 @@ def _structured(response: AgentResponse, document: Any) -> StructuredAgentRespon
         pending_approvals=response.pending_approvals,
         stopped_because=response.stopped_because,
         stopped_code=response.stopped_code,
+        decided_awaiting_resume=response.decided_awaiting_resume,
         structured=document,
     )
 
