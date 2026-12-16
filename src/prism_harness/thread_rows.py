@@ -312,7 +312,10 @@ def _provider_items(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
             sent["tool_approval_requests"] = []
         seen.update(_item_ids(sent))
         if dropped:
-            drop, drop_all = (dropped, False) if calls else (None, True)
+            # Only an id no call still sent carries: a call that kept the id
+            # (the first of two calls of this row sharing it) keeps its
+            # result, and the fold sends no second result for it.
+            drop, drop_all = (dropped - own, False) if calls else (None, True)
         if not calls and sent.get("content", "") in ("", None):
             continue
         out.append(sent)
