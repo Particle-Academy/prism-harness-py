@@ -227,116 +227,231 @@ def placed_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                     ],
                 }
         before |= _asks(original)
-        placed.append(_as_sent(row))
-    return _as_decided(_folded(placed), rows)
+        placed.append(row)
+    return _as_decided(_folded(_provider_items(placed)), rows)
 
 
-def _as_sent(row: Mapping[str, Any]) -> Mapping[str, Any]:
-    """An assistant row as a provider is sent it (G-415, carried from 0.5.4):
-    a row the harness wrote (read with :data:`HARNESS` set) is sent
-    unchanged, byte for byte. On any other row (a host's), provider-native
-    content is sent only when it is the row's OWN (:func:`_own_content`),
-    else the row is sent as its text and tool calls; and its tool calls
-    carry no reasoning id or summary, which a client would send back as a
-    reasoning item that cannot be checked against the row."""
-    if row.get("type") != "assistant" or row.get(HARNESS) is True:
-        return row
-    normalised = _normalise(row, [])
-    if normalised is None:
-        return row
-    sent = dict(row)
-    if not _own_content(normalised):
-        sent["additional_content"] = {}
-    if isinstance(row.get("tool_calls"), list):
-        sent["tool_calls"] = [
-            {**call, "reasoning_id": None, "reasoning_summary": None}
-            if isinstance(call, dict)
-            else call
-            for call in row["tool_calls"]
-        ]
-    return sent
+def _provider_items(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """What a HOST's assistant row may send of its provider content and its
+    provider item ids (G-387 round 18, the PHP reference's
+    ``ProviderItems::ofHostRows()``), on the rows in the order they are sent.
+    A row the runtime wrote (read with :data:`HARNESS` set: the one trust
+    signal) is sent as stored, byte for byte; only a host's row changes:
+
+    - ITS OWN PROVIDER CONTENT ONLY (G-415, carried from 0.5.4;
+      :func:`_own_provider_content`);
+    - NO PROVIDER ITEM ID TWICE (G-418): a provider refuses a request that
+      carries one item id twice ("Duplicate item found with id"), and the
+      stored shape would refuse every later request of the session. A host
+      row's call whose id or result id was already sent (by a row the runtime
+      wrote, an earlier host row, or earlier in the same row) is not sent,
+      nor are the results in the result run after the row that answer it;
+      its provider content then goes too, as does content holding an id
+      already sent. A row left with no call sends no requests and no result
+      run; one with no call and no text is not sent at all.
+
+    Every call that IS sent is still answered once in its own result run
+    (the fold, :func:`_once`)."""
+    seen: set[str] = set()
+    for row in placed:
+        if row.get("type") == "assistant" and row.get(HARNESS) is True:
+            seen.update(_item_ids(row))
+    out: list[Mapping[str, Any]] = []
+    drop: set[str] | None = None
+    drop_all = False
+    for row in placed:
+        if row.get("type") == "tool_result" and (drop is not None or drop_all):
+            if drop_all:
+                continue
+            assert drop is not None
+            results = row.get("tool_results")
+            out.append(
+                {
+                    **row,
+                    "tool_results": [
+                        entry
+                        for entry in results
+                        if not (
+                            isinstance(entry, dict)
+                            and isinstance(entry.get("tool_call_id"), str)
+                            and entry["tool_call_id"] in drop
+                        )
+                    ]
+                    if isinstance(results, list)
+                    else results,
+                }
+            )
+            continue
+        drop, drop_all = None, False
+        if row.get("type") != "assistant" or row.get(HARNESS) is True:
+            out.append(row)
+            continue
+        sent = _own_provider_content(row)
+        content = dict(sent["additional_content"])
+        calls: list[Any] = []
+        dropped: set[str] = set()
+        own: set[str] = set()
+        listed = sent.get("tool_calls")
+        for call in listed if isinstance(listed, list) else []:
+            ids = (
+                _non_empty([call.get("id"), call.get("result_id")])
+                if isinstance(call, dict)
+                else []
+            )
+            if any(i in seen or i in own for i in ids):
+                dropped.update(ids)
+                continue
+            own.update(ids)
+            calls.append(call)
+        if dropped or any(i in seen for i in _content_ids(content)):
+            content.pop("output_items", None)
+            content.pop("content_blocks", None)
+        sent["tool_calls"] = calls
+        sent["additional_content"] = content
+        if not calls:
+            sent["tool_approval_requests"] = []
+        seen.update(_item_ids(sent))
+        if dropped:
+            drop, drop_all = (dropped, False) if calls else (None, True)
+        if not calls and sent.get("content", "") in ("", None):
+            continue
+        out.append(sent)
+    return out
 
 
 #: Provider-native keys a client replays that cannot be checked against the
 #: row's text and tool calls: reasoning (G-415).
-_UNCHECKABLE_KEYS = ("thinking", "thinking_signature", "thinking_blocks")
+_REASONING_KEYS = ("thinking", "thinking_signature", "thinking_blocks")
+_THINKING_TYPES = ("thinking", "redacted_thinking")
 
 
-def _own_content(row: Mapping[str, Any]) -> bool:
-    """Whether an assistant row's provider-native content is its OWN (G-415,
-    the rule aligned across the three languages on 2026-11-27).
+def _own_provider_content(row: Mapping[str, Any]) -> dict[str, Any]:
+    """A host assistant row with only the provider content that is its OWN
+    (G-415, the rule aligned across the three languages; the reference's
+    ``ProviderItems::ownContent()``):
 
-    Its tool items (Anthropic ``content_blocks`` of a ``*tool_use`` type,
-    OpenAI ``output_items`` of a ``*_call`` type) are exactly the row's
-    ``tool_calls`` by id and name, as a multiset; its text is the row's
-    ``content``; and it holds nothing else a client would replay that cannot
-    be checked against the row, such as a reasoning item. Content with no
-    replayed keys is trivially the row's own."""
-    extra = row["additional_content"]
-    if any(key in extra for key in _UNCHECKABLE_KEYS):
-        return False
-    calls = sorted((call["id"], call["name"]) for call in row["tool_calls"])
-    blocks = extra.get("content_blocks")
-    if blocks is not None and not _own_items(
-        blocks, row["content"], calls, _anthropic_text, _anthropic_tool
-    ):
-        return False
-    items = extra.get("output_items")
-    return items is None or _own_items(items, row["content"], calls, _openai_text, _openai_tool)
+    - reasoning it cannot prove its own (a non-empty ``thinking``,
+      ``thinking_signature`` or ``thinking_blocks``, an OpenAI ``reasoning``
+      item, an Anthropic thinking block, or a call naming a reasoning id) is
+      another response's: ``output_items``, ``content_blocks`` and the
+      thinking keys go, and every call is sent with no reasoning id or
+      summary;
+    - ``output_items`` stay only when no item answers a call, the
+      ``function_call`` items are the row's calls (id and name, as a
+      multiset), and the message items' ``output_text`` is the row's text;
+    - ``content_blocks`` stay only when no block answers a call, the
+      ``tool_use`` blocks of the model that served it (after the last
+      ``fallback`` block) are the row's calls, and the text blocks are the
+      row's text."""
+    sent = dict(row)
+    extra = row.get("additional_content")
+    content: dict[str, Any] = dict(extra) if isinstance(extra, dict) else {}
+    calls = _dicts(row.get("tool_calls"))
+    text = row["content"] if isinstance(row.get("content"), str) else ""
+    if _carries_reasoning(content, calls):
+        for key in ("output_items", "content_blocks", *_REASONING_KEYS):
+            content.pop(key, None)
+        calls = [{**call, "reasoning_id": None, "reasoning_summary": None} for call in calls]
+        sent["tool_calls"] = calls
+    multiset = sorted((_text(call.get("id")), _text(call.get("name"))) for call in calls)
+    items = content.get("output_items")
+    if isinstance(items, list) and not _output_items_own(items, multiset, text):
+        content.pop("output_items")
+    blocks = content.get("content_blocks")
+    if isinstance(blocks, list) and not _content_blocks_own(blocks, multiset, text):
+        content.pop("content_blocks")
+    sent["additional_content"] = content
+    return sent
 
 
-def _own_items(
-    items: object,
-    content: str,
-    calls: list[tuple[str, str]],
-    text_of: Callable[[dict[str, Any]], str | None],
-    tool_of: Callable[[dict[str, Any]], tuple[str, str] | None],
-) -> bool:
-    if not isinstance(items, list):
-        return False
-    texts: list[str] = []
+def _carries_reasoning(content: Mapping[str, Any], calls: list[dict[str, Any]]) -> bool:
+    if any(content.get(key) for key in _REASONING_KEYS):
+        return True
+    if any(item.get("type") == "reasoning" for item in _dicts(content.get("output_items"))):
+        return True
+    if any(block.get("type") in _THINKING_TYPES for block in _dicts(content.get("content_blocks"))):
+        return True
+    return any(call.get("reasoning_id") is not None for call in calls)
+
+
+def _output_items_own(items: list[Any], calls: list[tuple[str, str]], text: str) -> bool:
     tools: list[tuple[str, str]] = []
+    texts: list[str] = []
     for item in items:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or item.get("type") == "function_call_output":
             return False
-        text = text_of(item)
-        tool = tool_of(item) if text is None else None
-        if text is None and tool is None:
+        if item.get("type") == "function_call":
+            tools.append((_scalar(item.get("id")), _scalar(item.get("name"))))
+        if item.get("type") == "message":
+            texts.append(
+                "".join(
+                    _scalar(piece.get("text"))
+                    for piece in _dicts(item.get("content"))
+                    if piece.get("type") == "output_text" and _is_scalar(piece.get("text"))
+                )
+            )
+    return sorted(tools) == calls and "".join(texts) == text
+
+
+def _content_blocks_own(blocks: list[Any], calls: list[tuple[str, str]], text: str) -> bool:
+    texts = ""
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") == "tool_result":
             return False
-        if text is not None:
-            texts.append(text)
-        if tool is not None:
-            tools.append(tool)
-    return "".join(texts) == content and sorted(tools) == calls
+        if block.get("type") == "text" and _is_scalar(block.get("text")):
+            texts += _scalar(block.get("text"))
+    fallback = max(
+        (i for i, block in enumerate(blocks) if block.get("type") == "fallback"), default=-1
+    )
+    tools = sorted(
+        (_scalar(block.get("id")), _scalar(block.get("name")))
+        for block in blocks[fallback + 1 :]
+        if block.get("type") == "tool_use"
+    )
+    return tools == calls and texts == text
 
 
-def _anthropic_text(block: dict[str, Any]) -> str | None:
-    text = block.get("text")
-    return text if block.get("type") == "text" and isinstance(text, str) else None
+def _item_ids(row: Mapping[str, Any]) -> list[str]:
+    """Every provider item id an assistant row carries (G-418): its calls'
+    ids, result ids and reasoning ids, and its provider content's item ids
+    (an output item's ``id``, a function call item's ``call_id``, a content
+    block's ``id``). Only non-empty strings are ids."""
+    ids: list[str] = []
+    for call in _dicts(row.get("tool_calls")):
+        ids += _non_empty([call.get("id"), call.get("result_id"), call.get("reasoning_id")])
+    extra = row.get("additional_content")
+    ids += _content_ids(extra if isinstance(extra, Mapping) else {})
+    return list(dict.fromkeys(ids))
 
 
-def _anthropic_tool(block: dict[str, Any]) -> tuple[str, str] | None:
-    if str(block.get("type", "")).endswith("tool_use"):
-        return (_text(block.get("id")), _text(block.get("name")))
-    return None
+def _content_ids(content: Mapping[str, Any]) -> list[str]:
+    ids: list[str] = []
+    for item in _dicts(content.get("output_items")):
+        ids += _non_empty(
+            [item.get("id"), item.get("call_id") if item.get("type") == "function_call" else None]
+        )
+    for block in _dicts(content.get("content_blocks")):
+        ids += _non_empty([block.get("id")])
+    return ids
 
 
-def _openai_text(item: dict[str, Any]) -> str | None:
-    if item.get("type") != "message" or not isinstance(item.get("content"), list):
-        return None
-    parts = item["content"]
-    if not all(
-        isinstance(p, dict) and p.get("type") == "output_text" and isinstance(p.get("text"), str)
-        for p in parts
-    ):
-        return None
-    return "".join(p["text"] for p in parts)
+def _non_empty(values: list[object]) -> list[str]:
+    return [value for value in values if isinstance(value, str) and value]
 
 
-def _openai_tool(item: dict[str, Any]) -> tuple[str, str] | None:
-    if str(item.get("type", "")).endswith("_call"):
-        return (_text(item.get("id")), _text(item.get("name")))
-    return None
+def _is_scalar(value: object) -> bool:
+    return isinstance(value, (str, int, float, bool))
+
+
+def _scalar(value: object) -> str:
+    """PHP's ``(string)`` of a scalar ("" for anything else)."""
+    if isinstance(value, bool):
+        return "1" if value else ""
+    if isinstance(value, (str, int)):
+        return str(value)
+    if isinstance(value, float):
+        return json.dumps(value)
+    return ""
 
 
 def _as_decided(
