@@ -29,16 +29,19 @@ from prism.providers.mistral.maps import map_messages as chat_map
 from prism.providers.openai.maps import map_messages as responses_map
 from prism.value_objects.messages import SystemMessage, message_from_dict
 from test_review_r16_items import misplaced
-from test_runtime import a_session, guarded_runtime
+from test_runtime import GUARDED, CountingTool, a_session, guarded_runtime
 
 from prism_harness import (
+    AgentRuntime,
     HarnessError,
     LlmRequest,
     LlmResponse,
     LlmToolCall,
     Session,
+    ToolRegistry,
     record_approval,
 )
+from prism_harness.thread_rows import pending_approval_ids
 
 SUMMARY = [{"type": "summary_text", "text": "thinking"}]
 OUTPUT_ITEMS: list[dict[str, Any]] = [
@@ -195,13 +198,16 @@ def test_the_harness_own_step_is_still_sent_with_its_reasoning_and_ids() -> None
     assert ids.index("rs_p") < ids.index("fc_p")
 
 
-def host_turn(session: Session, *calls: dict[str, Any]) -> None:
-    """A host turn: a user row, an assistant row with ``calls``, and one
-    result row answering each call with its own arguments."""
+def host_turn(session: Session, *calls: dict[str, Any], answered: bool = True) -> None:
+    """A host turn: a user row, an assistant row with ``calls``, and (when
+    ``answered``) one result row answering each call with its own
+    arguments."""
     session.thread().record(
         [
             {"type": "user", "content": "Host turn."},
             {"type": "assistant", "content": "", "tool_calls": list(calls)},
+        ]
+        + [
             {
                 "type": "tool_result",
                 "tool_results": [
@@ -214,18 +220,48 @@ def host_turn(session: Session, *calls: dict[str, Any]) -> None:
                     for c in calls
                 ],
             },
-        ]
+        ][: 1 if answered else 0]
     )
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
-def test_a_later_host_copy_of_a_host_call_is_no_call_and_its_other_call_stays(
+def test_a_later_host_copy_of_a_host_call_still_open_is_no_call_and_its_other_call_stays(
     provider: str,
 ) -> None:
-    """An earlier host row carries h1 shout {}; a later host row carries the
-    exact copy h1 shout {} and h1 shout {value: b} (the same id with other
-    arguments: a DIFFERENT call, G-392). Only the second stays, answered
-    once; no call is sent unanswered."""
+    """An earlier host row carries h1 shout {} with NO result yet; a later
+    host row carries the exact copy h1 shout {} and h1 shout {value: b} (the
+    same id with other arguments: a DIFFERENT call, G-392). The row shows the
+    first is a copy (its original is still open: fourth edition, rule (i)),
+    so only the second stays, answered once with the result computed for
+    ITS arguments (section 5's passes, thr-0050); no call is sent
+    unanswered."""
+    session, runtime, requests, _ = parked(provider)
+    record_approval(
+        session, session.thread().rows()[1]["tool_approval_requests"][0]["approval_id"], True
+    )
+    runtime.send(session, "")
+    first = {"id": "h1", "name": "shout", "arguments": {}}
+    other = {"id": "h1", "name": "shout", "arguments": {"value": "b"}}
+    host_turn(session, first, answered=False)
+    host_turn(session, first, other)
+    runtime.send(session, "Next.")
+
+    request = requests[-1]
+    assert misplaced(list(request.messages)) == []
+    steps = [m for m in request.messages if m["type"] == "assistant" and m["tool_calls"]]
+    assert [c["arguments"] for c in steps[-1]["tool_calls"]] == [{"value": "b"}]
+    # (h1 is still sent twice: the first host step's call, replaced, and the
+    # kept call reusing its id with other arguments. That is READY's stated
+    # "not covered" shape, a provider id reused for a different call.)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_a_host_repeat_of_an_answered_call_under_a_reused_id_is_a_call(provider: str) -> None:
+    """Fourth edition: the earlier h1 shout {} WAS answered, and the later
+    row re-carries no approval id and no provider item id, so the repeat is
+    the model asking again under an id it reuses (Gemini names a call by its
+    function): both of the later row's calls stay, each answered once with
+    its own result."""
     session, runtime, requests, _ = parked(provider)
     record_approval(
         session, session.thread().rows()[1]["tool_approval_requests"][0]["approval_id"], True
@@ -240,7 +276,7 @@ def test_a_later_host_copy_of_a_host_call_is_no_call_and_its_other_call_stays(
     request = requests[-1]
     assert misplaced(list(request.messages)) == []
     steps = [m for m in request.messages if m["type"] == "assistant" and m["tool_calls"]]
-    assert [c["arguments"] for c in steps[-1]["tool_calls"]] == [{"value": "b"}]
+    assert [c["arguments"] for c in steps[-1]["tool_calls"]] == [{}, {"value": "b"}]
     answers = [
         e["result"]
         for m in request.messages
@@ -248,10 +284,7 @@ def test_a_later_host_copy_of_a_host_call_is_no_call_and_its_other_call_stays(
         for e in m["tool_results"]
         if e["tool_call_id"] == "h1"
     ]
-    # The readers' assignment matches every result to its own call first
-    # (A3, two passes): the kept call gets its own result; the copy's
-    # result answers no call of the step and is not sent.
-    assert answers == ["r:{}", 'r:{"value": "b"}']
+    assert answers == ["r:{}", "r:{}", 'r:{"value": "b"}']
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
@@ -307,3 +340,49 @@ def test_a_host_copy_of_a_harness_text_row_sends_its_message_item_once(provider:
         assert duplicate_ids(request) == []
     ids = [i.get("id") for i in bodies(requests[-1])["responses"] if isinstance(i, dict)]
     assert ids.count("msg_1") == 1
+
+
+def test_a_host_step_asking_the_same_call_again_after_its_answer_is_a_step_run_only_by_a_person() -> None:
+    """Fourth edition (the PHP reference's seam test "keeps a host step that
+    asks the same call again after its answer (a Gemini-style id), and runs
+    it only with a person"): the model asks the same thing again under the
+    same id, after the first was answered: its own step, with its own
+    request, run only when a person approves it. A copy of that answered
+    step re-carrying its approval id is no step."""
+    session = a_session("guarded")
+    counts: dict[str, int] = {}
+
+    def client(request: LlmRequest) -> LlmResponse:
+        return LlmResponse(text="Sunny.", finish_reason="stop")
+
+    runtime = AgentRuntime(
+        client=client,
+        modes=GUARDED,
+        tools=ToolRegistry()
+        .register(CountingTool("echo", counts))
+        .register(CountingTool("shout", counts)),
+    )
+
+    def ask(approval: str) -> dict[str, Any]:
+        return {
+            "type": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "echo", "name": "echo", "arguments": {"city": "Paris"}}],
+            "tool_approval_requests": [{"approval_id": approval, "tool_call_id": "echo"}],
+        }
+
+    thread = session.thread()
+    thread.record([{"type": "user", "content": "Weather in Paris?"}, ask("apr_g1")])
+    record_approval(session, "apr_g1", True)
+    runtime.send(session, "")
+    assert counts == {"echo": 1}
+
+    thread.record([{"type": "user", "content": "And now?"}, ask("apr_g2")])
+    assert pending_approval_ids(session.thread().rows()) == ["apr_g2"]
+    assert counts == {"echo": 1}
+    record_approval(session, "apr_g2", True)
+    runtime.send(session, "")
+    assert counts == {"echo": 2}
+
+    thread.record([ask("apr_g2")])
+    assert pending_approval_ids(session.thread().rows()) == []

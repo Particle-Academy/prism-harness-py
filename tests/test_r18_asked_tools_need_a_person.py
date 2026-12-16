@@ -70,12 +70,7 @@ def test_a_denied_host_requested_tool_never_runs_in_the_continuation_without_a_p
         for entry in row["tool_results"]
         if entry["tool_call_id"] == "h1"
     ]
-    assert (
-        len(results) == 1
-        and "denied" in results[0].lower()
-        or results == ["no"]
-        or len(results) == 1
-    )
+    assert len(results) == 1  # the person's denial, its one outcome
 
     record_approval(session, parked.pending_approvals[0].id, True)
     runtime.send(session, "")
