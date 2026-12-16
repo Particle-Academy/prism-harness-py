@@ -2,7 +2,58 @@
 
 ## Unreleased
 
+### Added
+
+- `AgentResponse.decided_awaiting_resume` (and on `StructuredAgentResponse`):
+  true when a turn is `awaiting_approval` with an empty `pending_approvals`,
+  because every approval its step asked for was decided before it returned.
+  Send an empty prompt to act on the decisions; a stream consumer should not
+  wait for an approval to appear.
+- A live turn holds a run lease on its session (`<sessionKey>:lease` in the
+  lock store: `token`, `run_id`, `holder`, `expires_at`), taken before it
+  writes anything, renewed before each model step and each tool, and dropped
+  when the turn ends. A resume while another run on the session still holds
+  an unexpired lease is refused with `HarnessError` coded `run_live`, and
+  writes nothing. A new message is still taken beside a live run, unless it
+  would deny a call of that run's step, in which case it is refused
+  `run_live` too. A lease left by a worker that died lapses at `expires_at`.
+- `HarnessError` coded `session_lock_lost`: a run whose lease another worker
+  took (it lapsed while a call ran) writes nothing more of its turn and fails
+  with "session_lock_lost: the harness run no longer owns the session lock.".
+  A call it started reads, and is replayed, "Tool call was interrupted, it
+  may have run". Restart workers after upgrading, so that no worker runs an
+  older version beside one that writes the lease.
+
 ### Changed
+
+- A host's assistant row is sent with only its own provider content:
+  reasoning it cannot verify, and provider items or blocks that are not
+  exactly its own text and calls, are dropped, whatever keys the row stores.
+- A host call that is a copy of an earlier call (same id, tool and
+  arguments), shown to be one by its row (the earlier call has no result
+  yet, or the row repeats an earlier approval id or provider item id), is no
+  call for any reader or for what is sent; a host row left with no call is no
+  step. A model asking the same thing again under a reused id is still a
+  call, run only on its own approval. No provider item id is sent twice.
+  Arguments stored as a JSON string are that object or list; any other
+  stored value is told apart by its raw value.
+- Which call each stored result answers is one assignment, shared by every
+  reader and by what is sent: per result row, exact matches (id, tool,
+  arguments) first, then id and tool, then id. Only the first result for a
+  call is sent, with that call's ids and tool name.
+- A step resumed without a stored offer the harness wrote (a host's step, an
+  older worker's): every tool its approval requests name needs a person's
+  approval for the whole resumed run, a denied one included, whatever the
+  mode or the tool policy says.
+- A newer step waiting on an approval that was decided but not yet acted on
+  still waits: a run stops before answering past it, and a turn whose step it
+  replaced reports `parked_elsewhere`, never `replaced`.
+- Each call of a batch that needs nobody is checked again, right before it
+  runs, to be still open: one answered meanwhile never runs.
+- A call with neither a started row nor an outcome is answered "Tool call was
+  interrupted, it may have run" on any step, because the 0.5.x line wrote no
+  started row for a call that needed nobody. "Not run: the call could not be
+  started." is written only when the harness knows the call never started.
 
 - Each step's results are replayed directly after it, oldest first, past any
   user, assistant text, system or other row written while its calls ran (a

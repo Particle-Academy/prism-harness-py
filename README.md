@@ -514,9 +514,8 @@ after the park ends that step for every reader at once.
 Immediately before a resume runs an approved call it records a `started` row
 for that call (written by the harness alone, never replayed). A call that has
 started and has no result yet is answered-in-progress: a row recorded while it
-runs, by a host, another worker, a new message, or the tool itself on its own
-session, is recorded at once (it never waits and is never refused) and gives
-that call no denial. The call's result names its step and pairs to it wherever
+runs, by a host, a new message, or the tool itself on its own session, is
+recorded at once (it never waits) and gives that call no denial. The call's result names its step and pairs to it wherever
 it lands, so every gated call ends with exactly one outcome. A started call
 that never got a result (the process died while it ran) reads "Tool call was
 interrupted, it may have run": it is never run again, and running it again
@@ -524,23 +523,29 @@ needs a new call and a fresh approval. A step's calls that need nobody get a
 started row too, in one write before the first of them runs, so one that ran
 and whose result was never recorded also reads interrupted, never "not run".
 That write checks each call is still open: one a row recorded since the step
-was written already replaced keeps that one outcome and never runs. One whose
-started row could not be written never ran, and is answered "Not run: the
-call could not be started.".
+was written already replaced keeps that one outcome and never runs, and each
+call is checked again right before it runs, so one answered while an earlier
+call of the batch ran never runs. One whose started row could not be written
+never ran, and is answered "Not run: the call could not be started.". A call
+with neither a started row nor an outcome (a worker that died before writing
+either, or a step a 0.5.x worker wrote, which recorded no started row for a
+call that needed nobody) reads "Tool call was interrupted, it may have run",
+never "not run".
 In what the model is sent, every call of a step that is no longer waiting on
 a person has a result: the one recorded, or (none recorded) "Tool call was
 interrupted, it may have run", so no provider request carries a tool call
 without one. Each step's results are sent directly after it, oldest first,
 past any user, assistant text, system or other row written while its calls
-ran. There each result answers one call of the step (its own call first: id,
-tool name and arguments; then id and tool name; then id) and is sent with
-that call's ids; one that answers no call is not sent. Of two results for
+ran. There each result answers one call of the step, assigned per result row
+in passes (id, tool name and arguments first; then id and tool name; then
+id), the same assignment every reader uses, and is sent with that call's ids
+and tool name; one that answers no call is not sent. Of two results for
 one call the first stands, the one every reader counts. So each call is
 answered once, directly after its step, as every provider requires. A call
 whose start the denial that stands refused is answered "Not run: this call
-was denied before it started.". On a step a host recorded, a call that
-needed nobody and has no result is answered "Tool call was interrupted, it
-may have run" when the step is resolved.
+was denied before it started.". A call that needed nobody and has no result
+is answered "Tool call was interrupted, it may have run" when its step is
+resolved.
 
 A call recorded on the session while a resume runs (a tool's own `send`, or a
 host) that parks a NEWER step on approval stops that resume before its next
@@ -551,10 +556,32 @@ for a row recorded under the running turn's own run id: a run id never says a
 row is the harness's. A run that parks reports only the approvals still
 pending when it returns. When a row replaced its step meanwhile, it is not
 awaiting approval: `finish_reason` and `stopped_because` are `replaced`, or
-`parked_elsewhere` when another step's approvals are pending. When its step
-is still paused but every approval was decided before it returned, it stays
-`awaiting_approval` with no pending approvals: send an empty prompt to act on
-the decisions. A tool that records a decision on its own session while it runs
+`parked_elsewhere` when another step still waits on an approval, decided or
+not, that no resume has acted on yet. When its step is still paused but every
+approval was decided before it returned, it stays `awaiting_approval` with no
+pending approvals and `decided_awaiting_resume` true: send an empty prompt to
+act on the decisions. A stream consumer must not wait for an approval to
+appear in that case.
+
+`parked_elsewhere` reaches you two ways. RAISED: a newer step found while the
+run runs (before a model step, or after a step's calls ran) stops it with
+`HarnessError` coded `run_not_permitted`, whose text names
+`parked_elsewhere`. RETURNED: a newer step found only once the run's end steps
+ran (a host's `after_turn` hook, say) gives a response whose `finish_reason`
+and `stopped_because` are `parked_elsewhere`, with no pending approvals.
+Handle both.
+
+A live turn holds a run lease on its session, renewed before each model step
+and each tool and dropped when it ends. A resume (an empty prompt) while
+another run on the session holds an unexpired lease is refused with
+`HarnessError` coded `run_live` and writes nothing: it never answers a step
+whose run is still running. A new message is still taken beside a live run,
+unless it would deny one of that run's calls. A worker that died leaves its
+lease to lapse after the agent's `lock_ttl`. A run whose lease another worker
+took meanwhile writes nothing more of its turn and fails
+`session_lock_lost`; a call it started reads "Tool call was interrupted, it
+may have run". Restart every worker after upgrading, so none runs an older
+version beside one that holds the lease. A tool that records a decision on its own session while it runs
 waits at most the agent's `lock_wait` and is refused with a fixed text; no
 lock error text names a session, a thread, a participant or a session name.
 
@@ -582,6 +609,20 @@ the model is shown, and the resume re-checks that the approval still stands
 right before the call starts. A call that already has an outcome keeps no
 approval pending, and a decision on it is refused `approval_not_pending`.
 A row whose `tool_calls` holds no object call is not a step for any reader.
+
+A host's assistant row is sent with only its own provider content: reasoning
+the harness cannot verify, and provider items or blocks that are not exactly
+its text and its calls, are dropped. A host call that is a copy of an earlier
+call (same id, tool and arguments), when its row shows it (the earlier call
+has no result yet, or the row repeats an earlier approval id or provider item
+id), is no call for any reader and is not sent; a host row left with no call
+is no step. The model asking the same thing again under an id it reuses is a
+new call, run only on its own approval.
+
+A step resumed without a stored offer the harness wrote (a host's step, or an
+older worker's) offers the tools its approval requests name, and every one of
+them, a denied one included, needs a person's approval for the whole resumed
+run, whatever the mode or the tool policy says.
 
 A decision must answer an approval the session is waiting on. `record_approval()`
 raises a `HarnessError` coded `approval_not_pending` for an approval id the run
