@@ -466,8 +466,8 @@ block. The run used to complete as `stop` with an empty answer. Now that step is
 
 - **It asks again, a bounded number of times.** The harness records a continuation and
   takes a new step through every normal gate: steps, time, cost and cancel. A cancel
-  always wins: the run then ends exactly as any cancelled run does, with no further
-  request. The continuation is `continuation_text` (default `Please continue.`), a
+  always wins, and it is checked before the limit: the run then ends exactly as any
+  cancelled run does, with no further request. The continuation is `continuation_text` (default `Please continue.`), a
   constant from config, never built from the turn.
 - **It ends `empty` when the continuations do not recover it.**
   - `response.is_empty` is true, `response.outcome` is `empty`, `response.stop_reason`
@@ -500,6 +500,16 @@ modes = ModeRegistry(
 
 session.using_blank_continuations(0)  # a run may LOWER it; asking for more is refused
 ```
+
+**What a provider is sent.** A blank turn is sent as exactly one assistant message
+whose content is `(no reply)` (`prism_harness.blank_turns.PLACEHOLDER`), with no tool
+call, no additional content and no thinking. So the continuation never lands right
+after tool results, which is the documented first cause of a blank end_turn. The
+thread still stores the blank turn as it was, empty and flagged; the placeholder is
+never written. The same rule applies on every replay, so a later turn sends the same
+bytes the run sent live, including for the blank last turn of an `empty` run. Only a
+row the runtime wrote is projected: a host's row carrying `harness_blank` is sent as
+its own content. The row marks themselves are never sent to the client.
 
 `blank_continuations` must be a whole number from 0 to 3: a `bool`, a float and a
 numeric string are refused when the mode is resolved, never coerced. A session that

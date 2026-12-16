@@ -13,6 +13,11 @@
 - `outcome`, `stop_reason`, `provider_stop_reason` and `blank_continuations`
   on every response and on `RunFinished`; `is_empty` and `is_error` on the
   response. `provider_stop_reason` is None in this port.
+- A blank turn is sent to the provider as one assistant message, `(no reply)`
+  (`blank_turns.PLACEHOLDER`, chosen by the G-391.3 measurement), with no
+  tool call, additional content or thinking, live and on every replay. It is
+  never stored: the thread keeps the blank turn empty and flagged. Only a
+  row the runtime wrote is projected, and the row marks are never sent.
 - `RunContinued` (`run.continued`): reason, attempt and max, before each
   continuation. It carries no text.
 - `prism_harness.blank_turns` (`INVISIBLE`, `visibly_empty`, `is_blank`)
