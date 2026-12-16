@@ -23,6 +23,14 @@ from prism_harness.address_index import (
 )
 from prism_harness.errors import HarnessError
 from prism_harness.events import HarnessEvents, RunCancelled, RunCancelRequested
+from prism_harness.injected_input import (
+    DEFAULT_MAX_BYTES,
+    DEFAULT_MAX_PENDING,
+    HARD_MAX_BYTES,
+    HARD_MAX_PENDING,
+    bounded,
+    text_of,
+)
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
 from prism_harness.thread import Thread
@@ -39,7 +47,7 @@ from prism_harness.thread_rows import (
     superseded_approval_ids,
 )
 
-__all__ = ["CancelOutcome", "Participant", "Session"]
+__all__ = ["CancelOutcome", "InjectOutcome", "Participant", "Session"]
 
 #: How many runs' trees a session keeps in its durable half (G-381).
 _RUN_TREE_HISTORY = 20
@@ -83,6 +91,28 @@ class CancelOutcome(str, Enum):
     #: Not a run id this session issued: malformed, forged, or another
     #: session's. Nothing changed.
     REFUSED = "refused"
+
+
+class InjectOutcome(str, Enum):
+    """What :meth:`Session.inject` did (G-391.4). The values are the wire
+    strings every port returns."""
+
+    #: The message is in the session's durable inbox: the run delivers it at
+    #: its next step boundary, or the next turn opens with it.
+    QUEUED = "queued"
+    #: The run is this session's but is not running: it ended, was
+    #: cancelled, or is parked on an approval (decide it instead). Nothing
+    #: changed.
+    NOT_RUNNING = "not-running"
+    #: The run id is not one of this session's runs, or the message is not
+    #: plain text within the size cap. Nothing changed.
+    REFUSED = "refused"
+    #: The inbox already holds as many undelivered messages as it may.
+    #: Nothing changed.
+    FULL = "full"
+    #: This session's stores cannot hold an inbox another process can see.
+    #: Nothing changed.
+    UNSUPPORTED = "unsupported"
 
 
 @dataclass(frozen=True)
@@ -1331,6 +1361,126 @@ class Session:
             for event in announced:
                 events.emit(event)
         return outcome
+
+    # -- injected input (G-391.4) -------------------------------------------
+
+    def inject(
+        self,
+        run_id: str,
+        message: str | Mapping[str, Any],
+        max_pending: int | None = None,
+        max_bytes: int | None = None,
+    ) -> InjectOutcome:
+        """Give this session's running run a person's message, delivered at
+        its next step boundary (G-391.4), from any process.
+
+        The message is written to a DURABLE, ordered inbox under the same lock
+        a cancel takes, so the process running the run sees it at its next
+        boundary: after the step's tool results, before the next provider
+        request. It is recorded in the thread as the PERSON'S words, never as
+        a row the harness wrote, before the request that carries it is sent.
+        A message the turn ends before delivering is not lost: the next turn
+        opens with it (or, with ``injection={"on_turn_end": "continue"}`` on
+        the runtime, the run takes one more step for it).
+
+        CONTENT, NEVER CONTROL. A message changes nothing but what the model
+        reads: the run's mode, tool offer, approvals, tool policy and budgets
+        stay those it started with. "Stop" typed here is text; stopping is
+        :meth:`cancel`. A run parked on an approval is ``not-running``: the
+        decision API is the only way past an approval, never chat.
+
+        A HOST API, NEVER A TOOL. No tool, subagent or model output can reach
+        it, so no prompt-injected model can forge "the person said".
+
+        ``message``: a string, or a plain user message ``{"type": "user",
+        "content": "..."}`` and nothing else. ``max_pending`` and
+        ``max_bytes`` default to 5 and 16384 (hard maximums 20 and 65536);
+        :meth:`AgentRuntime.inject <prism_harness.AgentRuntime.inject>` passes
+        the runtime's ``injection`` settings.
+
+        WHO MAY INJECT IS THE APPLICATION'S DECISION, as with cancel(): the
+        principal that may prompt this session. Authorize before calling.
+        """
+        self._assert_writable()
+        if not self._cancel_supported():
+            return InjectOutcome.UNSUPPORTED
+        if type(run_id) is not str or _RUN_ID.fullmatch(run_id) is None:
+            return InjectOutcome.REFUSED
+        text = text_of(message, bounded(max_bytes, DEFAULT_MAX_BYTES, HARD_MAX_BYTES))
+        if text is None:
+            return InjectOutcome.REFUSED
+        limit = bounded(max_pending, DEFAULT_MAX_PENDING, HARD_MAX_PENDING)
+
+        def queue() -> InjectOutcome:
+            # Read fresh: the run is written by whichever process executes it.
+            self._cached_state = None
+            state = self.state()
+            run = self._current_run()
+            if run is None or run.get("id") != run_id:
+                # An id this session never issued is refused, whoever's it is.
+                history = state.get("run_history")
+                return (
+                    InjectOutcome.NOT_RUNNING
+                    if isinstance(history, list) and run_id in history
+                    else InjectOutcome.REFUSED
+                )
+            if (
+                run.get("status") != "running"
+                or self.cancel_requested_for(run_id)
+                or self._parked_on(run_id)
+            ):
+                return InjectOutcome.NOT_RUNNING
+            entries = self._injection_entries()
+            if len(entries) >= limit:
+                return InjectOutcome.FULL
+            entries.append(
+                {
+                    "id": f"inj_{secrets.token_hex(12)}",
+                    "run_id": run_id,
+                    "text": text,
+                    "injected_at": _now(),
+                }
+            )
+            self._durable.put(self._inject_key(), {"entries": entries})
+            return InjectOutcome.QUEUED
+
+        return self._under_cancel_lock(queue)
+
+    def pending_injections(self) -> list[dict[str, str]]:
+        """The undelivered injected messages, oldest first (G-391.4).
+        Internal: read by the runtime at a step boundary and when a run ends."""
+        return self._injection_entries()
+
+    def acknowledge_injections(self, ids: Sequence[str]) -> None:
+        """Remove delivered messages from the inbox, once the thread holds
+        them (G-391.4). Internal: called by the runtime."""
+        if not ids:
+            return
+        delivered = set(ids)
+
+        def drop() -> None:
+            kept = [entry for entry in self._injection_entries() if entry["id"] not in delivered]
+            if not kept:
+                self._durable.forget(self._inject_key())
+                return
+            self._durable.put(self._inject_key(), {"entries": kept})
+
+        self._under_cancel_lock(drop)
+
+    def _injection_entries(self) -> list[dict[str, str]]:
+        """The inbox, malformed entries skipped."""
+        record = self._durable.get(self._inject_key()) or {}
+        stored = record.get("entries")
+        entries: list[dict[str, str]] = []
+        for entry in stored if isinstance(stored, list) else []:
+            if isinstance(entry, dict) and all(
+                isinstance(entry.get(key), str) for key in ("id", "run_id", "text", "injected_at")
+            ):
+                entries.append({key: entry[key] for key in ("id", "run_id", "text", "injected_at")})
+        return entries
+
+    def _inject_key(self) -> str:
+        return f"{self.key()}:inject"
 
     def approval_status(self, approval_id: str) -> str:
         """Where an approval stands (G-285): ``pending``, ``approved``,

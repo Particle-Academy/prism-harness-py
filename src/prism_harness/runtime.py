@@ -22,6 +22,7 @@ from prism_harness.events import (
     RunCancelled,
     RunFailed,
     RunFinished,
+    RunInputInjected,
     RunStarted,
     ToolApprovalAsked,
     ToolApprovalExpired,
@@ -31,6 +32,14 @@ from prism_harness.events import (
     ToolsActivated,
 )
 from prism_harness.failures import class_label, failure_of, harness_code
+from prism_harness.injected_input import (
+    DEFAULT_MAX_BYTES,
+    DEFAULT_MAX_PENDING,
+    HARD_MAX_BYTES,
+    HARD_MAX_PENDING,
+    ROW_KEY,
+    bounded,
+)
 from prism_harness.modes import AgentMode, ModeRegistry
 from prism_harness.plans import budget as plan_budget
 from prism_harness.plans.refusal import PlanRefused
@@ -38,7 +47,13 @@ from prism_harness.plans.service import Plans
 from prism_harness.run_budgets import allowance, fail_closed, steps_used
 from prism_harness.run_starts import StartRefused, gate
 from prism_harness.run_trees import RunTrees, kept_refs, saved_refs, tree_cancelled
-from prism_harness.session import CHILD_TURN_LIVE, CancelOutcome, Session, outside_any_start
+from prism_harness.session import (
+    CHILD_TURN_LIVE,
+    CancelOutcome,
+    InjectOutcome,
+    Session,
+    outside_any_start,
+)
 from prism_harness.skills import SkillReader, SkillRegistry, skill_reads_to
 from prism_harness.structured import schema_name, schema_problems
 from prism_harness.subagents import (
@@ -220,6 +235,10 @@ class AgentResponse:
     #: cancelled. What a model is told about a stop is chosen from this code,
     #: never from ``stopped_because`` (G-387).
     stopped_code: str | None = None
+    #: A person's injected messages the run ended before delivering
+    #: (G-391.4): still in the session's inbox, and the next turn opens with
+    #: them.
+    injections_carried: int = 0
 
 
 @dataclass(frozen=True)
@@ -336,6 +355,7 @@ class AgentRuntime:
         tool_policy: ToolPolicy | None = None,
         plans: Plans | Mapping[str, Any] | None = None,
         skills: SkillRegistry | None = None,
+        injection: Mapping[str, Any] | None = None,
     ) -> None:
         if skills is not None and not isinstance(skills, SkillRegistry):
             raise TypeError("skills must be a SkillRegistry")
@@ -378,6 +398,15 @@ class AgentRuntime:
         # declares held back until it is read. None: modes' skills are not
         # wired, as before.
         self._skills = skills
+        # A person's injected messages (G-391.4): the inbox's limits, and
+        # whether a turn that ends before delivering one takes one more step
+        # for it (only when configured exactly ``continue``).
+        settings = dict(injection) if isinstance(injection, Mapping) else {}
+        self._inject_pending = bounded(
+            settings.get("max_pending"), DEFAULT_MAX_PENDING, HARD_MAX_PENDING
+        )
+        self._inject_bytes = bounded(settings.get("max_bytes"), DEFAULT_MAX_BYTES, HARD_MAX_BYTES)
+        self._inject_continues = settings.get("on_turn_end") == "continue"
 
     @property
     def plans(self) -> Plans:
@@ -422,6 +451,17 @@ class AgentRuntime:
         Who may cancel is the application's decision: authorize before calling.
         """
         return session.cancel(run_id, self._events)
+
+    def inject(
+        self, session: Session, run_id: str, message: str | Mapping[str, Any]
+    ) -> InjectOutcome:
+        """Give a running run of this session a person's message, delivered
+        at its next step boundary (G-391.4), with this runtime's ``injection``
+        limits. See :meth:`Session.inject` for the contract.
+
+        Who may inject is the application's decision: authorize before calling.
+        """
+        return session.inject(run_id, message, self._inject_pending, self._inject_bytes)
 
     def lock_ttl(self, session: Session) -> int:
         """How long a held session lock lasts for this session's agent."""
@@ -1664,6 +1704,8 @@ class AgentRuntime:
         gates = plan_gates or {}
         text = ""
         finish_reason = "stop"
+        # Whether the turn already took its one extra step for late input.
+        continued = False
 
         while True:
             # BEFORE the step, never after. Checking afterwards means the step
@@ -1725,6 +1767,11 @@ class AgentRuntime:
                                 harness_agent=session.agent,
                             )
                         )
+            # Then a person's injected messages (G-391.4), on a turn whose
+            # transcript is its thread (a structured turn delivers none: they
+            # wait for the next turn that does).
+            if schema is None and self._deliver_injections(session, run, run_id, rows):
+                rows, entries = thread.snapshot()
 
             request = LlmRequest(
                 system_prompt=mode.system_prompt if system_prompt is None else system_prompt,
@@ -1872,6 +1919,20 @@ class AgentRuntime:
                 raise HarnessError.model_step_failed(
                     "error" if finish_reason == "error" else "unknown"
                 )
+
+            if (
+                not calls
+                and schema is None
+                and finish_reason == "stop"
+                and not continued
+                and run.ledger.steps < run.budget.max_steps
+                and self._more_input(session)
+            ):
+                # Input that arrived after the turn's last boundary, and the
+                # host chose ``continue``: ONE more step, through every gate
+                # at the top of the loop (G-391.4).
+                continued = True
+                continue
 
             if not calls:
                 if schema is not None:
@@ -2031,6 +2092,7 @@ class AgentRuntime:
                         tool_calls=called,
                         finish_reason=why,
                         stopped_because=why,
+                        injections_carried=len(session.pending_injections()),
                     )
                     return ended if schema is None else _structured(ended, None)
                 parked = AgentResponse(
@@ -2039,6 +2101,7 @@ class AgentRuntime:
                     steps=run.ledger.steps,
                     tool_calls=called,
                     finish_reason="awaiting_approval",
+                    injections_carried=len(session.pending_injections()),
                     pending_approvals=[
                         PendingApproval(
                             id=request["approval_id"],
@@ -2621,6 +2684,9 @@ class AgentRuntime:
         # a child its delegation's count.
         self._settle_child(session, run_id)
         self._trees.finished(session, run_id)
+        # Injected messages the turn ended before delivering (G-391.4): still
+        # in the inbox, and the next turn opens with them.
+        carried = len(session.pending_injections())
         self._emit(
             RunFinished(
                 run_id=run_id,
@@ -2631,6 +2697,7 @@ class AgentRuntime:
                 cost_usd=None if run.ledger.unmetered_runs > 0 else run.ledger.cost_usd,
                 at=_now(),
                 harness_agent=session.agent,
+                injections_carried=carried,
             )
         )
 
@@ -2642,6 +2709,62 @@ class AgentRuntime:
             finish_reason=finish_reason,
             stopped_because=stopped_because,
             stopped_code=stopped_code,
+            injections_carried=carried,
+        )
+
+    def _deliver_injections(
+        self, session: Session, run: RunContext, run_id: str, rows: Sequence[Mapping[str, Any]]
+    ) -> bool:
+        """Deliver the session's injected messages (G-391.4): recorded in the
+        thread as the PERSON'S rows (user rows the harness did not write, so
+        no trust the harness gives its own rows reaches them), after the
+        step's tool results, then removed from the inbox, then announced.
+        The request is built from the thread, so it carries them. A crash
+        before the record leaves them in the inbox; nothing is lost.
+
+        Never while a step on the session waits on a person: a user row would
+        replace that step, and chat must never stand in for a decision."""
+        pending = session.pending_injections()
+        if not pending or pending_approval_ids(list(rows)):
+            return False
+        step = run.ledger.steps
+        session.thread().record(
+            [
+                {
+                    "type": "user",
+                    "content": entry["text"],
+                    ROW_KEY: {
+                        "origin": "person",
+                        "injected_at": entry["injected_at"],
+                        "after_step": step,
+                    },
+                }
+                for entry in pending
+            ],
+            run_id,
+        )
+        session.acknowledge_injections([entry["id"] for entry in pending])
+        for _ in pending:
+            self._emit(
+                RunInputInjected(
+                    session_key=session.key(),
+                    run_id=run_id,
+                    step=step,
+                    parent_run_id=run.parent_run_id,
+                    root_run_id=run.root_run_id,
+                    harness_agent=session.agent,
+                )
+            )
+        return True
+
+    def _more_input(self, session: Session) -> bool:
+        """Whether a finished turn takes one more step for injected input
+        (G-391.4): only when the host chose ``continue``, the inbox holds
+        some and nothing on the session waits on a person."""
+        return (
+            self._inject_continues
+            and bool(session.pending_injections())
+            and not pending_approval_ids(session.thread().rows())
         )
 
     def _settle_child(self, session: Session, run_id: str) -> None:
@@ -2880,6 +3003,7 @@ def _structured(response: AgentResponse, document: Any) -> StructuredAgentRespon
         pending_approvals=response.pending_approvals,
         stopped_because=response.stopped_because,
         stopped_code=response.stopped_code,
+        injections_carried=response.injections_carried,
         structured=document,
     )
 

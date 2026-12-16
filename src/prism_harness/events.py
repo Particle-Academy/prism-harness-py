@@ -16,6 +16,7 @@ __all__ = [
     "RunCancelled",
     "RunFailed",
     "RunFinished",
+    "RunInputInjected",
     "RunStarted",
     "ToolApprovalAsked",
     "ToolApproved",
@@ -58,6 +59,9 @@ class RunFinished:
     #: namespace -- where :meth:`HarnessEvents.to_dict` omits it, so a legacy
     #: event keeps its shape. Unrelated to agent-integrations' presence id.
     harness_agent: str | None = None
+    #: A person's injected messages the run ended before delivering (G-391.4):
+    #: still in the session's inbox, and the next turn opens with them.
+    injections_carried: int = 0
 
 
 @dataclass(frozen=True)
@@ -228,6 +232,27 @@ class ToolsActivated:
     harness_agent: str | None = None
 
 
+@dataclass(frozen=True)
+class RunInputInjected:
+    """A person's message, injected while the run was working, was delivered
+    to the model at a step boundary (G-391.4).
+
+    Fired once per message, AFTER the message is recorded in the thread and
+    before the provider request that carries it. It names the step the
+    message followed and nothing else: never the text, which is the person's
+    content and is in the thread for anyone allowed to read it.
+    """
+
+    type: str = field(default="run.input_injected", init=False)
+    session_key: str = ""
+    run_id: str = ""
+    #: The number of model steps the run had taken when it was delivered.
+    step: int = 0
+    parent_run_id: str | None = None
+    root_run_id: str = ""
+    harness_agent: str | None = None
+
+
 HarnessEvent = (
     RunStarted
     | RunFinished
@@ -242,6 +267,7 @@ HarnessEvent = (
     | PlanUpdated
     | PlanBudgetExhausted
     | ToolsActivated
+    | RunInputInjected
 )
 HarnessListener = Callable[[HarnessEvent], None]
 

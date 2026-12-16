@@ -18,6 +18,7 @@ from prism_harness.events import (
     RunCancelRequested,
     RunFailed,
     RunFinished,
+    RunInputInjected,
     RunStarted,
     ToolApprovalAsked,
     ToolApprovalExpired,
@@ -53,7 +54,7 @@ from prism_harness.runtime import (
     StructuredAgentResponse,
     record_approval,
 )
-from prism_harness.session import CancelOutcome, Participant, Session
+from prism_harness.session import CancelOutcome, InjectOutcome, Participant, Session
 from prism_harness.skills import SkillRegistry
 from prism_harness.stores.base import Durability, SessionStore
 from prism_harness.stores.file import FileSessionStore
@@ -153,6 +154,7 @@ __all__ = [
     "HarnessTool",
     "IndexLockScopeUnsupported",
     "IndexRecoveryRequired",
+    "InjectOutcome",
     "LlmClient",
     "LlmRequest",
     "LlmResponse",
@@ -182,6 +184,7 @@ __all__ = [
     "RunContext",
     "RunFailed",
     "RunFinished",
+    "RunInputInjected",
     "RunLedger",
     "RunStarted",
     "RuntimeConfig",
