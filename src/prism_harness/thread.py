@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -20,6 +21,12 @@ from prism_harness.thread_rows import (
 )
 
 __all__ = ["Thread", "ThreadMessage"]
+
+#: The leases this context holds, by THREAD key: each a check that the lease
+#: the run took on the thread's session is still the session's (G-387 round
+#: 18, A1/G-414). Set by :meth:`~prism_harness.session.Session.lock` for the
+#: callback it runs, and read only by the runtime's own writes.
+_LEASES: ContextVar[dict[str, Callable[[], bool]]] = ContextVar("_LEASES", default={})  # noqa: B039
 
 #: The flag on a stored thread ENTRY (beside ``run_id``, never inside the
 #: message) saying the harness itself wrote the row, through its private
@@ -51,8 +58,16 @@ def _record_in_run(
     returns when handed the thread's rows (as :meth:`Thread.rows` reads them)
     INSIDE this write's lock, and nothing is written when it returns None: a
     check and the write it allows are one step, so no row recorded in between
-    is missed (G-387 round 15)."""
-    return thread._append(messages, run_id, run_id, guard)
+    is missed (G-387 round 15).
+
+    FENCED (G-387 round 18, A1/G-414): written while the run holds its
+    session's lock (:meth:`~prism_harness.session.Session.lock`), the write
+    first proves, inside the same write, that the lease it took is still the
+    session's; when another worker has taken the session since (the lease
+    lapsed while a call ran), NOTHING is written and
+    :meth:`~prism_harness.errors.HarnessError.session_lock_lost` is raised."""
+    fence = _LEASES.get().get(thread._key)
+    return thread._append(messages, run_id, run_id, guard, fence)
 
 
 @dataclass(frozen=True)
@@ -174,11 +189,14 @@ class Thread:
         run_id: str | None,
         inside: str | None,
         guard: Guard | None = None,
+        fence: Callable[[], bool] | None = None,
     ) -> list[ThreadMessage]:
         if not messages and guard is None:
             return []
 
         def append() -> list[ThreadMessage]:
+            if fence is not None and not fence():
+                raise HarnessError.session_lock_lost()
             stored = self._store.get(self._key) or {}
             existing = [
                 entry for entry in (stored.get("messages") or []) if isinstance(entry, dict)

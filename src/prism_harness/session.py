@@ -17,7 +17,7 @@ from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, 
 from prism_harness.errors import HarnessError
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
-from prism_harness.thread import Thread
+from prism_harness.thread import _LEASES, Thread
 
 __all__ = ["Participant", "Session"]
 
@@ -1075,12 +1075,30 @@ class Session:
 
         self._assert_writable()
 
+        lease_key = f"{self.key()}:lease"
+        token = secrets.token_hex(16)
+
         def run_it() -> R:
             # Re-read inside the lock. State written by whoever held it before
             # us is otherwise invisible to this instance, and acting on a stale
             # read is the thing the lock exists to prevent.
             self._cached_state = None
-            return callback(self)
+            # THE LEASE (G-387 round 18, A1/G-414): this holder's token, written
+            # before anything is read. A lock driver whose lease lapses (a call
+            # outliving ttl_seconds) lets another worker in; its token replaces
+            # this one, and every write the runtime makes as its own under this
+            # lock then finds it gone and stores nothing.
+            self._lock_store.put(lease_key, {"token": token})
+
+            def held() -> bool:
+                current = self._lock_store.get(lease_key)
+                return isinstance(current, dict) and current.get("token") == token
+
+            entered = _LEASES.set({**_LEASES.get(), f"{self.key()}:thread": held})
+            try:
+                return callback(self)
+            finally:
+                _LEASES.reset(entered)
 
         return self._lock_store.with_lock(self.key(), run_it, ttl_seconds, wait_seconds)
 
