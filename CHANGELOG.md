@@ -54,6 +54,11 @@
   interrupted, it may have run" on any step, because the 0.5.x line wrote no
   started row for a call that needed nobody. "Not run: the call could not be
   started." is written only when the harness knows the call never started.
+- An approved call that is refused instead of run (its tool is not offered to
+  the resuming run, or the authorizer refuses it) is no longer reported in
+  the response's `tool_calls` or the run record's.
+- Two resumes of one session at once: the second is refused `run_live`
+  instead of waiting for the first.
 
 - Each step's results are replayed directly after it, oldest first, past any
   user, assistant text, system or other row written while its calls ran (a
