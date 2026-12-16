@@ -45,7 +45,8 @@ def _outcome(world: Both) -> str:
     try:
         return world.runtime.send(world.root(), "Go").finish_reason
     except HarnessError as error:
-        return error.code.value if hasattr(error.code, "value") else str(error.code)
+        # RAISED during the run (run_not_permitted, its text naming it).
+        return "parked_elsewhere" if "(parked_elsewhere)" in str(error) else str(error)
 
 
 def _h9_outcomes(world: Both) -> list[str]:

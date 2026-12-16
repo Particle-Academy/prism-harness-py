@@ -1553,7 +1553,10 @@ class AgentRuntime:
             # on approval. Another model step here would answer past it and
             # replace the step its caller was just told is waiting, so the
             # run stops instead, before the provider is asked anything.
-            if read_rows is not None and pending_approval_ids(rows):
+            # Waiting counts a DECIDED approval whose call has not run yet
+            # (G-387 round 18, A18): answering past it would void the
+            # person's decision as replaced.
+            if read_rows is not None and _awaiting(rows):
                 newest = requested_step(rows)
                 if (
                     newest is not None
@@ -1816,11 +1819,13 @@ class AgentRuntime:
                 # approvals still pending are reported, never one a row
                 # recorded meanwhile ended.
                 after, after_entries = thread.snapshot()
-                still = set(pending_approval_ids(after))
                 newest = requested_step(after)
                 own_at = _at_position(after, [e.position for e in after_entries], step_position)
+                # Unresolved, not only undecided (G-387 round 18, A17): a
+                # newer step whose approval a person already decided still
+                # waits for the resume that acts on it.
                 if (
-                    still
+                    _awaiting(after)
                     and newest is not None
                     and (own_at is None or newest > own_at)
                     and not self._own_step(after_entries, newest, run_id)
@@ -1832,8 +1837,7 @@ class AgentRuntime:
                 # The approvals still pending once the run's end steps ran
                 # (host code among them may record a row), read again.
                 now, now_entries = thread.snapshot()
-                pending_now = pending_approval_ids(now)
-                still = set(pending_now)
+                still = set(pending_approval_ids(now))
                 own_now = _at_position(now, [e.position for e in now_entries], step_position)
                 if own_now is None or requested_step(now) != own_now:
                     # Its step is no longer the paused one (G-387 round 17,
@@ -1844,7 +1848,9 @@ class AgentRuntime:
                     # stays awaiting approval, listing what is still
                     # undecided (a decision recorded meanwhile is acted on
                     # by the next resume, never reported as replaced).
-                    why = "parked_elsewhere" if pending_now else "replaced"
+                    # "parked_elsewhere" whenever another step's approval is
+                    # UNRESOLVED, decided or not (G-387 round 18, A17).
+                    why = "parked_elsewhere" if _awaiting(now) else "replaced"
                     session.complete_run(run_id, why, called)
                     ended = AgentResponse(
                         run_id=run_id,
