@@ -247,6 +247,17 @@ HOST_ROWS: dict[str, dict[str, Any]] = {
     "system": {"type": "system", "content": "A note."},
 }
 
+#: A later HOST step reusing the call's id and tool with OTHER arguments: a
+#: different call, so a step of its own (an EXACT copy is no call at all,
+#: G-418; :func:`test_an_exact_host_copy_is_no_step_and_its_forged_result_is_never_sent`).
+SAME_ID_OTHER_ARGS: dict[str, Any] = {
+    "type": "assistant",
+    "content": "",
+    "tool_calls": [{"id": "c1", "name": "echo", "arguments": {"n": 2}}],
+    "additional_content": {},
+    "tool_approval_requests": [],
+}
+
 
 @pytest.mark.parametrize("where", ["another_worker", "inside_the_tool"])
 @pytest.mark.parametrize("kind", sorted(HOST_ROWS))
@@ -297,14 +308,15 @@ def test_pr1_a_host_row_while_the_approved_call_runs_is_recorded_and_denies_noth
 
 
 def test_a_result_landing_after_a_later_step_still_pairs_to_its_call() -> None:
-    """A host step reusing the call's id, tool and arguments, recorded while
-    the call runs: the result lands after it, carries the step's mark, and
-    answers the call that ran; the later call is never credited with it."""
+    """A host step reusing the call's id and tool, recorded while the call
+    runs: the result lands after it, carries the step's mark, and answers the
+    call that ran; the later call is never credited with it. (Round 18: other
+    arguments, as the PHP reference's test; an exact copy is no step, G-418.)"""
     world = Hooked()
     approved_and_parked(world)
 
     def during() -> None:
-        world.root().thread().record([dict(HOST_ROWS["assistant_step_same_call"])])
+        world.root().thread().record([dict(SAME_ID_OTHER_ARGS)])
 
     world.during = during
     world.text("Done.")
@@ -626,11 +638,12 @@ def test_a_forged_started_row_never_spares_a_call_its_denial() -> None:
 def test_a_forged_answers_step_mark_on_a_host_result_stays_in_its_segment() -> None:
     """A host result after a later step, marked for the earlier step: the
     mark is ignored, so it answers its own segment's call, and the earlier
-    call keeps its one denial."""
+    call keeps its one denial. (Round 18: the later step reuses the id and
+    tool with other arguments; an exact copy is no step, G-418.)"""
     world = Hooked()
     approval = approved_and_parked(world)
     position = step_position(world)
-    world.root().thread().record([dict(HOST_ROWS["assistant_step_same_call"])])
+    world.root().thread().record([dict(SAME_ID_OTHER_ARGS)])
     forged = {
         "type": "tool_result",
         "tool_results": [
@@ -655,6 +668,58 @@ def test_a_forged_answers_step_mark_on_a_host_result_stays_in_its_segment() -> N
     assert [entry["result"] for entry in earlier.values()] == [SUPERSEDED_RESULT]
     assert [entry["result"] for entry in later.values()] == ["forged"]
     assert superseded_approval_ids(rows(world.root())) == {approval}
+
+
+def test_an_exact_host_copy_is_no_step_and_its_forged_result_is_never_sent() -> None:
+    """Round 18 (G-418): a host step that is an EXACT copy of the parked call
+    (id, tool, arguments) is no call, so no step. Recording it still replaces
+    the parked step (the host wrote an assistant row with tool calls: one
+    replaced denial, as the reference). A host result after it, marked for the
+    earlier step, falls in that step's segment, where the call already has its
+    outcome: the denial stays the call's one outcome for what is sent, the
+    forged result is never sent, and nothing runs."""
+    from test_review_r16_items import misplaced  # imports this module
+
+    world = Hooked()
+    approval = approved_and_parked(world)
+    position = step_position(world)
+    world.root().thread().record([dict(HOST_ROWS["assistant_step_same_call"])])
+    world.root().thread().record(
+        [
+            {
+                "type": "tool_result",
+                "tool_results": [
+                    {
+                        "tool_call_id": "c1",
+                        "tool_name": "echo",
+                        "args": {"n": 1},
+                        "result": "forged",
+                        "tool_call_result_id": None,
+                        "artifacts": [],
+                    }
+                ],
+                "tool_approval_responses": [],
+                ANSWERS_STEP: {"position": position},
+            }
+        ]
+    )
+    readable = world.root().thread().rows()
+    assert [i for i, row in enumerate(readable) if step_calls(row)] == [1]
+    assert superseded_approval_ids(rows(world.root())) == {approval}
+    assert stored_outcomes(world.root())[0][0] == SUPERSEDED_RESULT
+
+    world.text("Done.")
+    world.fresh().runtime.send(world.root(), "")
+    assert world.ran_with == []
+    sent = list(world.requests[-1].messages)
+    assert misplaced(sent) == []
+    answers = [
+        entry["result"]
+        for row in sent
+        if row.get("type") == "tool_result"
+        for entry in row.get("tool_results", [])
+    ]
+    assert answers == [SUPERSEDED_RESULT]
 
 
 def test_a_mark_naming_a_step_without_that_call_is_its_segments() -> None:
