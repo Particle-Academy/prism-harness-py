@@ -228,40 +228,38 @@ def placed_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return _placed(rows, open_tail=False)
 
 
-#: Set while :func:`placed_rows` builds the READER's rows: a call whose
-#: arguments are unusable is shown as core stores it, never as ``{}``.
-_READER: ContextVar[bool] = ContextVar("_READER", default=False)
-
-#: How core records arguments it could not use (the reference's
-#: ``ToolCall::UNUSABLE_ARGUMENTS_RECORD``): a text no JSON reader accepts,
-#: flagged ``arguments_malformed``. Shown to a reader only; a request sends
-#: such a call with ``{}`` (G-387 round 18, thr-0055).
-UNUSABLE_ARGUMENTS_RECORD = "]"
+#: Set while :func:`placed_rows` / :func:`placed_view` build what a reader
+#: and a request are shown: a call with unusable arguments is carried as
+#: stored and flagged (:func:`_as_stored`). Every other reader keeps reading
+#: such a call as ``{}`` (and refuses to run it).
+_PLACING: ContextVar[bool] = ContextVar("_PLACING", default=False)
 
 
 def _as_stored(sent: dict[str, Any], stored: Mapping[str, Any]) -> dict[str, Any]:
-    """``sent`` (a call as a request carries it) as a reader shows it: with
-    unusable stored arguments, :data:`UNUSABLE_ARGUMENTS_RECORD` and
-    ``arguments_malformed``, in the reference's key order."""
+    """``sent`` (a call as built from its stored row) with UNUSABLE stored
+    arguments carried VERBATIM, as the row stores them, and flagged
+    ``arguments_malformed`` (G-387 round 18, thr-0055; the reference's key
+    order). The harness never rewrites them to ``{}``: a client must not
+    send such a call as it is (prism-py refuses it)."""
     if usable_arguments(stored.get("arguments")) is not None:
         return sent
     shown: dict[str, Any] = {}
     for key, value in sent.items():
         if key == "arguments":
-            shown["arguments"] = UNUSABLE_ARGUMENTS_RECORD
+            shown["arguments"] = stored.get("arguments")
             shown["arguments_malformed"] = True
-        else:
+        elif key != "arguments_malformed":
             shown[key] = value
     return shown
 
 
 def _placed(rows: Sequence[Mapping[str, Any]], open_tail: bool) -> list[dict[str, Any]]:
-    if open_tail and not _READER.get():
-        reading = _READER.set(True)
+    if not _PLACING.get():
+        placing = _PLACING.set(True)
         try:
             return _placed(rows, open_tail)
         finally:
-            _READER.reset(reading)
+            _PLACING.reset(placing)
     # A host's exact copy of a call is no call (G-418), for every reader
     # below as for the replay; :meth:`Thread.rows` already reads it so.
     rows = without_copied_calls(rows)
@@ -2424,7 +2422,7 @@ def _normalise(row: Mapping[str, Any], view: list[dict[str, Any]]) -> dict[str, 
                 for request in _dicts(row.get("tool_approval_requests"))
             ],
         )
-        if _READER.get():
+        if _PLACING.get():
             step["tool_calls"] = [
                 _as_stored(sent, stored)
                 for sent, stored in zip(step["tool_calls"], step_calls(row), strict=True)
