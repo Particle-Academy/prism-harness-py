@@ -34,6 +34,32 @@ STEP_CONTENT: dict[str, Any] = {
 }
 
 HOST_ROWS: dict[str, list[dict[str, Any]]] = {
+    # Every tool-shaped item counts (G-387 round 18, coordinator ruling): an
+    # unknown one that is not the row's call fails the match closed.
+    "a note carrying a custom tool call item": [
+        {
+            "type": "assistant",
+            "content": "Checking.",
+            "additional_content": {
+                "output_items": [
+                    {"type": "message", "content": [{"type": "output_text", "text": "Checking."}]},
+                    {"type": "custom_tool_call", "call_id": "call_2", "name": "echo", "input": ""},
+                ]
+            },
+        }
+    ],
+    "a note carrying a server tool use block": [
+        {
+            "type": "assistant",
+            "content": "Checking.",
+            "additional_content": {
+                "content_blocks": [
+                    {"type": "text", "text": "Checking."},
+                    {"type": "server_tool_use", "id": "srv_1", "name": "web_search", "input": {}},
+                ]
+            },
+        }
+    ],
     "a note with no tool calls carrying a step's content": [
         {"type": "assistant", "content": "Checking.", "additional_content": STEP_CONTENT}
     ],
