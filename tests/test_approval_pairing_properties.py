@@ -1259,12 +1259,8 @@ def check(case: Case) -> list[str]:
 
             ungated_during.append(record_row)
         broken = _check(case, session, runtime, ran, expected, during)
-        issued = issued_calls(session)
     return (
-        broken
-        + replayed_twice(requests)
-        + sent_unanswered(requests)
-        + calls_sent_twice(requests, issued)
+        broken + replayed_twice(requests) + sent_unanswered(requests) + calls_sent_twice(requests)
     )
 
 
@@ -1287,52 +1283,49 @@ def call_key(call: dict[str, Any]) -> str | None:
     )
 
 
-def issued_calls(session: Session) -> dict[str, int]:
-    """How often the MODEL issued each call key (G-387 round 18, invariant
-    9; the reference's SentRequests::callKeys()): every time a row the
-    runtime wrote carries it, plus the most times ONE host row does
-    (identical calls in one row are calls). Read from the final thread,
-    which only grows, so it bounds every earlier request too."""
-    runtime: dict[str, int] = {}
-    host: dict[str, int] = {}
-    for entry in session.thread().messages():
-        message = entry.message
-        if message.get("type") != "assistant" or not isinstance(message.get("tool_calls"), list):
-            continue
-        row: dict[str, int] = {}
-        for call in message["tool_calls"]:
-            key = call_key(call) if isinstance(call, dict) else None
-            if key is not None:
-                row[key] = row.get(key, 0) + 1
-        for key, count in row.items():
-            if entry.written_by_harness:
-                runtime[key] = runtime.get(key, 0) + count
-            else:
-                host[key] = max(host.get(key, 0), count)
-    return {key: runtime.get(key, 0) + host.get(key, 0) for key in {*runtime, *host}}
-
-
-def calls_sent_twice(requests: list[LlmRequest], issued: dict[str, int]) -> list[str]:
-    """G-387 round 18, invariant 9 (G-418): no call with a NON-EMPTY id is
-    sent more often in one request than the model itself issued it; the
-    empty id is no provider id and is skipped (the reference's
-    SentRequests::callsSentTwice())."""
+def calls_sent_twice(requests: list[LlmRequest]) -> list[str]:
+    """G-387 round 18, invariant 9 (G-418, the reference's fifth-edition
+    wording), read from each request body alone: a call key may appear
+    again in a request only after an answer to its earlier occurrence has
+    been sent; a copy of an IN-FLIGHT call is never sent. A result answers
+    ONE open occurrence: its exact key first, else the first open one with
+    its id and tool. Identical calls in ONE step are the model's own calls,
+    not copies: only an occurrence open from an EARLIER message counts. The
+    empty id is no provider id and is skipped."""
     broken: list[str] = []
     for number, request in enumerate(requests):
-        sent: dict[str, int] = {}
-        for message in request.messages:
-            if message.get("type") != "assistant":
-                continue
-            for call in message.get("tool_calls") or []:
-                key = call_key(call) if isinstance(call, dict) else None
-                if key is not None:
-                    sent[key] = sent.get(key, 0) + 1
-        for key, count in sent.items():
-            if count > issued.get(key, 0):
-                broken.append(
-                    f"9: request {number} sends {key} {count}x, the model issued it "
-                    f"{issued.get(key, 0)}x"
-                )
+        open_keys: list[tuple[str, str, str, int]] = []
+        for at, message in enumerate(request.messages):
+            if message.get("type") == "assistant":
+                for call in message.get("tool_calls") or []:
+                    key = call_key(call) if isinstance(call, dict) else None
+                    if key is None:
+                        continue
+                    found = (str(call["id"]), str(call.get("name")), key)
+                    if any(k[:3] == found and k[3] != at for k in open_keys):
+                        broken.append(
+                            f"9: request {number} sends {key} again before its earlier "
+                            "occurrence was answered"
+                        )
+                    open_keys.append((*found, at))
+            elif message.get("type") == "tool_result":
+                for entry in message.get("tool_results") or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    exact = call_key(
+                        {
+                            "id": entry.get("tool_call_id"),
+                            "name": entry.get("tool_name"),
+                            "arguments": entry.get("args"),
+                        }
+                    )
+                    ident = (str(entry.get("tool_call_id")), str(entry.get("tool_name")))
+                    match = next(
+                        (k for k in open_keys if k[2] == exact),
+                        next((k for k in open_keys if k[:2] == ident), None),
+                    )
+                    if match is not None:
+                        open_keys.remove(match)
     return broken
 
 
@@ -2148,24 +2141,31 @@ def test_a_structured_first_step_that_parks_obeys_the_rule() -> None:
         assert check(structured) == [], structured.describe()
 
 
-def test_invariant_9_catches_a_call_sent_more_often_than_the_model_issued_it() -> None:
-    """The checker itself (G-387 round 18, invariant 9): a request carrying
-    one non-empty-id call twice when the model issued it once is reported;
-    the empty id is never counted."""
-    step: dict[str, Any] = {
-        "type": "assistant",
-        "content": "",
-        "tool_calls": [{"id": "a", "name": "t", "arguments": {}}],
+def test_invariant_9_catches_a_copy_of_an_in_flight_call() -> None:
+    """The checker itself (G-387 round 18, invariant 9, fifth edition): a
+    request carrying a call again before its earlier occurrence was answered
+    is reported; again after the answer is not; the empty id is never
+    counted."""
+
+    def step(call_id: str) -> dict[str, Any]:
+        return {
+            "type": "assistant",
+            "content": "",
+            "tool_calls": [{"id": call_id, "name": "t", "arguments": {}}],
+        }
+
+    answer: dict[str, Any] = {
+        "type": "tool_result",
+        "tool_results": [{"tool_call_id": "a", "tool_name": "t", "args": {}, "result": "r"}],
     }
-    blank: dict[str, Any] = {
-        "type": "assistant",
-        "content": "",
-        "tool_calls": [{"id": "", "name": "t", "arguments": {}}],
-    }
-    request = LlmRequest(
-        system_prompt="", messages=[step, step, blank, blank], tools=[], provider="p", model="m"
-    )
-    key = call_key(step["tool_calls"][0])
-    assert key is not None
-    assert calls_sent_twice([request], {key: 2}) == []
-    assert len(calls_sent_twice([request], {key: 1})) == 1
+
+    def request(*messages: dict[str, Any]) -> LlmRequest:
+        return LlmRequest(
+            system_prompt="", messages=list(messages), tools=[], provider="p", model="m"
+        )
+
+    assert calls_sent_twice([request(step("a"), answer, step("a"), answer)]) == []
+    assert len(calls_sent_twice([request(step("a"), step("a"), answer, answer)])) == 1
+    assert calls_sent_twice([request(step(""), step(""))]) == []
+    twice = {**step("a"), "tool_calls": step("a")["tool_calls"] * 2}
+    assert calls_sent_twice([request(twice, answer, answer)]) == []
