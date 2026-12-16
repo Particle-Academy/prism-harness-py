@@ -259,14 +259,10 @@ def _assigned(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
             continue
         normalised = _normalise(row, [])
         entries = normalised["tool_results"] if normalised is not None else []
-        taken: set[int] = set()
         kept: list[Any] = []
-        for stored, entry in zip(_dicts(raw), entries, strict=True):
-            at = _answered_call(step, entry, taken, matched)
-            if at is None:
-                continue
-            taken.add(at)
-            if at in matched:
+        assigned = _assign_row(step, entries, matched)
+        for stored, entry, at in zip(_dicts(raw), entries, assigned, strict=True):
+            if at is None or at in matched:
                 continue
             matched[at] = entry
             call = step[at]
@@ -692,12 +688,10 @@ def acted_at(rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
             normalised = _normalise(row, [])
             if normalised is None:
                 continue
-            taken: set[int] = set()
-            for entry in normalised["tool_results"]:
-                call = _answered_call(calls, entry, taken, matched)
+            entries = normalised["tool_results"]
+            for entry, call in zip(entries, _assign_row(calls, entries, matched), strict=True):
                 if call is None:
                     continue
-                taken.add(call)
                 if call not in matched:
                     matched[call] = entry
                     first[call] = min(first.get(call, index), index)
@@ -2173,13 +2167,37 @@ def call_results(
         normalised = _normalise(row, [])
         if normalised is None:
             continue
-        taken: set[int] = set()
-        for entry in normalised["tool_results"]:
-            index = _answered_call(calls, entry, taken, matched)
+        entries = normalised["tool_results"]
+        for entry, index in zip(entries, _assign_row(calls, entries, matched), strict=True):
             if index is not None:
-                taken.add(index)
                 matched.setdefault(index, entry)
     return matched
+
+
+def _assign_row(
+    calls: Sequence[Mapping[str, Any]],
+    entries: Sequence[Mapping[str, Any]],
+    earlier: Mapping[int, Mapping[str, Any]],
+) -> list[int | None]:
+    """The call each result of ONE row answers (G-387 round 18, A3: the one
+    assignment every reader and what is sent use), in TWO passes over the
+    row: first every result to its own call (id, tool name and arguments),
+    then the rest by id and tool name, then by id. In each, among the calls
+    it matches, the first no earlier row answered, else the first this row
+    has not taken. So a row's result is never given another call while its
+    own call is in the step (a host copy's result never answers the call
+    beside it)."""
+    taken: set[int] = set()
+    out: list[int | None] = [None] * len(entries)
+    for exact in (True, False):
+        for position, entry in enumerate(entries):
+            if out[position] is not None:
+                continue
+            at = _answered_call(calls, entry, taken, earlier, exact)
+            if at is not None:
+                taken.add(at)
+                out[position] = at
+    return out
 
 
 def _answered_call(
@@ -2187,6 +2205,7 @@ def _answered_call(
     entry: Mapping[str, Any],
     taken: Collection[int],
     earlier: Mapping[int, Mapping[str, Any]] | None = None,
+    exact_only: bool | None = None,
 ) -> int | None:
     """The call one stored result answers: see :func:`call_results`.
 
@@ -2194,7 +2213,8 @@ def _answered_call(
     outcome; else the first not yet taken in its own row (G-387 round 16, the
     reference's CallPairing: a runtime row never restates the results its
     step holds, so a new result for one of two calls with the same arguments
-    answers the one still open)."""
+    answers the one still open). ``exact_only``: only the exact tier (True)
+    or only the weaker ones (False), :func:`_assign_row`'s two passes."""
     wanted = _text(entry.get("tool_call_id"))
     free = [i for i, call in enumerate(calls) if i not in taken and _text(call.get("id")) == wanted]
     named = [i for i in free if _text(calls[i].get("name")) == entry.get("tool_name")]
@@ -2203,7 +2223,10 @@ def _answered_call(
         for i in named
         if (usable_arguments(calls[i].get("arguments")) or {}) == (entry.get("args") or {})
     ]
-    for found in (exact, named, free):
+    tiers = (
+        (exact, named, free) if exact_only is None else (exact,) if exact_only else (named, free)
+    )
+    for found in tiers:
         if found:
             if earlier is None:
                 return found[0]
