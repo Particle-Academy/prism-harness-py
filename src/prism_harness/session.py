@@ -909,7 +909,7 @@ class Session:
                 and _PROVISIONAL not in previous
                 else None
             )
-        return run
+        return self._with_held_cancel(run)
 
     def begin_run(
         self,
@@ -1086,13 +1086,27 @@ class Session:
         return self._finish_run(run_id, "cancelled", {"finish_reason": "cancelled"})
 
     def mark_held_cancelled(self, run_id: str) -> Session:
-        """Internal: the held tools of run ``run_id``, which had already ended,
-        were cancelled (G-391.6 F3 ruling). Its status is left as it ended;
-        ``held_cancelled`` says what was cancelled."""
-        current = self.run()
-        if current is None or current.get("id") != run_id:
-            return self
-        return self._write("run", {**current, "held_cancelled": True})
+        """Internal, under the session lock: the held tools of run ``run_id``,
+        which had already ended, were cancelled (G-391.6 F3 ruling). In its
+        OWN durable key, keyed by run id; the run row is never rewritten, so
+        a run begun meanwhile is never overwritten (r4). :meth:`run` reads it
+        as ``held_cancelled``."""
+        self._assert_writable()
+        self._durable.put(self._held_cancel_key(run_id), {"run_id": run_id, "held_cancelled": True})
+        return self
+
+    def _held_cancel_key(self, run_id: str) -> str:
+        return f"{self.key()}:held-cancelled:{run_id}"
+
+    def _with_held_cancel(self, run: dict[str, Any]) -> dict[str, Any]:
+        """The run as read, with ``held_cancelled`` from its own key. Read only
+        for a run that ended (the one case it can be set)."""
+        if run.get("status") not in ("failed", "completed"):
+            return run
+        mark = self._durable.get(self._held_cancel_key(str(run["id"])))
+        if isinstance(mark, dict) and mark.get("held_cancelled") is True:
+            return {**run, "held_cancelled": True}
+        return run
 
     # -- tools that outlast their turn (G-391.6 A) ----------------------------
 

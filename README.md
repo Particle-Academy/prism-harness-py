@@ -481,8 +481,15 @@ runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
   same way. Then it is the HELD TOOLS that are cancelled, not the run: it keeps
   the status it ended with and gains `held_cancelled: True`, and
   `run.cancel_requested` (state `ended_holding`) is followed by
-  `run.held_tools_cancelled {tool_call_ids}`, never `run.cancelled`. A second
-  cancel returns False. `pending_tools(session)` lists them, never with a hash.
+  `run.held_tools_cancelled {tool_call_ids}`, never `run.cancelled`. The mark
+  lives in its own durable key (`<session>:held-cancelled:<run_id>`), never in
+  the run row, and is written, then `run.cancel_requested` emitted, then the
+  calls settled, all under the session lock. The cancel decides on what it
+  re-reads inside that lock: if a completion or a new turn landed first it
+  returns False, writes nothing and emits nothing. Cancelling an ended run's
+  held tools takes the session lock: while another request holds it, it raises
+  `HarnessError` (code `session_locked`) having written nothing; call it
+  again. A second cancel returns False. `pending_tools(session)` lists them, never with a hash.
 - While a call is pending, a new message, a decision and clearing the thread
   are refused (`awaiting_tool`). Deadlines are 1 second to 1 day (default one
   hour).

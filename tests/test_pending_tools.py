@@ -1522,3 +1522,46 @@ def test_r4_events_are_requested_then_settled_then_held_tools_cancelled(
         "requested:[]",
         "held:['Tool call was interrupted, it may have run']",
     ]
+
+
+def test_r4_a_busy_session_lock_raises_and_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    world = World()
+    runtime, _writer, held_run = _ended_holding(world, monkeypatch)
+    before = len(world.seen)
+    record_before = world.stored_record()
+    acquired, release = threading.Event(), threading.Event()
+
+    def hold(_live: Session) -> None:
+        acquired.set()
+        assert release.wait(timeout=10)
+
+    holder = threading.Thread(target=lambda: world.session.lock(hold, 30, 0))
+    holder.start()
+    try:
+        assert acquired.wait(timeout=20)
+        with pytest.raises(HarnessError) as refused:
+            runtime.cancel_awaiting_tool(world.session, held_run)
+        assert refused.value.code == "session_locked"
+    finally:
+        release.set()
+        holder.join(timeout=10)
+
+    assert world.seen[before:] == []
+    assert world.stored_record() == record_before
+    run = world.session.run()
+    assert run is not None and run["status"] == "failed" and not run.get("held_cancelled")
+    assert (
+        FileSessionStore(world.directory).get(f"{world.session.key()}:held-cancelled:{held_run}")
+        is None
+    )
+
+    # Nothing was written, so calling it again succeeds.
+    assert runtime.cancel_awaiting_tool(world.session, held_run) is True
+    assert FileSessionStore(world.directory).get(
+        f"{world.session.key()}:held-cancelled:{held_run}"
+    ) == {"run_id": held_run, "held_cancelled": True}
+    assert world.results_for("c1") == ["Tool call was interrupted, it may have run"]
