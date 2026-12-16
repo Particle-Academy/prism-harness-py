@@ -1011,3 +1011,61 @@ def test_f11_a_run_with_no_task_identity_holds_no_claim() -> None:
 
     task = tasks.find("t-1")
     assert task is not None and task.state is TaskState.CLAIMED
+
+
+@pytest.mark.parametrize(
+    "facts",
+    [
+        None,
+        "everything",
+        {"offer": "write_doc", "steps_used": 0, "agent_spend": None},
+        {"offer": [DOC], "steps_used": -1, "agent_spend": None},
+        {"offer": [DOC], "steps_used": True, "agent_spend": None},
+        {"offer": [DOC, 7], "steps_used": 0, "agent_spend": None},
+        {"offer": [DOC]},
+    ],
+)
+def test_resume_facts_that_are_not_the_harness_shape_never_resume(facts: object) -> None:
+    """A stored record edited by hand (or by anything but this harness) is
+    settled, never resumed on facts it cannot trust (F1 fails closed)."""
+    world = World()
+    writer = Writer()
+    client = Script(calls(("c1", DOC)), done("resumed"))
+    runtime = world.runtime(client, writer)
+    held = runtime.send(world.session, "go")
+    record = world.session.pending_tool_record()
+    assert record is not None
+    record["resume"] = facts
+    world.session.put_pending_tool_record(record)
+
+    assert runtime.complete_tool(world.session, writer.capabilities[0], "doc") is (
+        CompleteOutcome.OK
+    )
+
+    assert world.results_for("c1") == ["doc"]
+    assert len(client.sent) == 1
+    assert world.resumes(held.run_id) == []
+
+
+def test_f2_a_system_exit_from_start_keeps_its_exit_code() -> None:
+    world = World()
+
+    def start(capability: str) -> None:
+        raise SystemExit(3)
+
+    class Exits:
+        name = DOC
+
+        def handle(self, args: dict[str, Any]) -> Any:
+            return pending_tool(start, 60)
+
+    runtime = AgentRuntime(
+        client=Script(calls(("c1", DOC)), done()),
+        modes=MODES,
+        tools=ToolRegistry().register(Exits()).register(Echo()),
+        pending_clock=world.clock,
+    )
+    with pytest.raises(SystemExit) as raised:
+        runtime.send(world.session, "go")
+
+    assert raised.value.code == 3
