@@ -15,6 +15,7 @@ from typing import Any, TypeVar
 from prism_harness.address import ParticipantRef, SessionAddress
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
 from prism_harness.errors import HarnessError
+from prism_harness.runs import RunIndex, RunOwners
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
 from prism_harness.thread import Thread
@@ -66,6 +67,7 @@ class Session:
         actor: object | None = None,
         address_index: StoreAddressIndex | None = None,
         max_addresses_per_participant: int | None = None,
+        run_owners: RunOwners | None = None,
     ) -> None:
         if isinstance(participant, ParticipantRef) and actor is None:
             raise ValueError("Typed participants require an explicit authorization actor.")
@@ -89,6 +91,9 @@ class Session:
             else durable
         )
         self._ttl_seconds = ttl_seconds
+        # Who owns the runs this session begins (G-391.5). Default: no
+        # installation id, so nothing is indexed for the reaper.
+        self._run_owners = run_owners if run_owners is not None else RunOwners()
         self._cached_state: dict[str, Any] | None = None
         self._resolution_only = False
         self._resolved_mode: str | None = None
@@ -910,6 +915,7 @@ class Session:
         tree: dict[str, str] | str = "none",
         depth: int = 0,
         provisional: bool = False,
+        lease_seconds: int = 300,
     ) -> Session:
         """``tree`` and ``depth`` are the run's membership (G-381): the run tree
         it belongs to (``{session, run}``, ``host`` or ``none``) and how deep it
@@ -932,13 +938,16 @@ class Session:
             member[_PROVISIONAL] = run_id
             marks = {_PROVISIONAL: run_id, _PREVIOUS: deepcopy(self.run())}
         self._remember_run_tree(run_id, member)
-        return self._write(
+        # Who owns the run, and until when (G-391.5): read by the run reaper.
+        owner = self._run_owners.owner(lease_seconds)
+        self._write(
             "run",
             {
                 **marks,
                 "id": run_id,
                 "status": "running",
                 "mode": mode,
+                "owner": owner,
                 "provider": provider,
                 "model": model,
                 "tree": dict(tree) if isinstance(tree, dict) else tree,
@@ -946,6 +955,10 @@ class Session:
                 "started_at": datetime.now(timezone.utc).isoformat(),
             },
         )
+        # A candidate for the reaper, only on an installation that reaps.
+        if self._run_owners.enabled():
+            RunIndex.add(self._raw_durable, self.key(), run_id, self.agent)
+        return self
 
     def resumed_run_tree(self, prompt: str) -> dict[str, str] | None:
         """The durable run tree the run parked on this session's approvals
@@ -1126,7 +1139,18 @@ class Session:
         return self
 
     def _finish_run(self, run_id: str, status: str, extra: dict[str, Any]) -> Session:
+        # Read the stored run, not this object's cached copy (G-391.5): the
+        # run reaper writes from another process, and a run it ended must be
+        # seen. A run the reaper ended is never overwritten: a worker that
+        # wakes after it was reaped no longer owns its run.
+        self._cached_state = None
         current = self.run()
+        if (
+            current is not None
+            and current.get("id") == run_id
+            and isinstance(current.get("reaped"), dict)
+        ):
+            raise HarnessError.session_lock_lost()
         raw = self.state().get("run")
         if (
             current is None
@@ -1153,7 +1177,7 @@ class Session:
         if current is not None and current.get("id") != run_id:
             return self
 
-        return self._write(
+        self._write(
             "run",
             {
                 **(current or {"id": run_id}),
@@ -1163,6 +1187,9 @@ class Session:
                 **extra,
             },
         )
+        if self._run_owners.enabled():
+            RunIndex.remove(self._raw_durable, self.key(), run_id)
+        return self
 
 
 #: The runner start whose own run is in progress in this context, with the

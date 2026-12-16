@@ -1,0 +1,592 @@
+"""The run reaper (G-391.5), the reference's shape (sandbox g391-5-READY).
+
+A run records its owner when it begins; :meth:`RunReaper.sweep` ends a
+``running`` run only when it is this installation's, not parked on a person,
+past its lease by more than the skew margin, has a POSITIVE death signal, and
+its session lock can be taken without waiting. Anything else whose lease has
+ended is ``suspect``: reported, never ended. It settles records only: nothing
+here signals or kills a process.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import re
+import secrets
+import socket
+import sys
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Literal, Protocol
+
+from prism_harness.errors import ErrorCode, HarnessError
+from prism_harness.events import HarnessEvents, RunCancelled, RunReaped, RunSuspect
+from prism_harness.stores.base import SessionStore
+from prism_harness.thread import Thread
+
+__all__ = [
+    "REAPER_HEARTBEAT_KEY",
+    "RUN_INDEX_KEY",
+    "ProcRunProbe",
+    "ProcessIdentity",
+    "ReapDecision",
+    "RunIndex",
+    "RunOwners",
+    "RunProbe",
+    "RunReaper",
+    "StoreWorkerRegistry",
+    "WorkerRegistry",
+    "decide",
+    "run_owner_from",
+]
+
+_log = logging.getLogger("prism_harness")
+
+RUN_INDEX_KEY = "prism-harness:runs:running"
+RUN_INDEX_MAX = 5000
+REAPER_HEARTBEAT_KEY = "prism-harness:runs:reaper-heartbeat"
+_LEASE_ID = re.compile(r"\A[0-9a-f]{32}\Z")
+_START_IDENTITY = re.compile(r"\Alinux:([0-9a-f-]{36}):(pid:\[[0-9]{1,20}\]):([0-9]{1,20})\Z")
+
+Clock = Callable[[], int]
+ProbeStatus = Literal["alive", "gone", "unknown"]
+RegistryVerdict = Literal["live", "expired", "gone", "unknown"]
+
+
+def system_seconds() -> int:
+    return int(time.time())
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def run_owner_from(owner: object) -> dict[str, Any] | None:
+    """The owner a run record holds; None when it holds none, or one this
+    runtime could not have written (a record is never repaired into one)."""
+    if not isinstance(owner, dict):
+        return None
+    installation = owner.get("installation_id")
+    host = owner.get("host")
+    pid = owner.get("pid")
+    started = owner.get("process_started_at")
+    worker = owner.get("worker_id")
+    lease_id = owner.get("lease_id")
+    lease_until = owner.get("lease_until")
+    if (
+        (installation is not None and not isinstance(installation, str))
+        or not isinstance(host, str)
+        or host == ""
+        or not _is_int(pid)
+        or pid < 0  # type: ignore[operator]
+        or (started is not None and not isinstance(started, str))
+        or (worker is not None and not isinstance(worker, str))
+        or not isinstance(lease_id, str)
+        or _LEASE_ID.match(lease_id) is None
+        or not _is_int(lease_until)
+    ):
+        return None
+    return {
+        "installation_id": installation,
+        "host": host,
+        "pid": pid,
+        "process_started_at": started,
+        "worker_id": worker,
+        "lease_id": lease_id,
+        "lease_until": lease_until,
+    }
+
+
+@dataclass(frozen=True)
+class ProcessIdentity:
+    """This process, as a run's owner records it."""
+
+    host: str
+    pid: int
+    process_started_at: str | None
+
+
+def host_name() -> str:
+    name = socket.gethostname()
+    return name if name else "unknown-host"
+
+
+def _read(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return None
+
+
+def start_ticks(pid: int) -> str | None:
+    """Field 22 of /proc/<pid>/stat; None when the process is not visible."""
+    stat = _read(f"/proc/{pid}/stat")
+    if stat is None:
+        return None
+    close = stat.rfind(")")
+    if close < 0:
+        return None
+    fields = stat[close + 1 :].split()
+    ticks = fields[19] if len(fields) > 19 else None
+    return ticks if ticks is not None and re.fullmatch(r"[0-9]{1,20}", ticks) else None
+
+
+def start_identity(pid: int) -> str | None:
+    """``linux:<boot_id>:pid:[<ns>]:<start ticks>``; None off Linux or unreadable."""
+    if not sys.platform.startswith("linux") or pid <= 0:
+        return None
+    boot = _read("/proc/sys/kernel/random/boot_id")
+    try:
+        namespace: str | None = os.readlink("/proc/self/ns/pid")
+    except OSError:
+        namespace = None
+    ticks = start_ticks(pid)
+    if (
+        boot is None
+        or re.fullmatch(r"[0-9a-f-]{36}", boot.lower()) is None
+        or namespace is None
+        or re.fullmatch(r"pid:\[[0-9]+\]", namespace) is None
+        or ticks is None
+    ):
+        return None
+    return f"linux:{boot.lower()}:{namespace}:{ticks}"
+
+
+def current_process() -> ProcessIdentity:
+    return ProcessIdentity(host_name(), os.getpid(), start_identity(os.getpid()))
+
+
+def _blank_to_none(value: str | None) -> str | None:
+    return value if isinstance(value, str) and value.strip() != "" else None
+
+
+class RunOwners:
+    """Builds the owner a beginning run records."""
+
+    def __init__(
+        self,
+        now: Clock | None = None,
+        installation_id: str | None = None,
+        worker_id: str | None = None,
+        process: ProcessIdentity | None = None,
+    ) -> None:
+        self._now = now or system_seconds
+        self._installation_id = _blank_to_none(installation_id)
+        self._worker_id = _blank_to_none(worker_id)
+        self._process = process
+
+    def enabled(self) -> bool:
+        return self._installation_id is not None
+
+    def installation_id(self) -> str | None:
+        return self._installation_id
+
+    def owner(self, lease_seconds: int) -> dict[str, Any]:
+        process = self._process or current_process()
+        return {
+            "installation_id": self._installation_id,
+            "host": process.host,
+            "pid": process.pid,
+            "process_started_at": process.process_started_at,
+            "worker_id": self._worker_id,
+            "lease_id": secrets.token_hex(16),
+            "lease_until": self._now() + max(1, int(lease_seconds)),
+        }
+
+
+class RunProbe(Protocol):
+    """Is a run's owning process still there? Only ever LOOKS; ``unknown`` never reaps."""
+
+    def status(self, owner: Mapping[str, Any]) -> ProbeStatus: ...
+
+
+class ProcRunProbe:
+    """The default probe: /proc on Linux, ``unknown`` anywhere else. Both reads are injectable."""
+
+    def __init__(
+        self,
+        ticks_of: Callable[[int], str | None] | None = None,
+        identity: Callable[[], str | None] | None = None,
+    ) -> None:
+        self._ticks_of = ticks_of or start_ticks
+        self._identity = identity or (lambda: start_identity(os.getpid()))
+
+    def status(self, owner: Mapping[str, Any]) -> ProbeStatus:
+        recorded = owner.get("process_started_at")
+        mine = self._identity()
+        if not isinstance(recorded, str) or mine is None:
+            return "unknown"
+        theirs = _START_IDENTITY.match(recorded)
+        ours = _START_IDENTITY.match(mine)
+        if theirs is None or ours is None:
+            return "unknown"
+        if theirs.group(2) != ours.group(2):
+            # Another PID namespace (another container): its pids mean nothing here.
+            return "unknown"
+        if theirs.group(1) != ours.group(1):
+            # The machine has rebooted since: every process of that boot is gone.
+            return "gone"
+        return "alive" if self._ticks_of(int(owner["pid"])) == theirs.group(3) else "gone"
+
+
+class WorkerRegistry(Protocol):
+    """Whether another host, or the worker itself, is known to be gone. Only ``expired`` and ``gone`` reap."""
+
+    def beat(self, installation_id: str, host: str) -> None: ...
+
+    def verdict(self, owner: Mapping[str, Any]) -> RegistryVerdict: ...
+
+
+class StoreWorkerRegistry:
+    """The default registry, in the durable store: the store expires ``:live`` by its own clock."""
+
+    def __init__(self, store: SessionStore, ttl_seconds: int = 90) -> None:
+        self._store = store
+        self._ttl = ttl_seconds
+
+    @staticmethod
+    def key(installation_id: str, host: str) -> str:
+        digest = hashlib.sha256(f"{installation_id}\0{host}".encode()).hexdigest()
+        return f"prism-harness:hosts:{digest}"
+
+    def beat(self, installation_id: str, host: str) -> None:
+        key = self.key(installation_id, host)
+        self._store.put(f"{key}:live", {"beat": True}, max(1, self._ttl))
+        if self._store.get(f"{key}:seen") is None:
+            self._store.put(f"{key}:seen", {"seen": True})
+
+    def verdict(self, owner: Mapping[str, Any]) -> RegistryVerdict:
+        installation = owner.get("installation_id")
+        if not isinstance(installation, str):
+            return "unknown"
+        key = self.key(installation, str(owner.get("host")))
+        if self._store.get(f"{key}:live") is not None:
+            return "live"
+        return "expired" if self._store.get(f"{key}:seen") is not None else "unknown"
+
+
+class RunIndex:
+    """The sessions with a ``running`` run: candidates for the reaper, never evidence."""
+
+    @staticmethod
+    def add(store: SessionStore, session_key: str, run_id: str, agent: str | None) -> None:
+        def change(index: dict[str, Any]) -> dict[str, Any]:
+            index.pop(session_key, None)
+            index[session_key] = {"run": run_id, "thread": None, "agent": agent}
+            keys = list(index)
+            for key in keys[: max(0, len(keys) - RUN_INDEX_MAX)]:
+                del index[key]
+            return index
+
+        _change_index(store, change)
+
+    @staticmethod
+    def remove(store: SessionStore, session_key: str, run_id: str) -> None:
+        def change(index: dict[str, Any]) -> dict[str, Any]:
+            entry = index.get(session_key)
+            if isinstance(entry, dict) and entry.get("run") == run_id:
+                del index[session_key]
+            return index
+
+        _change_index(store, change)
+
+    @staticmethod
+    def all(store: SessionStore) -> dict[str, dict[str, Any]]:
+        index = store.get(RUN_INDEX_KEY) or {}
+        entries: dict[str, dict[str, Any]] = {}
+        for session_key, entry in index.items():
+            if isinstance(entry, dict) and isinstance(entry.get("run"), str):
+                thread = entry.get("thread")
+                agent = entry.get("agent")
+                entries[str(session_key)] = {
+                    "run": entry["run"],
+                    "thread": thread if _is_int(thread) else None,
+                    "agent": agent if isinstance(agent, str) else None,
+                }
+        return entries
+
+
+def _change_index(store: SessionStore, change: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+    def locked() -> None:
+        index = dict(store.get(RUN_INDEX_KEY) or {})
+        store.put(RUN_INDEX_KEY, change(index))
+
+    try:
+        store.with_lock(RUN_INDEX_KEY, locked, 10, 5)
+    except Exception as error:  # noqa: BLE001 - a candidate list never fails the run
+        _log.error("prism-harness: the run index could not be updated (%s).", type(error).__name__)
+
+
+@dataclass(frozen=True)
+class ReapDecision:
+    session_key: str
+    run_id: str
+    verdict: str
+    reason: str | None = None
+
+
+def decide(
+    run: Mapping[str, Any] | None,
+    run_id: str,
+    installation_id: str | None,
+    local_host: str,
+    now: int,
+    skew_margin: int,
+    parked: bool,
+    probe: RunProbe,
+    registry: WorkerRegistry,
+) -> tuple[str, str | None]:
+    """Rules a-e of the reference's decision, in its order."""
+    if run is None or run.get("id") != run_id or run.get("status") != "running":
+        return ("gone", None)
+    owner = run_owner_from(run.get("owner"))
+    if (
+        owner is None
+        or installation_id is None
+        or owner["installation_id"] is None
+        or owner["installation_id"] != installation_id
+    ):
+        return ("not_ours", None)
+    if parked:
+        return ("parked", None)
+    if now <= owner["lease_until"] + max(0, skew_margin):
+        return ("live", None)
+    if owner["host"] == local_host:
+        status = probe.status(owner)
+        if status == "gone":
+            return ("dead", "process_gone")
+        return ("suspect", "process_alive" if status == "alive" else "process_unknown")
+    verdict = registry.verdict(owner)
+    if verdict == "expired":
+        return ("dead", "host_expired")
+    if verdict == "gone":
+        return ("dead", "worker_gone")
+    return ("suspect", "host_live" if verdict == "live" else "host_unknown")
+
+
+@dataclass
+class RunReaper:
+    """Ends ``running`` runs whose worker is provably dead. The fence: the
+    session lock taken without waiting (the ephemeral store, and the durable
+    one too when it is another store, since an indexed session may lock
+    there), then the cancel lock, a re-read of the run under them, the write,
+    and a new token in ``<sessionKey>:lease`` (the lease a locked turn proves
+    it holds)."""
+
+    ephemeral: SessionStore
+    durable: SessionStore
+    installation_id: str | None
+    now: Clock = system_seconds
+    probe: RunProbe = field(default_factory=ProcRunProbe)
+    registry: WorkerRegistry | None = None
+    host: str = field(default_factory=host_name)
+    skew_margin: int = 30
+    ttl_seconds: float | None = None
+    events: HarnessEvents | None = None
+
+    def __post_init__(self) -> None:
+        if self.registry is None:
+            self.registry = StoreWorkerRegistry(self.durable)
+
+    def enabled(self) -> bool:
+        return self.installation_id is not None
+
+    def heartbeat(self) -> dict[str, int] | None:
+        beat = self.durable.get(REAPER_HEARTBEAT_KEY)
+        at = beat.get("at") if beat is not None else None
+        return {"at": at} if _is_int(at) else None  # type: ignore[dict-item]
+
+    def sweep(self, dry_run: bool = False) -> list[ReapDecision]:
+        """Look at every indexed running run once. With ``dry_run``, act on nothing."""
+        if not self.enabled():
+            return []
+        decisions: list[ReapDecision] = []
+        for session_key, entry in RunIndex.all(self.durable).items():
+            try:
+                decisions.append(self._consider(session_key, entry, dry_run))
+            except Exception as error:  # noqa: BLE001 - one session never stops the sweep
+                _log.error(
+                    "prism-harness: the run reaper could not read a session (%s).",
+                    type(error).__name__,
+                )
+        if not dry_run:
+            self.durable.put(REAPER_HEARTBEAT_KEY, {"at": self.now()})
+        return decisions
+
+    def _consider(self, session_key: str, entry: dict[str, Any], dry_run: bool) -> ReapDecision:
+        run_id = entry["run"]
+        run = self._stored_run(session_key)
+        owner = run_owner_from(run.get("owner")) if run is not None else None
+        parked = (
+            owner is not None
+            and self.installation_id is not None
+            and owner["installation_id"] == self.installation_id
+            and run is not None
+            and run.get("id") == run_id
+            and run.get("status") == "running"
+            and self._parked_on(session_key, run_id)
+        )
+        assert self.registry is not None
+        verdict, reason = decide(
+            run,
+            run_id,
+            self.installation_id,
+            self.host,
+            self.now(),
+            self.skew_margin,
+            parked,
+            self.probe,
+            self.registry,
+        )
+        if verdict == "gone":
+            if not dry_run:
+                RunIndex.remove(self.durable, session_key, run_id)
+            return ReapDecision(session_key, run_id, "gone")
+        if verdict == "suspect":
+            if not dry_run:
+                self._emit("run.suspect", session_key, run_id, run, entry["agent"], reason or "")
+            return ReapDecision(session_key, run_id, "suspect", reason)
+        if verdict != "dead":
+            return ReapDecision(session_key, run_id, verdict)
+        if owner is None:
+            return ReapDecision(session_key, run_id, "not_ours")
+        if dry_run:
+            return ReapDecision(session_key, run_id, "reapable", reason)
+        return self._reap(session_key, run_id, owner, reason or "", entry["agent"])
+
+    def _reap(
+        self, session_key: str, run_id: str, owner: dict[str, Any], reason: str, agent: str | None
+    ) -> ReapDecision:
+        outcome: dict[str, Any] = {"ended": "gone", "run": None}
+
+        def under_cancel_lock() -> None:
+            state = dict(self.ephemeral.get(f"{session_key}:ephemeral") or {})
+            run = state.get("run") if isinstance(state.get("run"), dict) else None
+            current = run_owner_from(run.get("owner")) if run is not None else None
+            if (
+                run is None
+                or run.get("id") != run_id
+                or run.get("status") != "running"
+                or current is None
+                or current["lease_id"] != owner["lease_id"]
+            ):
+                return
+            cancelled = self._cancel_requested(session_key, run_id)
+            at = datetime.fromtimestamp(self.now(), timezone.utc).isoformat()
+            finished = {
+                **run,
+                "status": "cancelled" if cancelled else "failed",
+                "failure": "cancelled" if cancelled else "reaped",
+                **({"ended_as": "reaped"} if cancelled else {}),
+                "reaped": {"reason": reason, "at": at},
+                "finished_at": at,
+            }
+            self.ephemeral.put(
+                f"{session_key}:ephemeral", {**state, "run": finished}, self.ttl_seconds
+            )
+            # Bump the fence (the round-18 lease key) in every store the session may lock in.
+            token = secrets.token_hex(16)
+            self.ephemeral.put(f"{session_key}:lease", {"token": token})
+            if self.durable is not self.ephemeral:
+                self.durable.put(f"{session_key}:lease", {"token": token})
+            outcome["ended"] = "cancelled" if cancelled else "failed"
+            outcome["run"] = finished
+
+        def under_locks() -> None:
+            self.ephemeral.with_lock(f"{session_key}:cancel-lock", under_cancel_lock, 10, 10)
+
+        def session_locked() -> None:
+            if self.durable is not self.ephemeral:
+                self.durable.with_lock(session_key, under_locks, 30, 0)
+            else:
+                under_locks()
+
+        try:
+            # Never waits: a lease still held is the run's (or a resume's).
+            self.ephemeral.with_lock(session_key, session_locked, 30, 0)
+        except HarnessError as error:
+            if error.code == ErrorCode.SESSION_LOCKED:
+                return ReapDecision(session_key, run_id, "held", reason)
+            raise
+        RunIndex.remove(self.durable, session_key, run_id)
+        if outcome["ended"] == "gone" or outcome["run"] is None:
+            return ReapDecision(session_key, run_id, "gone")
+        self._emit(
+            "run.cancelled" if outcome["ended"] == "cancelled" else "run.reaped",
+            session_key,
+            run_id,
+            outcome["run"],
+            agent,
+            reason,
+        )
+        return ReapDecision(session_key, run_id, "reaped", reason)
+
+    def _emit(
+        self,
+        kind: str,
+        session_key: str,
+        run_id: str,
+        run: Mapping[str, Any] | None,
+        agent: str | None,
+        reason: str,
+    ) -> None:
+        if self.events is None:
+            return
+
+        def tag(key: str) -> str | None:
+            value = run.get(key) if run is not None else None
+            return value if isinstance(value, str) else None
+
+        common: dict[str, Any] = {
+            "run_id": run_id,
+            "session_key": session_key,
+            "parent_run_id": tag("parent_run_id"),
+            "root_run_id": tag("root_run_id"),
+            "turn_id": tag("turn_id"),
+            "harness_agent": agent,
+        }
+        if kind == "run.cancelled":
+            self.events.emit(RunCancelled(**common))
+        elif kind == "run.reaped":
+            self.events.emit(RunReaped(**common, reason=reason))
+        else:
+            self.events.emit(RunSuspect(**common, reason=reason))
+
+    def _stored_run(self, session_key: str) -> dict[str, Any] | None:
+        state = self.ephemeral.get(f"{session_key}:ephemeral")
+        run = state.get("run") if state is not None else None
+        return run if isinstance(run, dict) else None
+
+    def _parked_on(self, session_key: str, run_id: str) -> bool:
+        """The session's own parked-run reader: the paused row's run."""
+        for entry in reversed(Thread(self.durable, f"{session_key}:thread").messages()):
+            kind = entry.message.get("type")
+            if kind == "user":
+                return False
+            if kind != "assistant":
+                continue
+            requests = entry.message.get("tool_approval_requests")
+            paused = isinstance(requests, list) and any(isinstance(r, dict) for r in requests)
+            return bool(paused and entry.run_id == run_id)
+        return False
+
+    def _cancel_requested(self, session_key: str, run_id: str) -> bool:
+        """The G-285 cancel flag as the reference reads it: the session's own, or the run's tree."""
+        flags = self.durable.get(f"{session_key}:cancel")
+        if flags is not None and isinstance(flags.get("runs"), dict) and run_id in flags["runs"]:
+            return True
+        trees = self.durable.get(f"{session_key}:run-trees")
+        runs = trees.get("runs") if trees is not None else None
+        entry = runs.get(run_id) if isinstance(runs, dict) else None
+        tree = entry.get("tree") if isinstance(entry, dict) else None
+        return (
+            isinstance(tree, dict)
+            and isinstance(tree.get("session"), str)
+            and isinstance(tree.get("run"), str)
+            and self.durable.get(f"{tree['session']}:run-tree:{tree['run']}:cancelled") is not None
+        )

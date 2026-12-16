@@ -21,6 +21,9 @@ class ErrorCode(str, Enum):
 
     #: A lock on a session key could not be acquired before the wait expired.
     SESSION_LOCKED = "session_locked"
+    #: The run no longer owns its session (G-387 round 18 / G-391.5): its
+    #: lease lapsed and another worker, or the run reaper, took the session.
+    SESSION_LOCK_LOST = "session_lock_lost"
     #: A store that reports itself volatile was configured for durable state.
     UNSAFE_STATE_CONFIGURATION = "unsafe_state_configuration"
     #: A store slot names a driver nothing is registered under.
@@ -129,6 +132,14 @@ class HarnessError(Exception):
             ErrorCode.SESSION_LOCKED,
             f"Timed out after {wait_seconds}s waiting for the harness session lock. "
             "Another worker is advancing this session.",
+        )
+
+    @classmethod
+    def session_lock_lost(cls) -> HarnessError:
+        """The run no longer owns its session (the reference's text, exactly)."""
+        return cls(
+            ErrorCode.SESSION_LOCK_LOST,
+            "session_lock_lost: the harness run no longer owns the session lock.",
         )
 
     @classmethod

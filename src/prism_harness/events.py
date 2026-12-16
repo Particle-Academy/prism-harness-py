@@ -12,9 +12,12 @@ __all__ = [
     "HarnessEvents",
     "HarnessListener",
     "PlanUpdated",
+    "RunCancelled",
     "RunFailed",
     "RunFinished",
+    "RunReaped",
     "RunStarted",
+    "RunSuspect",
     "ToolApprovalAsked",
     "ToolApproved",
     "ToolAutoAllowed",
@@ -69,6 +72,53 @@ class RunFailed:
     #: The named agent this run spends as (G-321), or None in the legacy
     #: namespace -- where :meth:`HarnessEvents.to_dict` omits it, so a legacy
     #: event keeps its shape. Unrelated to agent-integrations' presence id.
+    harness_agent: str | None = None
+
+
+@dataclass(frozen=True)
+class RunReaped:
+    """The run reaper ended a ``running`` run whose worker is provably dead
+    (G-391.5). Terminal, INSTEAD of ``run.failed``: the record reads status
+    ``failed``, failure ``reaped``. ``reason``: ``process_gone``,
+    ``host_expired`` or ``worker_gone``."""
+
+    type: str = field(default="run.reaped", init=False)
+    run_id: str = ""
+    session_key: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
+    turn_id: str | None = None
+    reason: str = ""
+    harness_agent: str | None = None
+
+
+@dataclass(frozen=True)
+class RunSuspect:
+    """A ``running`` run's lease has ended with NO positive death signal
+    (G-391.5): reported, never ended. ``reason``: ``process_alive``,
+    ``process_unknown``, ``host_live`` or ``host_unknown``."""
+
+    type: str = field(default="run.suspect", init=False)
+    run_id: str = ""
+    session_key: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
+    turn_id: str | None = None
+    reason: str = ""
+    harness_agent: str | None = None
+
+
+@dataclass(frozen=True)
+class RunCancelled:
+    """A run ended cancelled (G-285's shape). The reaper emits it, instead of
+    ``run.reaped``, for a dead run whose cancel had been requested."""
+
+    type: str = field(default="run.cancelled", init=False)
+    run_id: str = ""
+    session_key: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
+    turn_id: str | None = None
     harness_agent: str | None = None
 
 
@@ -175,6 +225,9 @@ HarnessEvent = (
     RunStarted
     | RunFinished
     | RunFailed
+    | RunReaped
+    | RunSuspect
+    | RunCancelled
     | ToolAutoAllowed
     | ToolApprovalAsked
     | ToolApproved

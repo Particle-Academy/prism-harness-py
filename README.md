@@ -603,6 +603,40 @@ one whose arguments it matches exactly.
 `runtime.decide(session, approval_id, approved, reason=None)` records the same
 decision and also lets an agent plan read it before the run resumes.
 
+## Reaping runs whose worker died
+
+A worker killed mid-run (a SIGKILL at a job timeout, an out-of-memory kill, a lost host) leaves
+its run reading `running`. The run reaper ends such runs. It is off until you name this
+deployment:
+
+```python
+harness = PrismHarness(..., runs={"installation_id": "billing-prod"})
+
+# On one host, on a schedule:
+harness.run_reaper(events=events).sweep()          # or sweep(dry_run=True)
+
+# On EVERY worker host, as its own scheduled process (never inside a worker):
+harness.beat_workers()
+```
+
+Each run records its owner when it begins: the installation id, host, pid, the process's start
+identity, a lease id, and when its lease ends (the agent's `lock_ttl`, default 300 s). The
+reaper ends a run only when **all** of these hold: it is still `running` and **this
+installation's**; it is **not parked** on a person's decision (a parked run here reads
+`running`, and is never reaped); its lease ended more than `skew_margin` (30 s) ago on the
+reaper's clock; there is a **positive death signal** (on the reaper's own host, the recorded
+`{pid, process start}` pair is gone, so a reused pid never counts; on another host, that host's
+heartbeat lapsed or your `WorkerRegistry` says the worker is gone); and the session lock can be
+taken without waiting. Anything else whose lease ended is **suspect**: `run.suspect` is
+emitted, and the run is never ended.
+
+A reaped run reads status `failed`, failure `reaped`, and `run.reaped` is emitted instead of
+`run.failed`. A run whose cancel was already requested ends `cancelled` with `run.cancelled`.
+A worker that wakes after its run was reaped cannot overwrite that end: its run raises
+`HarnessError` `session_lock_lost`. Approvals and spend are never changed by the reaper. It
+settles records only: nothing here signals or kills a process. The clock, `RunProbe` and
+`WorkerRegistry` are all injectable.
+
 ## Agent plans
 
 An agent can propose a plan: a goal and an ordered list of steps. A person

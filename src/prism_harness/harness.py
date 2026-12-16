@@ -15,6 +15,19 @@ from prism_harness.address import (
     validate_agent,
 )
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, address_limit
+from prism_harness.events import HarnessEvents
+from prism_harness.runs import (
+    Clock,
+    ProcessIdentity,
+    ProcRunProbe,
+    RunOwners,
+    RunProbe,
+    RunReaper,
+    StoreWorkerRegistry,
+    WorkerRegistry,
+    host_name,
+    system_seconds,
+)
 from prism_harness.session import Participant, Session
 from prism_harness.stores.base import SessionStore
 from prism_harness.stores.manager import SessionStoreManager, StoreFactory
@@ -23,6 +36,21 @@ from prism_harness.tasks import StoreTaskSource
 from prism_harness.thread import Thread
 
 __all__ = ["PendingSession", "PrismHarness"]
+
+
+class RunsConfig(TypedDict, total=False):
+    """The run reaper (G-391.5). Off until ``installation_id`` is set."""
+
+    installation_id: str | None
+    worker_id: str | None
+    #: Seconds past a run's lease before it is considered (default 30).
+    skew_margin: int
+    #: A host's heartbeat lifetime in the registry (default 90).
+    host_beat_ttl: int
+    #: Whole Unix seconds; injectable for tests.
+    now: Clock
+    #: This process, as owners record it. Default: the real host, pid and start.
+    process: ProcessIdentity
 
 
 class AgentHarnessConfig(TypedDict, total=False):
@@ -63,6 +91,7 @@ class PrismHarness:
         default_scope: str = "default",
         default_task_list: str = "default",
         agents: dict[str, AgentHarnessConfig] | None = None,
+        runs: RunsConfig | None = None,
     ) -> None:
         self._runtime = runtime
         self._default_scope, self._default_task_list = default_scope, default_task_list
@@ -81,6 +110,55 @@ class PrismHarness:
         self._stores = SessionStoreManager(
             drivers=drivers if drivers is not None else {"default": MemorySessionStore},
             stores=stores,
+        )
+        # The run reaper (G-391.5). Off until ``installation_id`` is set: a
+        # stable id for THIS deployment, different from every other
+        # deployment sharing the store.
+        self._runs: RunsConfig = dict(runs or {})  # type: ignore[assignment]
+        for key in ("skew_margin", "host_beat_ttl"):
+            value = self._runs.get(key)
+            if value is not None and (
+                not isinstance(value, int) or isinstance(value, bool) or value < 0
+            ):
+                raise TypeError("Run reaper settings must be nonnegative whole seconds.")
+        self._run_owners = RunOwners(
+            now=self._runs.get("now"),
+            installation_id=self._runs.get("installation_id"),
+            worker_id=self._runs.get("worker_id"),
+            process=self._runs.get("process"),
+        )
+
+    def worker_registry(self) -> StoreWorkerRegistry:
+        """The registry worker hosts beat into (G-391.5)."""
+        return StoreWorkerRegistry(self._stores.durable(), self._runs.get("host_beat_ttl", 90))
+
+    def beat_workers(self, host: str | None = None) -> None:
+        """Write THIS host's heartbeat: run it on every worker host, as its own scheduled process."""
+        installation = self._run_owners.installation_id()
+        if installation is None:
+            raise ValueError("The run reaper is off: set runs['installation_id'].")
+        self.worker_registry().beat(installation, host if host is not None else host_name())
+
+    def run_reaper(
+        self,
+        probe: RunProbe | None = None,
+        registry: WorkerRegistry | None = None,
+        events: HarnessEvents | None = None,
+        host: str | None = None,
+        now: Clock | None = None,
+    ) -> RunReaper:
+        """The run reaper over this harness's stores (G-391.5). Settles records only."""
+        return RunReaper(
+            ephemeral=self._stores.ephemeral(),
+            durable=self._stores.durable(),
+            installation_id=self._run_owners.installation_id(),
+            now=now or self._runs.get("now") or system_seconds,
+            probe=probe if probe is not None else ProcRunProbe(),
+            registry=registry if registry is not None else self.worker_registry(),
+            host=host if host is not None else host_name(),
+            skew_margin=self._runs.get("skew_margin", 30),
+            ttl_seconds=self._ttl_seconds,
+            events=events,
         )
 
     def for_(self, participant: Participant | ParticipantRef) -> PendingSession:
@@ -119,6 +197,7 @@ class PrismHarness:
             self._participants,
             self._max_addresses,
             options.get("default_scope", self._default_scope),
+            self._run_owners,
         )
 
     def tasks(self, list: str | None = None, agent: str | None = None) -> StoreTaskSource:
@@ -178,8 +257,10 @@ class PendingSession:
         participants: ParticipantAdapters | None = None,
         max_addresses_per_participant: int | None = None,
         default_scope: str = "default",
+        run_owners: RunOwners | None = None,
     ) -> None:
         self._participant = participant
+        self._run_owners = run_owners
         self._stores = stores
         self._ttl_seconds = ttl_seconds
         self._agent = agent
@@ -200,6 +281,7 @@ class PendingSession:
             self._participants,
             self._max_addresses,
             self._default_scope,
+            self._run_owners,
         )
 
     def session(self, scope: str | None = None) -> Session:
@@ -228,6 +310,7 @@ class PendingSession:
                 if self._agent is not None or isinstance(self._participant, ParticipantRef)
                 else None
             ),
+            run_owners=self._run_owners,
         )
 
 
