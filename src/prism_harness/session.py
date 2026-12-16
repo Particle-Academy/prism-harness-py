@@ -80,6 +80,7 @@ class Session:
         self._actor = participant if actor is None else actor
         self._address_index = address_index
         self._raw_durable = durable
+        self._raw_ephemeral = ephemeral
         self._ephemeral = (
             IndexedSessionStore(ephemeral, address_index, self._address, "ephemeral")
             if address_index is not None
@@ -1139,6 +1140,17 @@ class Session:
         return self
 
     def _finish_run(self, run_id: str, status: str, extra: dict[str, Any]) -> Session:
+        # On an installation that reaps (G-391.5), the read and the write of
+        # the run's end happen under the session's cancel lock, the lock the
+        # reaper ends a run under: a reaper can never write between them, so
+        # a run is ended exactly once, by the worker or by the reaper.
+        if not self._run_owners.enabled():
+            return self._end_run(run_id, status, extra)
+        return self._raw_ephemeral.with_lock(
+            f"{self.key()}:cancel-lock", lambda: self._end_run(run_id, status, extra), 10, 10
+        )
+
+    def _end_run(self, run_id: str, status: str, extra: dict[str, Any]) -> Session:
         # Read the stored run, not this object's cached copy (G-391.5): the
         # run reaper writes from another process, and a run it ended must be
         # seen. A run the reaper ended is never overwritten: a worker that

@@ -17,6 +17,9 @@
   raises `session_lock_lost`, writes no failure and emits no `run.failed`.
 - A pid the reaper cannot see because `/proc` is mounted with `hidepid` is
   never read as a dead worker (`unknown`, so the run stays `suspect`).
+- On an installation that reaps, a run's end is read and written under the
+  session's cancel lock, the lock the reaper ends a run under, so a worker
+  finishing while the reaper sweeps ends the run exactly once.
 
 ### Changed
 

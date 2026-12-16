@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import json
 import socket
-from collections.abc import Iterator, Mapping
-from typing import Any
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any, TypeVar
 
 import pytest
 
@@ -53,6 +54,40 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(socket.socket, "connect", refuse)
     monkeypatch.setattr(socket, "create_connection", refuse)
     yield
+
+
+_T = TypeVar("_T")
+
+
+class RaceStore(MemorySessionStore):
+    """Runs ``on_read`` once, AFTER the next read of a key ending ``:ephemeral`` and
+    before that read is returned, so the reader holds a stale copy. Records
+    which thread holds each lock, so a hook can tell whether it is shut out."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_read: Callable[[], None] | None = None
+        self.holders: dict[str, int] = {}
+
+    def get(self, key: str) -> Any:
+        value = super().get(key)
+        hook = self.on_read if key.endswith(":ephemeral") else None
+        if hook is not None:
+            self.on_read = None
+            hook()
+        return value
+
+    def with_lock(
+        self, key: str, callback: Callable[[], _T], ttl_seconds: float = 10, wait_seconds: float = 5
+    ) -> _T:
+        def held() -> _T:
+            self.holders[key] = threading.get_ident()
+            try:
+                return callback()
+            finally:
+                self.holders.pop(key, None)
+
+        return super().with_lock(key, held, ttl_seconds, wait_seconds)
 
 
 class Durable(MemorySessionStore):
@@ -427,6 +462,55 @@ def test_a_worker_that_wakes_after_it_was_reaped_never_overwrites_the_end() -> N
     assert r.types() == ["run.reaped"]
     lease = r.ephemeral.get(f"{r.session().key()}:lease")
     assert lease is not None and len(lease["token"]) == 32
+
+
+def test_a_worker_ending_its_run_while_the_reaper_sweeps_ends_it_exactly_once() -> None:
+    r = Rig()
+    race = RaceStore()
+    r.ephemeral = race
+    r.harness = PrismHarness(
+        drivers={"e": lambda: race, "d": lambda: r.durable},
+        stores={"ephemeral": "e", "durable": "d"},
+        runtime=r.runtime,
+        runs={
+            "installation_id": "inst-a",
+            "worker_id": "worker-1",
+            "now": lambda: r.worker_now,
+            "process": ProcessIdentity("host-a", 4242, WORKER_START),
+        },
+    )
+    run_id = r.crashed()
+    session = r.session()
+    decisions: list[Any] = []
+    sweeper = threading.Thread(
+        target=lambda: decisions.extend(r.reaper(LATE, Registry("expired")).sweep())
+    )
+    cancel_lock = f"{session.key()}:cancel-lock"
+
+    def sweep_between_read_and_write() -> None:
+        # The reaper sweeps between the worker's read of its run and its write.
+        sweeper.start()
+        if race.holders.get(cancel_lock) != threading.get_ident():
+            # Nothing keeps it out: it runs to its end before the worker writes.
+            sweeper.join(5)
+
+    race.on_read = sweep_between_read_and_write
+    outcome = "completed"
+    try:
+        session.complete_run(run_id, "stop")
+    except HarnessError as error:
+        outcome = str(error.code)
+    sweeper.join(5)
+
+    run = r.run()
+    # One end, written once: the worker's, and the reaper finds nothing left to end.
+    assert {"outcome": outcome, "status": run["status"], "reaped": run.get("reaped")} == {
+        "outcome": "completed",
+        "status": "completed",
+        "reaped": None,
+    }
+    assert verdicts(decisions) == ["gone"]
+    assert r.types() == []
 
 
 def test_a_resume_holding_the_session_is_never_reaped_under_it() -> None:
