@@ -1812,14 +1812,19 @@ class AgentRuntime:
                 self._trees.finished(session, run_id)
                 # The approvals still pending once the run's end steps ran
                 # (host code among them may record a row), read again.
-                pending_now = pending_approval_ids(thread.rows())
+                now, now_entries = thread.snapshot()
+                pending_now = pending_approval_ids(now)
                 still = set(pending_now)
-                if not any(request["approval_id"] in still for request in requests):
-                    # NONE of its approvals is still pending (G-387 round 17,
-                    # decision 8; the reference's shape): the turn is not
-                    # awaiting approval. "replaced" when a row replaced its
-                    # step and nothing waits; "parked_elsewhere" when another
-                    # step's approvals do.
+                own_now = _at_position(now, [e.position for e in now_entries], step_position)
+                if own_now is None or requested_step(now) != own_now:
+                    # Its step is no longer the paused one (G-387 round 17,
+                    # decision 8 as amended): a row replaced it, so the turn
+                    # is not awaiting approval. "replaced" when nothing
+                    # waits; "parked_elsewhere" when another step's
+                    # approvals do. While its own step is still paused it
+                    # stays awaiting approval, listing what is still
+                    # undecided (a decision recorded meanwhile is acted on
+                    # by the next resume, never reported as replaced).
                     why = "parked_elsewhere" if pending_now else "replaced"
                     session.complete_run(run_id, why, called)
                     ended = AgentResponse(

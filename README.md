@@ -549,9 +549,12 @@ model step: it raises `HarnessError` coded `run_not_permitted`
 waiting. The same holds for a step parked while a step's own calls ran, and
 for a row recorded under the running turn's own run id: a run id never says a
 row is the harness's. A run that parks reports only the approvals still
-pending when it returns; when none is (a row replaced its step meanwhile), it
-is not awaiting approval: `finish_reason` and `stopped_because` are
-`replaced`, or `parked_elsewhere` when another step's approvals are pending. A tool that records a decision on its own session while it runs
+pending when it returns. When a row replaced its step meanwhile, it is not
+awaiting approval: `finish_reason` and `stopped_because` are `replaced`, or
+`parked_elsewhere` when another step's approvals are pending. When its step
+is still paused but every approval was decided before it returned, it stays
+`awaiting_approval` with no pending approvals: send an empty prompt to act on
+the decisions. A tool that records a decision on its own session while it runs
 waits at most the agent's `lock_wait` and is refused with a fixed text; no
 lock error text names a session, a thread, a participant or a session name.
 
