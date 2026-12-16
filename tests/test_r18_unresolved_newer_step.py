@@ -15,6 +15,7 @@ and a person approving it while the run's own ungated call runs.
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import pytest
@@ -262,3 +263,49 @@ def test_a_parked_turn_with_undecided_approvals_is_not_decided_awaiting_resume()
     world.text("Done.")
     done = world.fresh().runtime.send(world.root(), "")
     assert done.decided_awaiting_resume is False
+
+
+def test_a_concurrent_resume_during_a_live_batch_writes_nothing() -> None:
+    """A10 (coordinator ruling: the run lease): while the live run's ungated
+    call runs (its step also parked a gated call), a resume on ANOTHER
+    worker finds the run's unexpired run lease and is refused ``run_live``
+    having written NOTHING; the live call's own result stands, its one
+    outcome, and the live turn still parks on its gated call."""
+    from test_concurrent_supersede import other_worker
+
+    world = Both()
+    seen: dict[str, Any] = {}
+
+    def resume_elsewhere() -> None:
+        before = len(world.root().thread().messages())
+        other = other_worker(world)
+        other.text("Elsewhere.")
+        try:
+            other.runtime.send(other.root(), "")
+            seen["resume"] = "ran"
+        except HarnessError as error:
+            seen["resume"] = getattr(error.code, "value", error.code)
+        seen["written"] = len(world.root().thread().messages()) - before
+
+    def during() -> None:
+        # Another worker: its own OS thread, so its own context (never the
+        # live turn's; a tool's own nested send shares the turn's lease).
+        worker = threading.Thread(target=resume_elsewhere)
+        worker.start()
+        worker.join(60)
+
+    world.during = during
+    say(world, ("c1", "echo", {"n": 1}), ("c2", "lookup", {"n": 2}))
+    response = world.runtime.send(world.root(), "Go")
+
+    assert seen["resume"] == "run_live", seen
+    assert seen["written"] == 0
+    assert response.finish_reason == "awaiting_approval"
+    c2 = [
+        entry["result"]
+        for row in world.fresh().root().thread().rows()
+        if row.get("type") == "tool_result"
+        for entry in row["tool_results"]
+        if entry.get("tool_call_id") == "c2"
+    ]
+    assert c2 == ["lookup:2"]
