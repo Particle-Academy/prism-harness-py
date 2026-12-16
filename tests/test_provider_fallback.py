@@ -584,8 +584,8 @@ def test_the_run_stays_on_the_binding_that_answered() -> None:
     runtime.send(session, "again")
     assert wire.models()[-1] == "claude-a"
     assert "ENC-OWN-gpt-a" not in json.dumps(wire.sent[-1].messages)
-    # F7: nor its provider result ids.
-    assert "fc_OWN_gpt-a" not in json.dumps(wire.sent[-1].messages)
+    # R3 (F7 corrected): the call_id pairing is kept, never own content.
+    assert "fc_OWN_gpt-a" in json.dumps(wire.sent[-1].messages)
     assert "ticked" in json.dumps(wire.sent[-1].messages)
 
 
@@ -786,8 +786,8 @@ def test_f6_history_another_binding_answered_is_stripped_with_no_fallback_plan()
     assert "ENC-OWN-gpt-a" not in sent
     assert "rs_OWN_gpt-a" not in sent
     assert "SIG-OWN-gpt-a" not in sent
-    # F7: the provider's result ids of that step are dropped too.
-    assert "fc_OWN_gpt-a" not in sent
+    # R3 (F7 corrected): the pairing ids stay; only own content goes.
+    assert "fc_OWN_gpt-a" in sent
     assert "call_1" in sent and "ticked" in sent
     # The thread keeps the original.
     assert "fc_OWN_gpt-a" in json.dumps(session.thread().rows())
@@ -850,8 +850,9 @@ def test_f6_a_malformed_mark_is_never_read_as_this_binding() -> None:
     a_runtime(wire, []).send(session, "again")
 
     sent = json.dumps(wire.sent[0].messages)
-    assert "fc_FORGED" not in sent
     assert "rs_FORGED" not in sent
+    # The pairing ids are never dropped (R3).
+    assert "fc_FORGED" in sent
 
 
 def test_f10_an_empty_window_that_names_no_reset_holds_for_the_default_retry() -> None:
@@ -891,3 +892,65 @@ def test_f10_windows_are_keyed_by_the_providers_base_url_too() -> None:
         a_runtime(again, back, events, windows, **tenant_a).send(a_session("openai", "gpt-a"), "go")
     skipped = [event for event in seen if isinstance(event, RunFallbackSkipped)]
     assert [event.reason for event in skipped] == ["limit_exhausted"]
+
+
+
+def _pairing(messages: list[dict[str, Any]], call_id: str) -> tuple[object, object]:
+    """The call's result id (its call_id on OpenAI's wire) on the
+    function_call, and the one on its function_call_output."""
+    call = next(
+        entry
+        for message in messages
+        if message.get("type") == "assistant"
+        for entry in message.get("tool_calls", [])
+        if entry.get("id") == call_id
+    )
+    output = next(
+        entry
+        for message in messages
+        if message.get("type") == "tool_result"
+        for entry in message.get("tool_results", [])
+        if entry.get("tool_call_id") == call_id
+    )
+    return call.get("result_id"), output.get("tool_call_result_id")
+
+
+def test_r3_the_call_id_pairing_is_on_the_wire_for_the_call_and_its_output() -> None:
+    wire = Wire().reply("gpt-a", tick_step("gpt-a")).reply("gpt-a", text("done"))
+    session = a_session("openai", "gpt-a")
+
+    a_runtime(wire, []).send(session, "go")
+
+    assert _pairing(wire.sent[1].messages, "call_1") == ("fc_OWN_gpt-a", "fc_OWN_gpt-a")
+
+
+def test_r3_a_fallback_hop_keeps_the_pairing_and_carries_no_own_content() -> None:
+    """Recorded under gpt-a, replayed to claude-a after gpt-a fails: the
+    call and its output keep their call_id; no reasoning, encrypted content
+    or signature of gpt-a crosses."""
+    wire = (
+        Wire()
+        .reply("gpt-a", tick_step("gpt-a"))
+        .reply("gpt-a", ProviderUnavailable(status=503))
+        .reply("claude-a", text("done"))
+    )
+    session = a_session("openai", "gpt-a")
+
+    a_runtime(wire, [{"provider": "anthropic", "model": "claude-a"}]).send(session, "go")
+
+    assert wire.models() == ["gpt-a", "gpt-a", "claude-a"]
+    hop = wire.sent[2].messages
+    assert _pairing(hop, "call_1") == ("fc_OWN_gpt-a", "fc_OWN_gpt-a")
+    sent = json.dumps(hop)
+    assert "rs_OWN_gpt-a" not in sent
+    assert "ENC-OWN-gpt-a" not in sent
+    assert "SIG-OWN-gpt-a" not in sent
+
+
+def test_r8_the_backoff_is_capped_at_five_seconds() -> None:
+    waits: list[int] = []
+    wire = Wire().reply("claude-a", overloaded()).reply("gpt-a", text("ok"))
+
+    a_runtime(wire, SECONDARY, waits=waits, fallback_backoff_ms=60_000).send(a_session(), "go")
+
+    assert waits == [5000]

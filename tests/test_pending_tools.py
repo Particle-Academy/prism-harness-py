@@ -930,10 +930,15 @@ def test_f3_cancelling_a_run_awaiting_tools_settles_every_call_and_never_resumes
     assert len(client.sent) == 1
     assert world.resumes(held.run_id) == []
     assert world.session.pending_tools() == []
-    # What is kept is no call: only the hashes, so a late completion reads
-    # already_done. Never an output.
+    # R2: only the hashes stay, so a late completion reads already_done.
     kept = world.stored_record()
-    assert kept is None or (kept["held"] == [] and kept["calls"] == [])
+    assert kept is not None
+    assert kept["held"] == [] and kept["cancelled"] is True
+    assert kept["run_id"] == held.run_id
+    hashes = sorted(hashlib.sha256(c.encode()).hexdigest() for c in writer.capabilities)
+    assert sorted(call["hash"] for call in kept["calls"]) == hashes
+    assert all(set(call) == {"id", "hash", "status"} for call in kept["calls"])
+    assert {call["status"] for call in kept["calls"]} == {"cancelled"}
     run = world.session.run()
     assert run is not None and run["status"] == "cancelled"
     back = tasks.find("t-1")
@@ -1018,11 +1023,13 @@ def test_f11_a_run_with_no_task_identity_holds_no_claim() -> None:
     [
         None,
         "everything",
-        {"offer": "write_doc", "steps_used": 0, "agent_spend": None},
-        {"offer": [DOC], "steps_used": -1, "agent_spend": None},
-        {"offer": [DOC], "steps_used": True, "agent_spend": None},
-        {"offer": [DOC, 7], "steps_used": 0, "agent_spend": None},
-        {"offer": [DOC]},
+        {"actor": None, "steps_left": -1, "cost_left": None},
+        {"actor": None, "steps_left": True, "cost_left": None},
+        {"actor": None, "steps_left": 0, "cost_left": None},
+        {"actor": None, "steps_left": 3, "cost_left": 0.0},
+        {"actor": 7, "steps_left": 3, "cost_left": None},
+        {"actor": "someone-else", "steps_left": 3, "cost_left": None},
+        {"steps_left": 3},
     ],
 )
 def test_resume_facts_that_are_not_the_harness_shape_never_resume(facts: object) -> None:
@@ -1069,3 +1076,38 @@ def test_f2_a_system_exit_from_start_keeps_its_exit_code() -> None:
         runtime.send(world.session, "go")
 
     assert raised.value.code == 3
+
+
+
+def test_r1_the_resume_record_is_the_harness_shape() -> None:
+    world = World("capped")
+    writer = Writer()
+    runtime = world.runtime(Script(calls(("c1", DOC)), done()), writer)
+    runtime.send(world.session, "go", tool_names=[DOC])
+
+    record = world.stored_record()
+    assert record is not None
+    assert record["tool_names"] == [DOC]
+    assert {"actor", "steps_left", "cost_left"} <= set(record["resume"])
+    assert record["resume"]["actor"] is None
+    assert record["resume"]["steps_left"] == 1
+    assert record["resume"]["cost_left"] is None
+
+
+def test_r1_a_stored_offer_only_narrows() -> None:
+    """A record whose tool_names were widened by hand offers nothing the
+    mode and this turn would not."""
+    world = World("capped")
+    writer = Writer()
+    client = Script(calls(("c1", DOC)), done("after"))
+    runtime = world.runtime(client, writer)
+    runtime.send(world.session, "go", tool_names=[DOC])
+    record = world.session.pending_tool_record()
+    assert record is not None
+    record["tool_names"] = [DOC, "echo", "shell", "*"]
+    world.session.put_pending_tool_record(record)
+    runtime.complete_tool(world.session, writer.capabilities[0], "doc")
+
+    assert len(client.sent) == 2
+    assert {tool.name for tool in client.sent[1].tools} <= {DOC, "echo"}
+    assert "shell" not in {tool.name for tool in client.sent[1].tools}
