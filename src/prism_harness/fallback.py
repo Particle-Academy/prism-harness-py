@@ -683,7 +683,11 @@ class CountedTool:
         return self.__wrapped__.handle(args)
 
     def __getattr__(self, attribute: str) -> Any:
-        return getattr(self.__wrapped__, attribute)
+        # Only for a wrapper that holds its tool: a copy under construction
+        # (copy, pickle) has none yet, and must not recurse looking for it.
+        if attribute.startswith("__") or "__wrapped__" not in self.__dict__:
+            raise AttributeError(attribute)
+        return getattr(self.__dict__["__wrapped__"], attribute)
 
 
 class FallbackPlan:

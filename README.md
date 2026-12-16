@@ -486,7 +486,11 @@ runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
   `run.cancel_requested` (state `awaiting_tool`) and `run.cancelled`, and the
   run reads `cancelled`, with no resume. A run that ended (`failed` or
   `completed`) while its step was held still blocks the session; cancel it the
-  same way (state `ended_holding`). `pending_tools(session)` lists them, never with a hash.
+  same way. Then it is the HELD TOOLS that are cancelled, not the run: it keeps
+  the status it ended with and gains `held_cancelled: True`, and
+  `run.cancel_requested` (state `ended_holding`) is followed by
+  `run.held_tools_cancelled {tool_call_ids}`, never `run.cancelled`. A second
+  cancel returns False. `pending_tools(session)` lists them, never with a hash.
 - While a call is pending, a new message, a decision and clearing the thread
   are refused (`awaiting_tool`). Deadlines are 1 second to 1 day (default one
   hour).

@@ -11,6 +11,7 @@ __all__ = [
     "HarnessEvent",
     "HarnessEvents",
     "HarnessListener",
+    "HeldToolsCancelled",
     "PlanUpdated",
     "RunAwaitingTool",
     "RunCancelRequested",
@@ -154,6 +155,28 @@ class RunCancelled:
 
 
 @dataclass(frozen=True)
+class HeldToolsCancelled:
+    """The pending calls a run held were cancelled after the run had already
+    ended, failed or completed (G-391.6): what was cancelled is the held
+    tools, NOT the run, which keeps the status it ended with. Closes the pair
+    its :class:`RunCancelRequested` (state ``ended_holding``) opened. Never
+    :class:`RunCancelled`, which replaces a run's end, and this run's end was
+    already announced. Emitted once the calls are settled, with the ids of
+    those still pending (each the provider's tool call id)."""
+
+    type: str = field(default="run.held_tools_cancelled", init=False)
+    session_key: str = ""
+    run_id: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
+    harness_agent: str | None = None
+    #: The reference's turn id; this port has none, so always None.
+    turn_id: str | None = None
+    tool_call_ids: tuple[str, ...] = ()
+    at: str = ""
+
+
+@dataclass(frozen=True)
 class RunAwaitingTool:
     """A run parked on tools that outlast its turn (G-391.6 A). The session
     takes no new message until each call completes or reaches its deadline.
@@ -286,6 +309,7 @@ HarnessEvent = (
     | RunAwaitingTool
     | RunCancelRequested
     | RunCancelled
+    | HeldToolsCancelled
 )
 HarnessListener = Callable[[HarnessEvent], None]
 
@@ -353,7 +377,7 @@ class HarnessEvents:
             # ``from`` is a Python keyword; the wire name is the reference's.
             moved = {("from" if key == "from_" else key): value for key, value in data.items()}
             data = moved
-        if isinstance(event, RunAwaitingTool):
+        if isinstance(event, (RunAwaitingTool, HeldToolsCancelled)):
             data["tool_call_ids"] = list(event.tool_call_ids)
         if isinstance(event, _ToolDecision):
             return data

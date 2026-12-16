@@ -20,6 +20,7 @@ from prism_harness.errors import HarnessError
 from prism_harness.events import (
     HarnessEvent,
     HarnessEvents,
+    HeldToolsCancelled,
     RunAwaitingTool,
     RunCancelled,
     RunCancelRequested,
@@ -3022,7 +3023,7 @@ class AgentRuntime:
         This port has no general run cancel yet (G-285): this is the one
         state in which a run can be cancelled from outside its process."""
 
-        def change(live: Session) -> str | None:
+        def change(live: Session) -> tuple[str, list[str]] | None:
             record = live.pending_tool_record()
             if record is None or record.get("run_id") != run_id or not record.get("held"):
                 return None
@@ -3039,9 +3040,12 @@ class AgentRuntime:
                 state = "ended_holding"
             else:
                 return None
+            still: list[str] = []
             for call in calls_of(record):
                 if call.get("status") in ("pending", "starting"):
                     call["status"], call["output"] = "cancelled", CANCELLED_TEXT
+                    if isinstance(call.get("tool_call_id"), str):
+                        still.append(call["tool_call_id"])
             _record_held(live, record)
             # Only the hashes stay (R2), so a late completion reads
             # already_done; the next request drops the record.
@@ -3056,13 +3060,19 @@ class AgentRuntime:
                     ],
                 }
             )
-            # The run reads cancelled, as the event pair says.
-            live.cancel_awaiting_run(run_id)
-            return state
+            if state == "awaiting_tool":
+                # The run reads cancelled, as the event pair says.
+                live.cancel_awaiting_run(run_id)
+            else:
+                # The F3 ruling: an ended run's HELD TOOLS are cancelled, not
+                # the run, which keeps the status it ended with.
+                live.mark_held_cancelled(run_id)
+            return state, still
 
-        state = session.lock(change, *self._locks(session, self._completion_wait(session)))
-        if state is None:
+        settled = session.lock(change, *self._locks(session, self._completion_wait(session)))
+        if settled is None:
             return False
+        state, still = settled
         run = session.run() or {}
         parent = run.get("parent_run_id")
         root = run.get("root_run_id")
@@ -3079,6 +3089,20 @@ class AgentRuntime:
                 at=_now(),
             )
         )
+        if state == "ended_holding":
+            # Never run.cancelled: this run's end was already announced.
+            self._emit(
+                HeldToolsCancelled(
+                    session_key=session.key(),
+                    run_id=run_id,
+                    parent_run_id=parent_id,
+                    root_run_id=root_id,
+                    harness_agent=session.agent,
+                    tool_call_ids=tuple(still),
+                    at=_now(),
+                )
+            )
+            return True
         self._emit(
             RunCancelled(
                 run_id=run_id,

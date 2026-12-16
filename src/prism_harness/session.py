@@ -1085,6 +1085,15 @@ class Session:
         (G-391.6 F3)."""
         return self._finish_run(run_id, "cancelled", {"finish_reason": "cancelled"})
 
+    def mark_held_cancelled(self, run_id: str) -> Session:
+        """Internal: the held tools of run ``run_id``, which had already ended,
+        were cancelled (G-391.6 F3 ruling). Its status is left as it ended;
+        ``held_cancelled`` says what was cancelled."""
+        current = self.run()
+        if current is None or current.get("id") != run_id:
+            return self
+        return self._write("run", {**current, "held_cancelled": True})
+
     # -- tools that outlast their turn (G-391.6 A) ----------------------------
 
     def pending_tools(self) -> list[dict[str, Any]]:
