@@ -1056,8 +1056,15 @@ class AgentRuntime:
                     "allowance": min(int(allowed["allowance"]), int(resume["steps_left"])),
                 }
                 if resume["cost_left"] is not None:
+                    # Only ever narrows the configured cap (the min of both).
+                    configured = run.budget.max_cost_usd
+                    capped = float(resume["cost_left"])
                     run = replace(
-                        run, budget=replace(run.budget, max_cost_usd=float(resume["cost_left"]))
+                        run,
+                        budget=replace(
+                            run.budget,
+                            max_cost_usd=capped if configured is None else min(configured, capped),
+                        ),
                     )
             run = replace(
                 run, budget=replace(run.budget, max_steps=begin_steps + allowed["allowance"])
@@ -2979,7 +2986,9 @@ class AgentRuntime:
         (G-391.6 review F3). Under the session lock: every pending call is
         settled with :data:`~prism_harness.pending_tools.CANCELLED_TEXT`, the
         held step is recorded, held tasks return to their worker, the stored
-        hashes are dropped and the run ends ``cancelled``. It NEVER resumes;
+        hashes are kept only to answer ``already_done``, and the run ends
+        ``cancelled`` (a run that failed after its step was held keeps
+        ``failed``: this is also how such a session is unblocked). It NEVER resumes;
         a later completion with any of its capabilities is ``already_done``.
         False when the session is not waiting on that run.
 
@@ -3007,7 +3016,16 @@ class AgentRuntime:
                     ],
                 }
             )
-            live.cancel_awaiting_run(run_id)
+            # A run that failed after its step was held keeps its failed
+            # status; only a run still awaiting its tools ends cancelled.
+            live._cached_state = None
+            current = live.run()
+            if (
+                current is not None
+                and current.get("id") == run_id
+                and current.get("status") == "awaiting_tool"
+            ):
+                live.cancel_awaiting_run(run_id)
             return True
 
         return bool(session.lock(change, *self._locks(session, self._completion_wait(session))))
