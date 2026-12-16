@@ -104,11 +104,12 @@ def test_an_unpriced_call_before_the_pause_still_refuses_after_it() -> None:
 
 
 def _paused_row(world: World, session: Any) -> dict[str, Any]:
-    return next(
+    row: dict[str, Any] = next(
         entry.message
         for entry in reversed(session.thread().messages())
         if entry.message.get("type") == "assistant" and entry.message.get("tool_approval_requests")
     )
+    return row
 
 
 @pytest.mark.parametrize(
