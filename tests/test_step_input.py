@@ -786,3 +786,38 @@ def test_is_not_running_while_the_run_is_parked_on_an_approval() -> None:
 def test_a_session_with_no_run_refuses_any_id() -> None:
     world = World()
     assert world.inject("x", "0f0e0d0c-0b0a-4908-8706-050403020100") == "refused"
+
+
+@pytest.mark.parametrize("agent", [None, "support"])
+def test_refuses_a_read_of_a_skill_outside_the_mode_on_every_path(agent: str | None) -> None:
+    # travel is a registered skill, but not this mode's: never read, never activated.
+    # A named agent's mode lists skill_read itself, as the reference requires.
+    tools = ["search", "weather", "booking"] + ([] if agent is None else ["skill_read"])
+    world = World(skills=["research"], tools=tools, agent=agent)
+    world.calls(("skill_read", {"skill": "travel", "path": "NOTES.md"}))
+    world.text("Done.")
+
+    assert world.turn("send") is False
+
+    assert "Booking needs a person's approval." not in repr(world.requests[1].messages)
+    assert "weather" not in world.offered(1)
+    assert world.activated() == []
+
+
+def test_never_takes_the_continue_step_for_a_run_cancelled_during_its_last_step() -> None:
+    world = World(injection={"on_turn_end": "continue"})
+    outcomes: list[str] = []
+
+    def on_request(index: int) -> None:
+        if index == 1:
+            outcomes.append(world.inject("Late words."))
+            outcomes.append(world.session().cancel(world.run_id()).value)
+
+    world.on_request = on_request
+    world.text("First.")
+
+    assert world.turn("send") is True
+
+    assert outcomes == ["queued", "ok"]
+    assert len(world.requests) == 1
+    assert len(world.pending()) == 1

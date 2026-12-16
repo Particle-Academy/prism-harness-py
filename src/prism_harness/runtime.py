@@ -1924,6 +1924,9 @@ class AgentRuntime:
                 not calls
                 and schema is None
                 and finish_reason == "stop"
+                # The cancel is read FIRST (G-285): a cancelled run never
+                # takes the continue step, whatever else is true.
+                and not run.ledger.cancel_requested()
                 and not continued
                 and run.ledger.steps < run.budget.max_steps
                 and self._more_input(session)

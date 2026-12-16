@@ -676,8 +676,9 @@ end, or cancel it and lose its work. Give the running run their message:
 ```python
 from prism_harness import InjectOutcome
 
-runtime = AgentRuntime(..., injection={"max_pending": 5, "max_bytes": 16384,
-                                       "on_turn_end": "next_turn"})
+runtime = AgentRuntime(
+    ..., injection={"max_pending": 5, "max_bytes": 16384, "on_turn_end": "next_turn"}
+)
 
 # In the web request, after YOUR authorization check:
 outcome = runtime.inject(session, run_id, "Also check Paris.")
