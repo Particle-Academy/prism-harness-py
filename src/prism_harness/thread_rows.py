@@ -16,6 +16,7 @@ import math
 import operator
 import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, ParamSpec, TypeVar
@@ -38,6 +39,7 @@ __all__ = [
     "ended_by_start_row",
     "is_tool_step",
     "last_tool_step",
+    "placed_rows",
     "placed_view",
     "requested_step",
     "thread_view",
@@ -194,6 +196,16 @@ def thread_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 
 @_reading
+def placed_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The thread as a READER takes it (the PHP reference's placed rows):
+    :func:`placed_view` except that the open calls of a step at the TAIL of
+    the thread (nothing follows it) are left open. Nothing has answered them
+    yet; every request answers them (:func:`placed_view`): a resume sends
+    :data:`INTERRUPTED_RESULT`, and a new message's supersede stores the
+    replaced result first (G-387 round 18, the thr-0055 tail)."""
+    return _placed(rows, open_tail=True)
+
+
 def placed_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """The thread as a PROVIDER is sent it (G-387 round 15), the PHP
     reference's ``placedRows()`` then the fold of :func:`thread_view`, over
@@ -213,6 +225,43 @@ def placed_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
       requests;
     - each decision is replayed as the one that STANDS (G-401): a denial when
       any decision recorded for its approval is one."""
+    return _placed(rows, open_tail=False)
+
+
+#: Set while :func:`placed_rows` builds the READER's rows: a call whose
+#: arguments are unusable is shown as core stores it, never as ``{}``.
+_READER: ContextVar[bool] = ContextVar("_READER", default=False)
+
+#: How core records arguments it could not use (the reference's
+#: ``ToolCall::UNUSABLE_ARGUMENTS_RECORD``): a text no JSON reader accepts,
+#: flagged ``arguments_malformed``. Shown to a reader only; a request sends
+#: such a call with ``{}`` (G-387 round 18, thr-0055).
+UNUSABLE_ARGUMENTS_RECORD = "]"
+
+
+def _as_stored(sent: dict[str, Any], stored: Mapping[str, Any]) -> dict[str, Any]:
+    """``sent`` (a call as a request carries it) as a reader shows it: with
+    unusable stored arguments, :data:`UNUSABLE_ARGUMENTS_RECORD` and
+    ``arguments_malformed``, in the reference's key order."""
+    if usable_arguments(stored.get("arguments")) is not None:
+        return sent
+    shown: dict[str, Any] = {}
+    for key, value in sent.items():
+        if key == "arguments":
+            shown["arguments"] = UNUSABLE_ARGUMENTS_RECORD
+            shown["arguments_malformed"] = True
+        else:
+            shown[key] = value
+    return shown
+
+
+def _placed(rows: Sequence[Mapping[str, Any]], open_tail: bool) -> list[dict[str, Any]]:
+    if open_tail and not _READER.get():
+        reading = _READER.set(True)
+        try:
+            return _placed(rows, open_tail)
+        finally:
+            _READER.reset(reading)
     # A host's exact copy of a call is no call (G-418), for every reader
     # below as for the replay; :meth:`Thread.rows` already reads it so.
     rows = without_copied_calls(rows)
@@ -220,7 +269,7 @@ def placed_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     # Every approval id a row before this one asked for, folded as the rows
     # go by (G-387 round 16: one pass, never a rescan per row).
     before: set[str] = set()
-    for row in _replayed_rows(rows):
+    for row in _replayed_rows(rows, open_tail):
         original = row
         if row.get("type") == "assistant" and isinstance(row.get("tool_approval_requests"), list):
             if not is_tool_step(row):
@@ -791,7 +840,9 @@ def _counts(acted: Mapping[str, int], approval: str, index: int) -> bool:
     return at is None or index <= at
 
 
-def _replayed_rows(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+def _replayed_rows(
+    rows: Sequence[Mapping[str, Any]], open_tail: bool = False
+) -> list[Mapping[str, Any]]:
     """The stored rows in the order a provider is shown them (G-387 round
     15): a started row is never replayed; every result row a step owns is
     replayed in THAT step's result run, directly after the step, past any
@@ -822,7 +873,9 @@ def _replayed_rows(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]
     # denied it) is replayed with the replaced result for it.
     paused = requested_step(rows)
     for step in ix.steps:
-        if step == paused:
+        if step == paused or (open_tail and step == len(rows) - 1):
+            # The paused step is answered by its resolution; a step at the
+            # tail, for a reader, by nothing yet (every request answers it).
             continue
         calls = step_calls(rows[step])
         done = set(call_results(calls, owned_rows(rows, step)))
@@ -2346,7 +2399,7 @@ def _normalise(row: Mapping[str, Any], view: list[dict[str, Any]]) -> dict[str, 
     kind = row.get("type")
 
     if kind == "assistant":
-        return assistant_row(
+        step = assistant_row(
             row["content"] if isinstance(row.get("content"), str) else "",
             [
                 ToolCallInput(
@@ -2371,6 +2424,12 @@ def _normalise(row: Mapping[str, Any], view: list[dict[str, Any]]) -> dict[str, 
                 for request in _dicts(row.get("tool_approval_requests"))
             ],
         )
+        if _READER.get():
+            step["tool_calls"] = [
+                _as_stored(sent, stored)
+                for sent, stored in zip(step["tool_calls"], step_calls(row), strict=True)
+            ]
+        return step
 
     if kind == "tool_result":
         if isinstance(row.get("tool_results"), list) or isinstance(
