@@ -10,6 +10,7 @@ approving it runs it once. Entered at the real seam.
 
 from __future__ import annotations
 
+import pytest
 from test_review_r16_items import misplaced
 from test_runtime import GUARDED, CountingTool, a_session
 
@@ -23,7 +24,13 @@ from prism_harness import (
 )
 
 
-def test_a_denied_host_requested_tool_never_runs_in_the_continuation_without_a_person() -> None:
+@pytest.mark.parametrize("decision", ["denied", "unanswered"])
+def test_a_denied_host_requested_tool_never_runs_in_the_continuation_without_a_person(
+    decision: str,
+) -> None:
+    """F3 (the PHP shape): the denied or unanswered tool STAYS OFFERED,
+    person-gated, so the resolution answers its request; the continuation's
+    call to it parks and never runs without a person."""
     session = a_session("guarded")
     counts: dict[str, int] = {}
     requests: list[LlmRequest] = []
@@ -56,7 +63,8 @@ def test_a_denied_host_requested_tool_never_runs_in_the_continuation_without_a_p
             }
         ]
     )
-    record_approval(session, "apr_h", False, "no")
+    if decision == "denied":
+        record_approval(session, "apr_h", False, "no")
 
     parked = runtime.send(session, "")
 
@@ -70,7 +78,10 @@ def test_a_denied_host_requested_tool_never_runs_in_the_continuation_without_a_p
         for entry in row["tool_results"]
         if entry["tool_call_id"] == "h1"
     ]
-    assert len(results) == 1  # the person's denial, its one outcome
+    # Its one outcome: the person's denial (its reason), or no response.
+    assert results == (["no"] if decision == "denied" else ["No approval response provided"])
+    # Offered (the requested tool stays in the offer), never runnable alone.
+    assert "shout" in [tool.name for tool in requests[1].tools]
 
     record_approval(session, parked.pending_approvals[0].id, True)
     runtime.send(session, "")
