@@ -186,3 +186,51 @@ def test_a_host_step_written_mid_turn_never_takes_the_runs_own_step_identity(
         if entry.get("tool_call_id") == "u2"
     ]
     assert u2 == ["lookup:2"]
+
+
+def test_a_call_answered_while_an_earlier_call_of_its_batch_runs_never_runs() -> None:
+    """A19 (the Lane C probe P5): two ungated calls; while the first runs, a
+    host records a result for the SECOND. Each call is checked to be still
+    open right before it runs, so the second never runs: the recorded result
+    is its one outcome, both for the readers and for what is sent, and no
+    call ever has an outcome while it is running."""
+    world = Both()
+    world.during = lambda: world.root().thread().record(
+        [
+            {
+                "type": "tool_result",
+                "tool_results": [
+                    {
+                        "tool_call_id": "c3",
+                        "tool_name": "lookup",
+                        "args": {"n": 3},
+                        "result": "FAKE",
+                    }
+                ],
+                "tool_approval_responses": [],
+            }
+        ]
+    )
+    say(world, ("c2", "lookup", {"n": 2}), ("c3", "lookup", {"n": 3}))
+    world.text("Done.")
+    world.runtime.send(world.root(), "Go")
+
+    assert world.ran_with == [("lookup", {"n": 2})]
+    sent = [
+        entry["result"]
+        for message in world.requests[-1].messages
+        if message.get("type") == "tool_result"
+        for entry in message["tool_results"]
+        if entry.get("tool_call_id") == "c3"
+    ]
+    assert sent == ["FAKE"]
+    stored = [
+        entry["result"]
+        for row in world.fresh().root().thread().rows()
+        if row.get("type") == "tool_result"
+        for entry in row["tool_results"]
+        if entry.get("tool_call_id") == "c3"
+    ]
+    assert stored == ["FAKE"]
+    for request in world.requests:
+        assert misplaced(list(request.messages)) == []
