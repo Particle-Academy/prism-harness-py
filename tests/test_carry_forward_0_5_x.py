@@ -549,3 +549,32 @@ def test_the_lease_lost_text_is_the_reference_text() -> None:
     assert str(error.message) == (
         "session_lock_lost: the harness run no longer owns the session lock."
     )
+
+
+# -- 0.5.x b30efba: an approved call refused instead of run is not reported ------
+
+
+def test_an_approved_call_refused_instead_of_run_is_not_reported_as_called() -> None:
+    """The run reports the tools it invoked. An approved call that is refused
+    instead (its tool is not offered to the resuming run) is no such call:
+    not in the response's ``tool_calls`` and not in the run record's."""
+    session = a_session("guarded")
+    counts: dict[str, int] = {}
+    runtime = guarded_runtime(once([LlmToolCall("p", "echo", {"value": "P"})]), counts)
+
+    approval = runtime.send(session, "go").pending_approvals[0].id
+    record_approval(session, approval, True)
+    resumed = runtime.send(session, "", ["shout"])
+
+    assert counts == {}
+    results = [
+        entry["result"]
+        for row in session.thread().rows()
+        if row.get("type") == "tool_result"
+        for entry in row.get("tool_results", [])
+        if entry.get("tool_call_id") == "p"
+    ]
+    assert results == ["Not run: echo is not available to this run."]
+    assert resumed.tool_calls == []
+    run = session.run()
+    assert run is not None and run["tool_calls"] == []
