@@ -12,7 +12,9 @@
   step budget and after a cancel check. Otherwise it ends `empty`.
 - `outcome`, `stop_reason`, `provider_stop_reason` and `blank_continuations`
   on every response and on `RunFinished`; `is_empty` and `is_error` on the
-  response. `provider_stop_reason` is None in this port.
+  response. `provider_stop_reason` is None in this port. A cancelled run
+  (`stopped_code` `cancelled`) reads `outcome` and `stop_reason`
+  `cancelled`, never `max_steps`.
 - A blank turn is sent to the provider as one assistant message, `(no reply)`
   (`blank_turns.PLACEHOLDER`, chosen by the G-391.3 measurement), with no
   tool call, additional content or thinking, live and on every replay. It is

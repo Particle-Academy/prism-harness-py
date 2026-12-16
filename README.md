@@ -535,13 +535,15 @@ listener that raises is warned about and never stops the run.
 
 | field | values |
 |---|---|
-| `outcome` | `completed`, `empty`, `awaiting_approval`, `max_steps`, `max_tokens`, `refusal`, `failed` |
-| `stop_reason` | `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`; None otherwise |
+| `outcome` | `completed`, `empty`, `awaiting_approval`, `cancelled`, `max_steps`, `max_tokens`, `refusal`, `failed` |
+| `stop_reason` | `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`; None otherwise |
 | `provider_stop_reason` | always None here: the client contract carries no raw provider response |
 | `blank_continuations` | continuations the run took |
 
-A run this port ends as `budget_exhausted` reads `max_steps` / `max_turn_requests`, and
-one parked on a person `awaiting_approval` / `end_turn`.
+A run this port ends as `budget_exhausted` reads `cancelled` / `cancelled` when it was
+cancelled (`stopped_code == "cancelled"`), and `max_steps` / `max_turn_requests` when its
+step, time or cost budget ended it. One parked on a person reads `awaiting_approval` /
+`end_turn`.
 
 A blank **structured** step is continued the same way. A run that ends empty returns
 `structured=None` with `outcome == "empty"`; the schema check is never run on the

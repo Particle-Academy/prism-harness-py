@@ -20,6 +20,7 @@ from collections.abc import Mapping, Sequence
 
 __all__ = [
     "AWAITING_APPROVAL",
+    "CANCELLED",
     "COMPLETED",
     "EMPTY",
     "FAILED",
@@ -42,6 +43,9 @@ MAX_STEPS = "max_steps"
 MAX_TOKENS = "max_tokens"
 REFUSAL = "refusal"
 FAILED = "failed"
+#: A run its host or a person cancelled (the ledger's ``cancelled`` stop):
+#: never ``max_steps``, a budget nobody spent.
+CANCELLED = "cancelled"
 
 #: A client's finish string, as the reference's FinishReason it stands for.
 _KINDS = {
@@ -112,13 +116,16 @@ def legacy_finish(finish: str, empty: bool) -> str:
     return EMPTY if empty else finish
 
 
-def report(finish: str, empty: bool) -> tuple[str, str | None]:
+def report(finish: str, empty: bool, stopped_code: str | None = None) -> tuple[str, str | None]:
     """``(outcome, stop_reason)`` for a finish string this port ends a run
     with. Two are the port's own and keep their string: ``budget_exhausted``
-    (the run's step, time or cost budget, or a cancel, ended it before
-    another step) reads as ``max_steps`` / ``max_turn_requests``, and
-    ``awaiting_approval`` as ``awaiting_approval`` / ``end_turn``. Every
-    other string maps as the reference's FinishReason."""
+    reads as ``cancelled`` / ``cancelled`` when the stop was a cancel
+    (``stopped_code`` ``cancelled``; it wins over an empty end), and as
+    ``max_steps`` / ``max_turn_requests`` when the run's step, time or cost
+    budget ended it; ``awaiting_approval`` reads as ``awaiting_approval`` /
+    ``end_turn``. Every other string maps as the reference's FinishReason."""
+    if finish == "budget_exhausted" and stopped_code == CANCELLED:
+        return CANCELLED, CANCELLED
     if empty or finish == EMPTY:
         return EMPTY, "end_turn"
     if finish == "budget_exhausted":

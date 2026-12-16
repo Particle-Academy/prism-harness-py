@@ -2531,7 +2531,7 @@ class AgentRuntime:
     ) -> AgentResponse:
         """``finish_reason`` is the legacy string, already ``empty`` for a
         run that ended on a blank end_turn (G-391.3)."""
-        reported = _reported(finish_reason, blank_continuations, empty)
+        reported = _reported(finish_reason, blank_continuations, empty, stopped_code)
         session.complete_run(run_id, finish_reason, called)
         # G-360: when the run is over, the plan reads the thread it left.
         self._plans.after_turn(session)
@@ -2786,11 +2786,16 @@ def _structured(response: AgentResponse, document: Any) -> StructuredAgentRespon
     )
 
 
-def _reported(finish_reason: str, blank_continuations: int, empty: bool = False) -> dict[str, Any]:
+def _reported(
+    finish_reason: str,
+    blank_continuations: int,
+    empty: bool = False,
+    stopped_code: str | None = None,
+) -> dict[str, Any]:
     """How a run ended, as the response and ``RunFinished`` both report it
     (G-391.3). ``provider_stop_reason`` is None: this port's client contract
     carries no raw provider response to read it from."""
-    outcome, stop_reason = run_outcome.report(finish_reason, empty)
+    outcome, stop_reason = run_outcome.report(finish_reason, empty, stopped_code)
     return {
         "outcome": outcome,
         "stop_reason": stop_reason,

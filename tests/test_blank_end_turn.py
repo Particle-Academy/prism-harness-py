@@ -34,6 +34,7 @@ from prism_harness import (
     RunContext,
     Session,
     ToolRegistry,
+    run_outcome,
 )
 from prism_harness.blank_turns import (
     DEFAULT_LIMIT,
@@ -48,7 +49,6 @@ from prism_harness.blank_turns import (
     visibly_empty,
 )
 from prism_harness.events import RunContinued, RunFinished
-from prism_harness import run_outcome
 from prism_harness.run_outcome import provider_stop_reason
 
 SCHEMA: dict[str, Any] = {
