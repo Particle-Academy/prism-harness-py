@@ -2191,8 +2191,13 @@ class AgentRuntime:
                         resolved.append((index, tool_result_entry(call, refused)))
                         continue
                     self._tool_decision(ToolApproved, live, run_id, call, declared, "person")
-                    called.append(call.name)
-                    resolved.append((index, self._run_approved(bounded, call)))
+                    entry, ran = self._run_approved(bounded, call)
+                    if ran:
+                        # Only a call that was invoked is reported as called;
+                        # one refused instead (not offered, not authorized) is
+                        # not.
+                        called.append(call.name)
+                    resolved.append((index, entry))
                 elif decision is None:
                     self._tool_decision(ToolDenied, live, run_id, call, declared, "person")
                     resolved.append(
@@ -2389,8 +2394,11 @@ class AgentRuntime:
         )
 
     @classmethod
-    def _run_approved(cls, offered: Sequence[HarnessTool], call: ToolCallInput) -> dict[str, Any]:
-        """Run a call a person approved, or record why it could not run.
+    def _run_approved(
+        cls, offered: Sequence[HarnessTool], call: ToolCallInput
+    ) -> tuple[dict[str, Any], bool]:
+        """Run a call a person approved, or record why it could not run, and
+        say whether it was invoked.
 
         Recorded rather than raised. Resolution runs at the start of every
         send(), so a call that raises here, because its tool is no longer
@@ -2399,14 +2407,20 @@ class AgentRuntime:
         stands, but the call does not run.
         """
         if not any(tool.name == call.name for tool in offered):
-            return tool_result_entry(call, f"Not run: {call.name} is not available to this run.")
+            return (
+                tool_result_entry(call, f"Not run: {call.name} is not available to this run."),
+                False,
+            )
 
         try:
-            return cls._invoke(offered, call)
+            return cls._invoke(offered, call), True
         except HarnessError as error:
             if harness_code(error) == "call_not_authorized":
-                return tool_result_entry(
-                    call, f"Not run: this call to {call.name} is not authorized."
+                return (
+                    tool_result_entry(
+                        call, f"Not run: this call to {call.name} is not authorized."
+                    ),
+                    False,
                 )
             raise
 
