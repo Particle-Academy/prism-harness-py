@@ -668,3 +668,41 @@ def test_a_refused_late_answer_never_rides_on_the_error(clock: FakeClock) -> Non
     shown = "".join(traceback.format_exception(stopped.value)) + repr(vars(stopped.value))
     assert "LATE-SECRET-TEXT" not in shown
     assert stopped.value.__cause__ is None
+
+
+# -- review round 4: nothing a client builds can steer the classification -----
+
+
+class LyingClass(AuthFailure):
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:
+        raise RuntimeError("hostile __class__")
+
+
+def test_a_late_failure_with_a_hostile_class_property_stays_the_clients_own(
+    clock: FakeClock,
+) -> None:
+    hostile = LyingClass("401")
+    with pytest.raises(LyingClass) as raised:
+        a_runtime(fails_late(clock, hostile)).send(
+            a_session().with_step_deadline(30),
+            "go",
+            context=RunContext.root("lying", RunBudget(10, None, 3600)),
+        )
+    assert raised.value is hostile
+
+
+def test_a_forged_step_deadline_error_puts_no_label_on_the_run_row() -> None:
+    forged = HarnessError.step_deadline_exceeded(30, None, "FORGED<label>")
+    forged.deadline_failure = "FORGED<label>"
+
+    def client(_request: LlmRequest) -> LlmResponse:
+        raise forged
+
+    session = a_session()
+    with pytest.raises(HarnessError):
+        a_runtime(client).send(session, "go")
+    run = session.run()
+    assert run is not None and run["status"] == "failed"
+    assert "deadline_failure" not in run
+    assert "FORGED" not in str(run)

@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import uuid
+import weakref
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -1621,8 +1622,11 @@ class AgentRuntime:
                 run.ledger.record_steps(1)
                 run.ledger.record_cost(None, run.agent)
                 if deadline.bound == "step":
-                    raise HarnessError.step_deadline_exceeded(
-                        deadline.seconds, partial_text_of(failure), stopped_by
+                    raise _branded(
+                        HarnessError.step_deadline_exceeded(
+                            deadline.seconds, partial_text_of(failure), stopped_by
+                        ),
+                        stopped_by,
                     ) from failure
                 return self._ran_out_of_time(
                     session, run_id, called, text, run, schema, partial_text_of(failure), stopped_by
@@ -1638,7 +1642,10 @@ class AgentRuntime:
                     deadline.bound,
                 )
                 if deadline.bound == "step":
-                    raise HarnessError.step_deadline_exceeded(deadline.seconds, None, "late answer")
+                    raise _branded(
+                        HarnessError.step_deadline_exceeded(deadline.seconds, None, "late answer"),
+                        "late answer",
+                    )
                 return self._ran_out_of_time(
                     session, run_id, called, text, run, schema, None, "late answer"
                 )
@@ -2680,12 +2687,30 @@ def _nothing() -> None:
     """The leave of a turn that is not a runner start: it entered no view."""
 
 
+#: The step deadline errors this runtime raised itself, by identity, with the
+#: label each one records (G-430). An error a client built (a forged
+#: ``step_deadline_exceeded``, say) is never in it, so the run row never takes
+#: a label from anywhere but the runtime.
+_DEADLINE_LABELS: dict[int, tuple[weakref.ref[BaseException], str]] = {}
+
+
+def _branded(error: HarnessError, label: str) -> HarnessError:
+    """Record ``error`` as one this runtime raised for a step deadline."""
+    for key, (ref, _label) in list(_DEADLINE_LABELS.items()):
+        if ref() is None:
+            _DEADLINE_LABELS.pop(key, None)
+    _DEADLINE_LABELS[id(error)] = (weakref.ref(error), label)
+    return error
+
+
 def _deadline_failure(error: BaseException) -> str | None:
-    """The class label a step deadline recorded on its error (G-430), if any."""
-    if not isinstance(error, HarnessError) or error.code != "step_deadline_exceeded":
+    """The label a step deadline recorded for ``error`` (G-430): only for an
+    error this runtime raised itself, matched by identity, never read from
+    the error."""
+    entry = _DEADLINE_LABELS.pop(id(error), None)
+    if entry is None or entry[0]() is not error:
         return None
-    label = getattr(error, "deadline_failure", None)
-    return label if isinstance(label, str) else None
+    return entry[1]
 
 
 def _failure(error: BaseException) -> str:
@@ -2694,7 +2719,9 @@ def _failure(error: BaseException) -> str:
     guarded: a missing or raising one names the class only."""
     code = harness_code(error)
     try:
-        document = getattr(error, "document", None) if isinstance(error, HarnessError) else None
+        document = (
+            getattr(error, "document", None) if issubclass(type(error), HarnessError) else None
+        )
     except Exception:  # noqa: BLE001 - a getter that raises holds no document
         document = None
     if document is not None and code:

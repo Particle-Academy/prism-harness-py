@@ -105,9 +105,10 @@ def is_deadline_failure(failure: BaseException) -> bool:
     for _ in range(CAUSE_DEPTH):
         if seen is None:
             return False
-        if isinstance(seen, TimeoutError):
-            return True
         try:
+            # type(), never isinstance(): a ``__class__`` property cannot lie to it.
+            if issubclass(type(seen), TimeoutError):
+                return True
             if isinstance(getattr(seen, "partial_text", None), str):
                 return True
             seen = seen.__cause__
