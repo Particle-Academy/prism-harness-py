@@ -138,6 +138,11 @@ def test_a_parked_structured_response_carries_no_raw_steps() -> None:
         "stopped_because",
         "stopped_code",
         "structured",
+        # G-391.3: how the run ended, as scalars; still no raw step list.
+        "outcome",
+        "stop_reason",
+        "provider_stop_reason",
+        "blank_continuations",
     }
     session = a_session()
     response = runtime(scripted([anthropic_step(LlmToolCall("c1", "echo", {}))])).send_structured(
