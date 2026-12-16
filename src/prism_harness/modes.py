@@ -8,6 +8,7 @@ from typing import Any
 
 from prism_harness.address import validate_agent
 from prism_harness.errors import HarnessError
+from prism_harness.prompt_cache import CachePolicy
 from prism_harness.registration import RegistrationCollision, registration_owner
 from prism_harness.subagents import Subagent, subagent_from_config
 
@@ -40,6 +41,15 @@ class AgentMode:
     agents: list[str] = field(default_factory=list)
     #: Whether runs in this mode may keep an agent plan (G-360). Off unless set.
     plans: bool = False
+    #: What runs in this mode may cache at the provider (G-391.2). A session
+    #: may narrow it and never widen it.
+    cache: CachePolicy = field(default_factory=CachePolicy.defaults)
+    #: Where volatile context goes: ``conversation`` (a system message after
+    #: the newest user message, or a separate system block) or the legacy
+    #: ``system_prompt``, appended to the cached prompt.
+    context_position: str = "conversation"
+    #: A sensitive mode defaults conversation caching to off.
+    sensitive: bool = False
 
     def needs_approval(self, tool: str) -> bool:
         """Whether a named tool needs a human before it runs IN THIS MODE.
@@ -180,6 +190,8 @@ class ModeRegistry:
                 f"Harness mode [{wanted}] declares a malformed plans flag: expected true or false."
             )
 
+        cache, context_position, sensitive = _cache_for(wanted, mode)
+
         return AgentMode(
             name=wanted,
             system_prompt=prompt,
@@ -193,6 +205,9 @@ class ModeRegistry:
             model=model if isinstance(model, str) else None,
             agents=agents,
             plans=plans,
+            cache=cache,
+            context_position=context_position,
+            sensitive=sensitive,
         )
 
     def _subagents_for(
@@ -331,3 +346,24 @@ def _provider_options(name: str, declared: object) -> dict[str, Any]:
         )
 
     return dict(declared)
+
+
+def _cache_for(name: str, mode: dict[str, Any]) -> tuple[CachePolicy, str, bool]:
+    """A mode's prompt-cache declaration (G-391.2). Anything malformed is
+    refused rather than cached anyway, so a string "false" cannot turn
+    sensitivity off."""
+    sensitive = mode.get("sensitive", False)
+    position = mode.get("context_position", "conversation")
+    declared = mode.get("cache", {})
+    sensitive = False if sensitive is None else sensitive
+    position = "conversation" if position is None else position
+    declared = {} if declared is None else declared
+    problem = HarnessError.mode_declaration(
+        f"Harness mode [{name}] declares a malformed cache, context_position or sensitive setting."
+    )
+    if not isinstance(sensitive, bool) or position not in ("conversation", "system_prompt"):
+        raise problem
+    try:
+        return CachePolicy.from_config(declared, sensitive), position, sensitive
+    except HarnessError:
+        raise problem from None

@@ -15,6 +15,7 @@ from typing import Any, TypeVar
 from prism_harness.address import ParticipantRef, SessionAddress
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
 from prism_harness.errors import HarnessError
+from prism_harness.prompt_cache import CachePolicy
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
 from prism_harness.thread import Thread
@@ -202,6 +203,24 @@ class Session:
 
     def using_provider(self, provider: str) -> Session:
         return self._write("provider", provider)
+
+    def cache_policy(self) -> CachePolicy | None:
+        """The prompt-cache policy this session asked for (G-391.2), or None.
+
+        A stored value that no longer parses reads as OFF: the narrowest
+        policy, never the mode's."""
+        cache = self.state().get("cache")
+        if not isinstance(cache, dict):
+            return None
+        try:
+            return CachePolicy.from_config(cache)
+        except HarnessError:
+            return CachePolicy.off()
+
+    def using_cache(self, policy: CachePolicy | None) -> Session:
+        """Narrow the mode's prompt-cache policy for this session's runs. A
+        policy wider than the mode's is refused when a run starts."""
+        return self._write("cache", None if policy is None else policy.to_dict())
 
     def state(self) -> dict[str, Any]:
         if self._cached_state is None:

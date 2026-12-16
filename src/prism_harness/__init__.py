@@ -37,6 +37,16 @@ from prism_harness.plans import (
     PlanSnapshot,
     PlanUpdated,
 )
+from prism_harness.prompt_cache import (
+    CACHE_MARK_LIMIT,
+    CachePolicy,
+    build_prompt_layout,
+    context_index,
+    host_marks_from_options,
+    plan_breakpoints,
+    prefix_digest,
+    prompt_cache_key,
+)
 from prism_harness.registration import RegistrationCollision
 from prism_harness.runtime import (
     AgentResponse,
@@ -119,6 +129,7 @@ from prism_harness.tools import (
 )
 
 __all__ = [
+    "CACHE_MARK_LIMIT",
     "DEFAULT_LEASE_SECONDS",
     "MAX_DEPTH",
     "SLOT_DURABLE",
@@ -135,6 +146,7 @@ __all__ = [
     "AgentTaskMixin",
     "AgentTaskSource",
     "AuthorizedTool",
+    "CachePolicy",
     "CallPolicy",
     "ChildBinding",
     "DoctorFinding",
@@ -216,13 +228,19 @@ __all__ = [
     "args_digest",
     "assistant_row",
     "binding_route",
+    "build_prompt_layout",
     "canonical_json",
     "canonical_task_json",
+    "context_index",
     "diagnose",
     "ended_by_start_row",
+    "host_marks_from_options",
     "is_person_only_tool",
     "is_well_formed_tool_name",
     "normalise_tool_name",
+    "plan_breakpoints",
+    "prefix_digest",
+    "prompt_cache_key",
     "record_approval",
     "schema_name",
     "schema_problems",

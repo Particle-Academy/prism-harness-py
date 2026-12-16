@@ -33,6 +33,11 @@ from prism_harness.modes import AgentMode, ModeRegistry
 from prism_harness.plans import budget as plan_budget
 from prism_harness.plans.refusal import PlanRefused
 from prism_harness.plans.service import Plans
+from prism_harness.prompt_cache import (
+    build_prompt_layout,
+    context_index,
+    host_marks_from_options,
+)
 from prism_harness.run_budgets import allowance, fail_closed, steps_used
 from prism_harness.run_starts import StartRefused, gate
 from prism_harness.run_trees import RunTrees, kept_refs, saved_refs
@@ -154,6 +159,22 @@ class LlmRequest:
     #: what it parsed as ``structured``; the harness checks that against this
     #: same schema before the caller sees it.
     schema: dict[str, Any] | None = None
+    #: How to lay the request out for the provider's prompt cache (G-391.2),
+    #: the same JSON the PHP reference's ``PromptLayout::toArray()`` returns:
+    #: ``systemBlocks`` (send these as the system prompt, block #1 marked with
+    #: its ``cacheTtl`` where the provider takes marks), ``contextMessages``
+    #: (system messages to insert at ``context_index``), ``conversationMark``
+    #: (Anthropic's top-level automatic ``cache_control``), ``promptCacheKey``
+    #: (OpenAI/Mistral ``prompt_cache_key``) and ``dropped``.
+    #:
+    #: A client that reads ``layout`` sends ``systemBlocks`` INSTEAD of
+    #: ``system_prompt`` and counts any cache mark of its own against
+    #: Anthropic's four. A client that predates it reads ``system_prompt`` and
+    #: is unchanged. None only for a request built outside the runtime.
+    layout: dict[str, Any] | None = None
+    #: Where ``layout['contextMessages']`` go in ``messages``: after the last
+    #: user message. None when there are none to insert there.
+    context_index: int | None = None
 
     @property
     def max_output_tokens(self) -> int | None:
@@ -832,6 +853,9 @@ class AgentRuntime:
                 if plan_context == ""
                 else "\n\n".join(part for part in (mode.system_prompt, plan_context) if part)
             )
+            # G-391.2: refused before anything is recorded when the session
+            # asks for more caching than the mode allows.
+            cache_policy = mode.cache.narrowed_by(session.cache_policy())
             if session.agent is None and not self._narrow_requested_tools:
                 resolved = self._tools.resolve(
                     list(tool_names) if tool_names else mode.tools, session
@@ -953,6 +977,20 @@ class AgentRuntime:
                 ]
             offered, plan_gates = self._with_plan_tools(session, mode, offered, scope)
             called: list[str] = []
+            # G-391.2: laid out once per run, after the offer is final. The
+            # plan context is Volatile; the policy is the mode's, narrowed by
+            # the session.
+            layout = build_prompt_layout(
+                provider,
+                model,
+                mode.system_prompt,
+                [] if plan_context == "" else [{"text": plan_context, "stable": False}],
+                cache_policy,
+                [tool.name for tool in offered],
+                host_marks_from_options(mode.provider_options),
+                mode.context_position,
+                prompt != "",
+            )
 
             if started is None and (run.ledger.cancelled or _time_spent(run)):
                 # A cancelled tree, or a context whose time is spent, acts on
@@ -975,6 +1013,7 @@ class AgentRuntime:
                     schema,
                     system_prompt,
                     plan_gates,
+                    layout=layout,
                 )
 
             # A resume (an empty prompt) acts on the decisions recorded since
@@ -1056,6 +1095,7 @@ class AgentRuntime:
                 system_prompt,
                 plan_gates,
                 read_rows=len(stored),
+                layout=layout,
             )
         except Exception as error:
             # THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A
@@ -1502,6 +1542,7 @@ class AgentRuntime:
         system_prompt: str | None = None,
         plan_gates: Mapping[str, PlanTool] | None = None,
         read_rows: int | None = None,
+        layout: dict[str, Any] | None = None,
     ) -> AgentResponse:
         """``read_rows``: how many rows the thread held when the run read its
         history; a step recorded at or after that index by another writer
@@ -1548,14 +1589,17 @@ class AgentRuntime:
                 ):
                     raise HarnessError.parked_elsewhere()
 
+            messages = placed_view(rows)
             request = LlmRequest(
                 system_prompt=mode.system_prompt if system_prompt is None else system_prompt,
-                messages=placed_view(rows),
+                messages=messages,
                 tools=offered,
                 provider=provider,
                 model=model,
                 provider_options=mode.provider_options,
                 schema=schema,
+                layout=layout,
+                context_index=None if layout is None else context_index(layout, messages),
             )
             if run.budget.max_output_tokens_per_call is not None:
                 object.__setattr__(
