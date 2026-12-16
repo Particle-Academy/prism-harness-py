@@ -16,6 +16,7 @@ from prism_harness.thread_rows import (
     REPLACED_STEP,
     bound_step,
     superseding_denials,
+    without_copied_calls,
 )
 
 __all__ = ["Thread", "ThreadMessage"]
@@ -309,10 +310,12 @@ def _readable(listed: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     :data:`~prism_harness.thread_rows.CALL_BINDING`) read as absent: a request
     with no binding binds its own step's call by position."""
     rows = _indexed([entry["message"] for entry in listed], [_position(e) for e in listed])
-    return [
+    flagged = [
         _flagged(row, entry.get(WRITTEN_BY_HARNESS) is True)
         for row, entry in zip(rows, listed, strict=True)
     ]
+    # A host's exact copy of a call is no call, for every reader (G-418).
+    return [row if isinstance(row, dict) else dict(row) for row in without_copied_calls(flagged)]
 
 
 def _flagged(row: dict[str, Any], harness: bool) -> dict[str, Any]:

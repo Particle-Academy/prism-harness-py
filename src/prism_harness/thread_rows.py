@@ -208,6 +208,9 @@ def placed_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
       requests;
     - each decision is replayed as the one that STANDS (G-401): a denial when
       any decision recorded for its approval is one."""
+    # A host's exact copy of a call is no call (G-418), for every reader
+    # below as for the replay; :meth:`Thread.rows` already reads it so.
+    rows = without_copied_calls(rows)
     placed: list[Mapping[str, Any]] = []
     # Every approval id a row before this one asked for, folded as the rows
     # go by (G-387 round 16: one pass, never a rescan per row).
@@ -267,10 +270,14 @@ def _assigned(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
                 continue
             matched[at] = entry
             call = step[at]
+            # Sent as its call's: the call's ids AND its tool name (G-387
+            # round 18, A11), so a result the id-only last resort paired is
+            # paired right by a provider that pairs by name too.
             kept.append(
                 {
                     **stored,
                     "tool_call_id": _text(call.get("id")),
+                    "tool_name": _text(call.get("name")),
                     "tool_call_result_id": _nullable_text(call.get("result_id")),
                 }
             )
@@ -278,92 +285,128 @@ def _assigned(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     return out
 
 
+def without_copied_calls(rows: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[str, Any]]:
+    """The rows with every HOST call that is an exact copy removed (G-418,
+    G-387 round 18; the PHP reference's ``ProviderItems::withoutCopiedCalls()``,
+    applied before every reader and the replay).
+
+    A host assistant row's tool call is a COPY when its id is a non-empty
+    string and an assistant row the runtime wrote (anywhere in the thread),
+    or an EARLIER host row, carries a call with the same id, the same tool
+    name and the same canonical arguments. A copy is no call: it is removed
+    from the row's ``tool_calls`` (the row keeps the rest); every approval
+    request naming its id and no kept call goes too; and the row's
+    ``output_items`` and ``content_blocks`` go (no longer its own). A host
+    row left with no call is not a step. A call that reuses an id with
+    another tool or other arguments is a DIFFERENT call and stays (a provider
+    may give two calls one id: G-392). Harness rows are never changed.
+    Unchanged rows are the same objects."""
+    seen: set[tuple[str, str, str]] = set()
+    for row in rows:
+        if row.get("type") == "assistant" and row.get(HARNESS) is True:
+            for call in step_calls(row):
+                key = _copy_key(call)
+                if key is not None:
+                    seen.add(key)
+    out: list[Mapping[str, Any]] = []
+    any_dropped = False
+    for row in rows:
+        listed = row.get("tool_calls")
+        if (
+            row.get("type") != "assistant"
+            or row.get(HARNESS) is True
+            or not isinstance(listed, list)
+        ):
+            out.append(row)
+            continue
+        kept: list[Any] = []
+        dropped: list[str] = []
+        own: set[tuple[str, str, str]] = set()
+        for call in listed:
+            key = _copy_key(call)
+            if key is not None and key in seen:
+                dropped.append(key[0])
+                continue
+            if key is not None:
+                own.add(key)
+            kept.append(call)
+        seen |= own
+        if not dropped:
+            out.append(row)
+            continue
+        kept_ids = {_text(call.get("id")) for call in kept if isinstance(call, dict)}
+        changed: dict[str, Any] = {**row, "tool_calls": kept}
+        requests = row.get("tool_approval_requests")
+        if isinstance(requests, list):
+            changed["tool_approval_requests"] = [
+                request
+                for request in requests
+                if not (
+                    isinstance(request, dict)
+                    and _is_scalar(request.get("tool_call_id"))
+                    and _scalar(request.get("tool_call_id")) in dropped
+                    and _scalar(request.get("tool_call_id")) not in kept_ids
+                )
+            ]
+        extra = row.get("additional_content")
+        if isinstance(extra, dict):
+            changed["additional_content"] = {
+                key: value
+                for key, value in extra.items()
+                if key not in ("output_items", "content_blocks")
+            }
+        out.append(changed)
+        any_dropped = True
+    return out if any_dropped else rows
+
+
+def _copy_key(call: object) -> tuple[str, str, str] | None:
+    """A stored call's identity as a copy is judged: id, tool name and
+    canonical arguments (a JSON string decoded first); None for no id."""
+    if not isinstance(call, dict) or not isinstance(call.get("id"), str) or not call["id"]:
+        return None
+    name = call["name"] if isinstance(call.get("name"), str) else ""
+    arguments = call.get("arguments", {})
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            arguments = {}
+    if not isinstance(arguments, (dict, list)) or arguments == []:
+        arguments = {}
+    return (call["id"], name, _canonical(arguments))
+
+
 def _provider_items(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    """What a HOST's assistant row may send of its provider content and its
-    provider item ids (G-387 round 18, the PHP reference's
-    ``ProviderItems::ofHostRows()``), on the rows in the order they are sent.
-    A row the runtime wrote (read with :data:`HARNESS` set: the one trust
-    signal) is sent as stored, byte for byte; only a host's row changes:
-
-    - ITS OWN PROVIDER CONTENT ONLY (G-415, carried from 0.5.4;
-      :func:`_own_provider_content`);
-    - NO PROVIDER ITEM ID TWICE (G-418): a provider refuses a request that
-      carries one item id twice ("Duplicate item found with id"), and the
-      stored shape would refuse every later request of the session. A host
-      row's call whose id or result id was already sent (by a row the runtime
-      wrote, an earlier host row, or earlier in the same row) is not sent,
-      nor are the results in the result run after the row that answer it;
-      its provider content then goes too, as does content holding an id
-      already sent. A row left with no call sends no requests and no result
-      run; one with no call and no text is not sent at all.
-
-    Every call that IS sent is still answered once in its own result run
-    (the fold, :func:`_once`)."""
+    """The last pass of the replay, on the rows in the order they are sent
+    (G-387 round 18, the PHP reference's ``ProviderItems::ofHostRows()``). A
+    row the runtime wrote (read with :data:`HARNESS` set: the one trust
+    signal) is sent as stored, byte for byte; a host's row keeps only its OWN
+    provider content (G-415, carried from 0.5.4:
+    :func:`_own_provider_content`), and none whose item id was already sent
+    by a harness row or an earlier host row (G-418: a copied text row's
+    message id, say). Its calls were settled by :func:`without_copied_calls`.
+    A host row left with no call and no text is not sent."""
     seen: set[str] = set()
     for row in placed:
         if row.get("type") == "assistant" and row.get(HARNESS) is True:
             seen.update(_item_ids(row))
     out: list[Mapping[str, Any]] = []
-    drop: set[str] | None = None
-    drop_all = False
     for row in placed:
-        if row.get("type") == "tool_result" and (drop is not None or drop_all):
-            if drop_all:
-                continue
-            assert drop is not None
-            results = row.get("tool_results")
-            out.append(
-                {
-                    **row,
-                    "tool_results": [
-                        entry
-                        for entry in results
-                        if not (
-                            isinstance(entry, dict)
-                            and isinstance(entry.get("tool_call_id"), str)
-                            and entry["tool_call_id"] in drop
-                        )
-                    ]
-                    if isinstance(results, list)
-                    else results,
-                }
-            )
-            continue
-        drop, drop_all = None, False
         if row.get("type") != "assistant" or row.get(HARNESS) is True:
             out.append(row)
             continue
         sent = _own_provider_content(row)
         content = dict(sent["additional_content"])
-        calls: list[Any] = []
-        dropped: set[str] = set()
-        own: set[str] = set()
-        listed = sent.get("tool_calls")
-        for call in listed if isinstance(listed, list) else []:
-            ids = (
-                _non_empty([call.get("id"), call.get("result_id")])
-                if isinstance(call, dict)
-                else []
-            )
-            if any(i in seen or i in own for i in ids):
-                dropped.update(ids)
-                continue
-            own.update(ids)
-            calls.append(call)
-        if dropped or any(i in seen for i in _content_ids(content)):
+        if any(i in seen for i in _content_ids(content)):
             content.pop("output_items", None)
             content.pop("content_blocks", None)
-        sent["tool_calls"] = calls
         sent["additional_content"] = content
-        if not calls:
-            sent["tool_approval_requests"] = []
         seen.update(_item_ids(sent))
-        if dropped:
-            # Only an id no call still sent carries: a call that kept the id
-            # (the first of two calls of this row sharing it) keeps its
-            # result, and the fold sends no second result for it.
-            drop, drop_all = (dropped - own, False) if calls else (None, True)
-        if not calls and sent.get("content", "") in ("", None):
+        text = sent["content"] if isinstance(sent.get("content"), str) else ""
+        listed = sent.get("tool_calls")
+        if not (isinstance(listed, list) and listed) and text == "":
+            # Nothing of its own left to send (a copy with no call of its own).
             continue
         out.append(sent)
     return out
@@ -482,7 +525,10 @@ def _content_ids(content: Mapping[str, Any]) -> list[str]:
     ids: list[str] = []
     for item in _dicts(content.get("output_items")):
         ids += _non_empty(
-            [item.get("id"), item.get("call_id") if item.get("type") == "function_call" else None]
+            [
+                item.get("id"),
+                item.get("call_id") if str(item.get("type", "")).endswith("_call") else None,
+            ]
         )
     for block in _dicts(content.get("content_blocks")):
         ids += _non_empty([block.get("id")])
@@ -843,8 +889,18 @@ def _answering(
         sent.add(at)
         call = step[at]
         call_id, result_id = _text(call.get("id")), _nullable_text(call.get("result_id"))
-        if entry["tool_call_id"] != call_id or entry["tool_call_result_id"] != result_id:
-            entry = {**entry, "tool_call_id": call_id, "tool_call_result_id": result_id}
+        name = _text(call.get("name"))
+        if (
+            entry["tool_call_id"] != call_id
+            or entry["tool_call_result_id"] != result_id
+            or entry["tool_name"] != name
+        ):
+            entry = {
+                **entry,
+                "tool_call_id": call_id,
+                "tool_name": name,
+                "tool_call_result_id": result_id,
+            }
             changed = True
         kept.append(entry)
     return kept if changed else results
