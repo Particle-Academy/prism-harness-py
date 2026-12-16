@@ -604,3 +604,67 @@ def test_a_child_stopped_by_its_deadline_leaks_no_partial_text_and_the_cost_cap_
     assert response.finish_reason == "budget_exhausted"
     assert response.stopped_code == "cost_unenforceable"
     assert len(parent_requests) == 1
+
+
+# -- review round 3: a hostile or cyclic cause chain ---------------------------
+
+
+class HostileCause(AuthFailure):
+    @property
+    def __cause__(self) -> BaseException | None:
+        raise RuntimeError("hostile getter")
+
+    @__cause__.setter
+    def __cause__(self, _value: BaseException | None) -> None:
+        pass
+
+
+def test_a_late_failure_whose_cause_getter_raises_stays_the_clients_own(clock: FakeClock) -> None:
+    hostile = HostileCause("401")
+    with pytest.raises(HostileCause) as raised:
+        a_runtime(fails_late(clock, hostile)).send(
+            a_session().with_step_deadline(30),
+            "go",
+            context=RunContext.root("hostile", RunBudget(10, None, 3600)),
+        )
+    assert raised.value is hostile
+
+
+def test_the_cause_walk_ends_on_a_cycle(clock: FakeClock) -> None:
+    a, b = AuthFailure("a"), AuthFailure("b")
+    a.__cause__, b.__cause__ = b, a
+    with pytest.raises(AuthFailure) as raised:
+        a_runtime(fails_late(clock, a)).send(
+            a_session().with_step_deadline(30),
+            "go",
+            context=RunContext.root("cycle", RunBudget(10, None, 3600)),
+        )
+    assert raised.value is a
+
+    c, timeout = AuthFailure("c"), TimeoutError("t")
+    c.__cause__, timeout.__cause__ = timeout, c
+    with pytest.raises(HarnessError) as stopped:
+        a_runtime(fails_late(clock, c)).send(
+            a_session().with_step_deadline(30),
+            "go",
+            context=RunContext.root("cycle-t", RunBudget(10, None, 3600)),
+        )
+    assert stopped.value.code == "step_deadline_exceeded"
+
+
+def test_a_refused_late_answer_never_rides_on_the_error(clock: FakeClock) -> None:
+    import traceback
+
+    def late(_request: LlmRequest) -> LlmResponse:
+        clock.now += 31
+        return LlmResponse(text="LATE-SECRET-TEXT", finish_reason="stop", cost_usd=0.25)
+
+    with pytest.raises(HarnessError) as stopped:
+        a_runtime(late).send(
+            a_session().with_step_deadline(30),
+            "go",
+            context=RunContext.root("late-leak", RunBudget(10, 5.0, 3600)),
+        )
+    shown = "".join(traceback.format_exception(stopped.value)) + repr(vars(stopped.value))
+    assert "LATE-SECRET-TEXT" not in shown
+    assert stopped.value.__cause__ is None

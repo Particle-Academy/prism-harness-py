@@ -110,7 +110,7 @@ def is_deadline_failure(failure: BaseException) -> bool:
         try:
             if isinstance(getattr(seen, "partial_text", None), str):
                 return True
-        except Exception:  # noqa: BLE001, S110 - a getter that raises carries nothing
-            pass
-        seen = seen.__cause__
+            seen = seen.__cause__
+        except Exception:  # noqa: BLE001 - a getter that raises says nothing: not the deadline
+            return False
     return False
