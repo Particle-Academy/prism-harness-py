@@ -701,3 +701,43 @@ def test_a_run_whose_step_was_replaced_meanwhile_never_reports_an_empty_park(
     assert response.stopped_because == "replaced"
     assert response.pending_approvals == []
     assert world.ran_with == []
+
+
+@pytest.mark.parametrize("shape", ["text", "structured"])
+def test_a_run_whose_approvals_were_decided_meanwhile_is_still_awaiting_approval(
+    shape: str,
+) -> None:
+    """Decision 8 as amended (round-17 security review, TS F1): a person
+    approves the gated call while the turn is stopping (here, from the
+    ToolApprovalAsked listener). The step is NOT replaced: it is still the
+    paused step and its approved call is waiting for the next resume. The
+    turn never reports "replaced" or "parked_elsewhere"; it stays
+    awaiting_approval, listing nothing still undecided, and the resume runs
+    the approved call once."""
+    world = Hooked()
+    bus = HarnessEvents()
+    fired: list[int] = []
+
+    def listener(event: object) -> None:
+        if isinstance(event, ToolApprovalAsked) and not fired:
+            fired.append(1)
+            for approval in pending_approval_ids(world.root().thread().rows()):
+                record_approval(world.root(), approval, True)
+
+    bus.listen(listener)
+    world.runtime._events = bus
+    say(world, ("c1", "echo", {"n": 1}))
+    if shape == "structured":
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+        response: Any = world.runtime.send_structured(world.root(), "Go", schema)
+    else:
+        response = world.runtime.send(world.root(), "Go")
+    assert fired == [1]
+    assert response.finish_reason == "awaiting_approval"
+    assert response.stopped_because is None
+    assert response.pending_approvals == []
+    assert world.ran_with == []
+    world.runtime._events = HarnessEvents()
+    world.text("Done.")
+    world.fresh().runtime.send(world.root(), "")
+    assert world.ran_with == [("echo", {"n": 1})]
