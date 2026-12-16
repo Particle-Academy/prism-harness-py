@@ -314,3 +314,54 @@ def test_a_second_worker_never_stores_interrupted_for_a_call_still_running(secon
     assert measured["outcomes"] == ["echo:P"]
     assert INTERRUPTED not in measured["outcomes"]
     assert measured["sent"] == []
+
+
+# -- A3 (round 18): readers and what is sent use ONE assignment ---------------------
+
+
+def test_what_is_sent_answers_each_call_with_the_result_the_readers_count() -> None:
+    """The review's probe at the real seam: the model's step has calls A(x,
+    echo, {d: 1}) and B(x, echo, {d: 2}) (one id, as a provider that numbers
+    calls per response may issue; the runtime's own row, so G-418 leaves it
+    as issued); a host records a result row (x, echo, {d: 9}) and then a row
+    (x, echo, {d: 1}). Every reader counts row 1 as A's outcome and row 2 as
+    A's again (a repeated result); B has none. Sent: A answered with row 1's
+    result; row 2's never sent as B's; B answered once by what the harness
+    gives a call with no outcome."""
+    session = a_session("guarded")
+    requests: list[LlmRequest] = []
+    counts: dict[str, int] = {}
+    runtime = guarded_runtime(
+        once(
+            [LlmToolCall("x", "echo", {"d": 1}), LlmToolCall("x", "echo", {"d": 2})],
+            requests,
+        ),
+        counts,
+    )
+    runtime.send(session, "go")
+
+    def result(args: dict[str, Any], text: str) -> dict[str, Any]:
+        return {
+            "type": "tool_result",
+            "tool_results": [
+                {"tool_call_id": "x", "tool_name": "echo", "args": args, "result": text}
+            ],
+        }
+
+    session.thread().record([result({"d": 9}, "first")])
+    session.thread().record([result({"d": 1}, "second")])
+    runtime.send(session, "Next.")
+
+    assert counts == {}
+    messages = list(requests[-1].messages)
+    at = next(i for i, m in enumerate(messages) if m["type"] == "assistant" and m["tool_calls"])
+    answers = [
+        entry["result"]
+        for m in messages[at + 1 :]
+        if m["type"] == "tool_result"
+        for entry in m["tool_results"]
+    ]
+    assert answers[0] == "first"
+    assert "second" not in answers
+    assert len(answers) == 2
+    assert misplaced(messages) == []
