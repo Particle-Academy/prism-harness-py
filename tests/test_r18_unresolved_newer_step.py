@@ -1,0 +1,136 @@
+"""A newer step waiting on a DECIDED approval still waits (G-387 round 18,
+A17 and A18; the Lane C review of main).
+
+A run reads "is another step waiting?" in three places: before each model
+step (the nested-park stop), after a batch of calls, and once the turn's end
+steps ran (decision 8). Each must count every UNRESOLVED approval: those still
+pending AND those decided but not yet acted on. Reading only the pending ones
+made a person's approval look like nothing was waiting: the turn reported
+``replaced`` while an approved call waited (A17), or the run took another
+model step past the newer step and replaced it, voiding the approval (A18).
+
+Entered at the real seam: ``AgentRuntime.send`` with a host recording a step
+and a person approving it while the run's own ungated call runs.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from test_repeated_call_ids import say
+from test_review_r16_items import Both, misplaced
+
+from prism_harness import HarnessError, record_approval
+from prism_harness.thread_rows import placed_view
+
+REPLACED = "Tool call was not run because a later step replaced it"
+
+
+def _host_step() -> dict[str, Any]:
+    return {
+        "type": "assistant",
+        "content": "",
+        "tool_calls": [{"id": "h9", "name": "echo", "arguments": {"n": 9}}],
+        "tool_approval_requests": [{"approval_id": "apr_h9", "tool_call_id": "h9"}],
+    }
+
+
+def _record_and_approve(world: Both) -> None:
+    world.root().thread().record([_host_step()])
+    record_approval(world.root(), "apr_h9", True)
+
+
+def _outcome(world: Both) -> str:
+    try:
+        return world.runtime.send(world.root(), "Go").finish_reason
+    except HarnessError as error:
+        return error.code.value if hasattr(error.code, "value") else str(error.code)
+
+
+def _h9_outcomes(world: Both) -> list[str]:
+    return [
+        entry["result"]
+        for row in world.fresh().root().thread().rows()
+        if row.get("type") == "tool_result"
+        for entry in row["tool_results"]
+        if entry.get("tool_call_id") == "h9"
+    ]
+
+
+def test_a_turn_whose_step_a_newer_approved_step_replaced_is_parked_elsewhere() -> None:
+    """A17: the turn's own step parks on c1 while its ungated c2 runs; a host
+    records a newer gated step and a person approves it. The turn is NOT
+    "replaced" (an approved call waits): it is parked elsewhere, and the next
+    empty send runs the approved call once."""
+    world = Both()
+    world.during = lambda: _record_and_approve(world)
+    say(world, ("c1", "echo", {"n": 1}), ("c2", "lookup", {"n": 2}))
+
+    assert _outcome(world) == "parked_elsewhere"
+
+    world.text("Done.")
+    world.fresh().runtime.send(world.root(), "")
+    assert world.ran_with == [("lookup", {"n": 2}), ("echo", {"n": 9})]
+    for request in world.requests:
+        assert misplaced(list(request.messages)) == []
+
+
+def test_an_ungated_step_never_answers_past_a_newer_approved_step() -> None:
+    """A18: an ungated-only step; while its call runs a host records a gated
+    step and a person approves it. The nested-park stop counts the decided
+    approval: the run stops before another model step, the newer step is not
+    replaced, and the person's approval is acted on by the next send."""
+    world = Both()
+    world.during = lambda: _record_and_approve(world)
+    say(world, ("c2", "lookup", {"n": 2}))
+    world.text("Done.")
+    asked = len(world.requests)
+
+    assert _outcome(world) == "parked_elsewhere"
+    assert len(world.requests) - asked == 1  # the step itself, never a second
+    assert REPLACED not in _h9_outcomes(world)
+
+    world.text("Done.")
+    world.fresh().runtime.send(world.root(), "")
+    assert ("echo", {"n": 9}) in world.ran_with
+    assert _h9_outcomes(world) == ["echo:9"]
+    assert misplaced(placed_view(world.fresh().root().thread().rows())) == []
+
+
+@pytest.mark.parametrize("decision", [True, False])
+def test_a_decision_on_the_turns_own_step_keeps_it_awaiting_approval(decision: bool) -> None:
+    """Decision 8 as amended, both ways (A14): while the run's own step is
+    still the paused one, a decision recorded meanwhile leaves the turn
+    awaiting approval; the next resume records exactly one outcome for the
+    call (it runs once when approved, one denial when denied)."""
+    world = Both()
+
+    def during() -> None:
+        rows = world.root().thread().rows()
+        approval = next(
+            request["approval_id"]
+            for row in rows
+            if row.get("type") == "assistant"
+            for request in row.get("tool_approval_requests", [])
+        )
+        record_approval(world.root(), approval, decision, None if decision else "no")
+
+    world.during = during
+    say(world, ("c1", "echo", {"n": 1}), ("c2", "lookup", {"n": 2}))
+    response = world.runtime.send(world.root(), "Go")
+    assert response.finish_reason == "awaiting_approval"
+
+    world.text("Done.")
+    world.fresh().runtime.send(world.root(), "")
+    results = [
+        entry["result"]
+        for row in world.fresh().root().thread().rows()
+        if row.get("type") == "tool_result"
+        for entry in row["tool_results"]
+        if entry.get("tool_call_id") == "c1"
+    ]
+    assert len(results) == 1
+    assert (("echo", {"n": 1}) in world.ran_with) is decision
+    for request in world.requests:
+        assert misplaced(list(request.messages)) == []
