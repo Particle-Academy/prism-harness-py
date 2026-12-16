@@ -248,10 +248,10 @@ def test_a_later_host_copy_of_a_host_call_is_no_call_and_its_other_call_stays(
         for e in m["tool_results"]
         if e["tool_call_id"] == "h1"
     ]
-    # The second host turn's result row answers its one kept call by the
-    # readers' assignment (A3): its first result (the copy's, id and tool
-    # matching) is the kept call's, and the second is a repeated result.
-    assert answers == ["r:{}", "r:{}"]
+    # The readers' assignment matches every result to its own call first
+    # (A3, two passes): the kept call gets its own result; the copy's
+    # result answers no call of the step and is not sent.
+    assert answers == ["r:{}", 'r:{"value": "b"}']
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
