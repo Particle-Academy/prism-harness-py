@@ -31,7 +31,14 @@ from prism.value_objects.messages import SystemMessage, message_from_dict
 from test_review_r16_items import misplaced
 from test_runtime import a_session, guarded_runtime
 
-from prism_harness import HarnessError, LlmRequest, LlmResponse, LlmToolCall, Session, record_approval
+from prism_harness import (
+    HarnessError,
+    LlmRequest,
+    LlmResponse,
+    LlmToolCall,
+    Session,
+    record_approval,
+)
 
 SUMMARY = [{"type": "summary_text", "text": "thinking"}]
 OUTPUT_ITEMS: list[dict[str, Any]] = [
@@ -186,3 +193,42 @@ def test_the_harness_own_step_is_still_sent_with_its_reasoning_and_ids() -> None
     ids = [item.get("id") for item in sent if isinstance(item, dict)]
     assert ids.count("rs_p") == 1 and ids.count("fc_p") == 1
     assert ids.index("rs_p") < ids.index("fc_p")
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_a_host_row_carrying_one_id_on_two_calls_sends_it_once(provider: str) -> None:
+    """A host row whose two calls share an id: the second call (and the
+    result answering it) is not sent; the first is answered once."""
+    session, runtime, requests, _ = parked(provider)
+    session.thread().record(
+        [
+            {"type": "user", "content": "Host turn."},
+            {
+                "type": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "h1", "name": "shout", "arguments": {}},
+                    {"id": "h1", "name": "shout", "arguments": {"value": "b"}},
+                ],
+            },
+            {
+                "type": "tool_result",
+                "tool_results": [
+                    {"tool_call_id": "h1", "tool_name": "shout", "args": {}, "result": "a"},
+                    {
+                        "tool_call_id": "h1",
+                        "tool_name": "shout",
+                        "args": {"value": "b"},
+                        "result": "b",
+                    },
+                ],
+            },
+        ]
+    )
+    runtime.send(session, "Next.")
+
+    request = requests[-1]
+    assert duplicate_ids(request) == []
+    assert misplaced(list(request.messages)) == []
+    host = [m for m in request.messages if m["type"] == "assistant" and m["tool_calls"]]
+    assert [c["arguments"] for m in host for c in m["tool_calls"] if c["id"] == "h1"] == [{}]

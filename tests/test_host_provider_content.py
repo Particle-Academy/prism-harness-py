@@ -147,19 +147,21 @@ OWN: dict[str, list[dict[str, Any]]] = {
             },
         }
     ],
+    # Two ids: a host row carrying ONE id on two calls sends the second call
+    # nowhere (G-418, tests/test_g418_duplicate_item_ids.py).
     "a row whose content holds exactly its own tool calls": [
         {
             "type": "assistant",
             "content": "Checking.",
             "tool_calls": [
                 {"id": "h1", "name": "shout", "arguments": {}},
-                {"id": "h1", "name": "shout", "arguments": {"value": "b"}},
+                {"id": "h2", "name": "shout", "arguments": {"value": "b"}},
             ],
             "additional_content": {
                 "content_blocks": [
                     {"type": "text", "text": "Checking."},
                     {"type": "tool_use", "id": "h1", "name": "shout", "input": {}},
-                    {"type": "tool_use", "id": "h1", "name": "shout", "input": {"value": "b"}},
+                    {"type": "tool_use", "id": "h2", "name": "shout", "input": {"value": "b"}},
                 ]
             },
         },
@@ -168,7 +170,7 @@ OWN: dict[str, list[dict[str, Any]]] = {
             "tool_results": [
                 {"tool_call_id": "h1", "tool_name": "shout", "args": {}, "result": "ok"},
                 {
-                    "tool_call_id": "h1",
+                    "tool_call_id": "h2",
                     "tool_name": "shout",
                     "args": {"value": "b"},
                     "result": "ok",

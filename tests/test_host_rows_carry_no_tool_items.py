@@ -65,6 +65,11 @@ def test_a_host_assistant_row_without_tool_calls_sends_no_tool_item() -> None:
         ]
         assert host, request.messages
         assert all(tool_items(m) == [] for m in host)
-        # Content that is not the row's own is not sent at all: the row is
-        # sent as its text.
-        assert all(m["additional_content"] == {} for m in host)
+        # Provider content that is not the row's own is not sent: the row is
+        # sent as its text (G-387 round 18, the reference's per-key rule:
+        # output_items and content_blocks go, other keys stay).
+        assert all(
+            "output_items" not in m["additional_content"]
+            and "content_blocks" not in m["additional_content"]
+            for m in host
+        )
