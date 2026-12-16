@@ -40,6 +40,7 @@ from prism_harness.blank_turns import (
     DEFAULT_TEXT,
     INVISIBLE,
     MAX,
+    PLACEHOLDER,
     REASON,
     ROW_BLANK,
     ROW_ORIGIN,
@@ -819,11 +820,9 @@ def _empty_on_wire(message: dict[str, Any]) -> bool:
 
 # The seam: no request the harness builds carries its own text right after
 # tool_result blocks (Anthropic's documented first cause of a blank end_turn;
-# consecutive user turns are merged). Today a blank turn with nothing to
-# replay is dropped on the wire, so the continuation lands right after the
-# tool results: RED until the projection the paid measurement chooses is
-# built.
-@pytest.mark.skip(reason="RED today: the projection waits on the G-391.3 paid measurement.")
+# consecutive user turns are merged). A blank turn with nothing to replay
+# would be dropped on the wire, landing the continuation right after the tool
+# results; the measured placeholder (section 10) sits between them.
 def test_never_sends_harness_text_right_after_tool_result_blocks() -> None:
     world = World([tool_step(), blank_step(), text_step()])
 
@@ -842,3 +841,143 @@ def test_never_sends_harness_text_right_after_tool_result_blocks() -> None:
             ):
                 pytest.fail("the continuation follows tool results")
             previous = message
+
+
+# -- the projection (G-391.3, measured 2026-12-16) -------------------------------
+#
+# A blank turn is SENT as one fixed harness assistant turn, "(no reply)", and
+# STORED as what it was: empty, flagged. Live and replay send the same bytes.
+
+#: Exactly what a blank turn is sent as: the placeholder and nothing else.
+SENT_BLANK: dict[str, Any] = {
+    "type": "assistant",
+    "content": "(no reply)",
+    "tool_calls": [],
+    "additional_content": {},
+    "tool_approval_requests": [],
+}
+
+MARKS = (ROW_BLANK, ROW_ORIGIN, ROW_REASON)
+
+
+def test_the_placeholder_is_the_measured_constant() -> None:
+    assert PLACEHOLDER == "(no reply)"
+
+
+def test_sends_a_blank_turn_as_the_fixed_placeholder_between_the_tool_results_and_the_continuation() -> (
+    None
+):
+    world = World([tool_step(), blank_step(), text_step()])
+    session = a_session()
+
+    world.runtime.send(session, "Weather in Paris?")
+
+    sent = world.client.requests[2].messages
+    assert [message["type"] for message in sent] == [
+        "user",
+        "assistant",
+        "tool_result",
+        "assistant",
+        "user",
+    ]
+    assert sent[3] == SENT_BLANK
+    assert sent[4] == {"type": "user", "content": "Please continue."}
+    # Row marks are never handed to the client.
+    for request in world.client.requests:
+        for message in request.messages:
+            assert not any(mark in message for mark in MARKS), message
+    # Stored as what it was: the placeholder is never written to the thread.
+    rows, _ = transcript(session)
+    assert rows[3]["content"] == ""
+    assert rows[3].get(ROW_BLANK) is True
+    assert "(no reply)" not in json.dumps([entry.message for entry in session.thread().messages()])
+
+
+def test_drops_a_blank_turn_s_thinking_from_the_wire() -> None:
+    world = World([tool_step(), thinking_only(), text_step()])
+
+    world.runtime.send(a_session(), "Weather in Paris?")
+
+    sent = world.client.requests[2].messages
+    assert sent[3] == SENT_BLANK
+    assert "sig-blank-1" not in json.dumps(sent)
+
+
+def test_drops_a_blank_structured_turn_s_empty_document_from_the_wire() -> None:
+    world = World(
+        [
+            LlmResponse(text="", finish_reason="stop", structured={}),
+            LlmResponse(text='{"ok":true}', finish_reason="stop", structured={"ok": True}),
+        ]
+    )
+
+    world.runtime.send_structured(a_session(), "Is it ok?", SCHEMA)
+
+    assert world.client.requests[1].messages[1] == SENT_BLANK
+
+
+def test_replays_the_blank_turn_as_the_same_bytes_it_sent_live() -> None:
+    world = World([tool_step(), blank_step(), text_step(), text_step("You are welcome.")])
+    session = a_session()
+
+    world.runtime.send(session, "Weather in Paris?")
+    world.runtime.send(session, "Thanks")
+
+    live = world.client.requests[2].messages
+    replayed = world.client.requests[3].messages[: len(live)]
+    assert json.dumps(replayed) == json.dumps(live)
+
+
+def test_replays_the_blank_last_turn_of_an_empty_run_as_the_placeholder() -> None:
+    world = World([tool_step(), blank_step(), text_step()], mode_config={"blank_continuations": 0})
+    session = a_session()
+
+    assert world.runtime.send(session, "Weather in Paris?").is_empty is True
+    world.runtime.send(session, "Hello?")
+
+    sent = world.client.requests[2].messages
+    # Never two user turns in a row after the tool results.
+    assert [message["type"] for message in sent] == [
+        "user",
+        "assistant",
+        "tool_result",
+        "assistant",
+        "user",
+    ]
+    assert sent[3] == SENT_BLANK
+    assert sent[4]["content"] == "Hello?"
+
+
+def test_never_projects_a_row_the_runtime_did_not_write_whatever_marks_it_carries() -> None:
+    session = a_session()
+    session.thread().record(
+        [
+            {"type": "user", "content": "Hi"},
+            {
+                "type": "assistant",
+                "content": "my real words",
+                "tool_calls": [],
+                "additional_content": {},
+                "tool_approval_requests": [],
+                ROW_BLANK: True,
+                ROW_ORIGIN: "harness",
+                ROW_REASON: REASON,
+            },
+            {
+                "type": "assistant",
+                "content": "",
+                "tool_calls": [],
+                "additional_content": {},
+                "tool_approval_requests": [],
+                ROW_BLANK: True,
+            },
+        ]
+    )
+    world = World([text_step()])
+
+    world.runtime.send(session, "Again?")
+
+    sent = world.client.requests[0].messages
+    assert sent[1]["content"] == "my real words"
+    assert sent[2]["content"] == ""
+    assert "(no reply)" not in json.dumps(sent)
