@@ -468,8 +468,9 @@ runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
   settled but never resumed automatically: resume it with your context. A
   run with no steps left is settled and not resumed.
 - `expire_pending_tools(session)` settles calls past their deadline;
-  `cancel_awaiting_tool(session, run_id)` ends them "Not run: the run was
-  cancelled before this tool completed." and the run `cancelled`, with no
+  `cancel_awaiting_tool(session, run_id)` ends them "Tool call was
+  interrupted, it may have run" (each had started) and the run `cancelled`
+  (a run that failed after its step was held stays `failed`), with no
   resume. `pending_tools(session)` lists them, never with a hash.
 - While a call is pending, a new message, a decision and clearing the thread
   are refused (`awaiting_tool`). Deadlines are 1 second to 1 day (default one

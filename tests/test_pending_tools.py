@@ -1235,7 +1235,6 @@ def test_a_stored_cost_left_only_narrows_what_the_resume_may_spend(
     assert len(client.sent) - 1 == calls_after
 
 
-
 def test_a_call_after_a_cancel_in_the_same_step_is_what_this_port_does_today() -> None:
     """One step: a stopper that cancels the run (its ledger's cancel flag),
     then write_report. This port has NO in-step cancel guard yet (PHP's
@@ -1245,7 +1244,7 @@ def test_a_call_after_a_cancel_in_the_same_step_is_what_this_port_does_today() -
     expiring or cancelling it."""
     from prism_harness.runtime import current_turn_run
 
-    world = World("tasks")
+    world = World()
 
     class Stopper:
         name = "echo"
@@ -1268,10 +1267,10 @@ def test_a_call_after_a_cancel_in_the_same_step_is_what_this_port_does_today() -
 
     held = runtime.send(world.session, "go")
 
-    assert world.results_for("s1") == ["stopped"]
     assert len(writer.capabilities) == 1  # started: no in-step guard (G-285)
     assert held.finish_reason == "awaiting_tool"
     assert runtime.cancel_awaiting_tool(world.session, held.run_id) is True
+    assert world.results_for("s1") == ["stopped"]
     assert world.results_for("c1") == ["Tool call was interrupted, it may have run"]
     assert world.session.pending_tools() == []
     assert len(client.sent) == 1

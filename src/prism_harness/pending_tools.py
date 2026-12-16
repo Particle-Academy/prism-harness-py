@@ -29,6 +29,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from prism_harness.thread_rows import INTERRUPTED_RESULT
+
 __all__ = [
     "BAD_DEADLINE",
     "BAD_HANDLE",
@@ -52,8 +54,10 @@ BAD_DEADLINE = "Not run: a pending tool's deadline must be between 1 and 86400 s
 BAD_HANDLE = "Not run: a pending tool's handle is malformed."
 NOT_STARTED = "Not run: the tool could not start."
 EXPIRED_TEXT = "Error: the tool did not complete before its deadline."
-#: A pending call of a run cancelled while it waited (G-391.6 review F3).
-CANCELLED_TEXT = "Not run: the run was cancelled before this tool completed."
+#: A pending call of a run cancelled while it waited (G-391.6 R2 as
+#: amended). Every held call STARTED, so it may have run: the standard
+#: interrupted text, never "Not run".
+CANCELLED_TEXT = INTERRUPTED_RESULT
 
 #: One hour by default, a day at most (tynn review 2026-11-27).
 DEFAULT_DEADLINE = 3600
