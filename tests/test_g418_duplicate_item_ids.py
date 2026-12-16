@@ -195,40 +195,115 @@ def test_the_harness_own_step_is_still_sent_with_its_reasoning_and_ids() -> None
     assert ids.index("rs_p") < ids.index("fc_p")
 
 
-@pytest.mark.parametrize("provider", PROVIDERS)
-def test_a_host_row_carrying_one_id_on_two_calls_sends_it_once(provider: str) -> None:
-    """A host row whose two calls share an id: the second call (and the
-    result answering it) is not sent; the first is answered once."""
-    session, runtime, requests, _ = parked(provider)
+def host_turn(session: Session, *calls: dict[str, Any]) -> None:
+    """A host turn: a user row, an assistant row with ``calls``, and one
+    result row answering each call with its own arguments."""
     session.thread().record(
         [
             {"type": "user", "content": "Host turn."},
-            {
-                "type": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {"id": "h1", "name": "shout", "arguments": {}},
-                    {"id": "h1", "name": "shout", "arguments": {"value": "b"}},
-                ],
-            },
+            {"type": "assistant", "content": "", "tool_calls": list(calls)},
             {
                 "type": "tool_result",
                 "tool_results": [
-                    {"tool_call_id": "h1", "tool_name": "shout", "args": {}, "result": "a"},
                     {
-                        "tool_call_id": "h1",
-                        "tool_name": "shout",
-                        "args": {"value": "b"},
-                        "result": "b",
-                    },
+                        "tool_call_id": c["id"],
+                        "tool_name": c["name"],
+                        "args": c["arguments"],
+                        "result": f"r:{json.dumps(c['arguments'], sort_keys=True)}",
+                    }
+                    for c in calls
                 ],
             },
         ]
     )
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_a_later_host_copy_of_a_host_call_is_no_call_and_its_other_call_stays(
+    provider: str,
+) -> None:
+    """An earlier host row carries h1 shout {}; a later host row carries the
+    exact copy h1 shout {} and h1 shout {value: b} (the same id with other
+    arguments: a DIFFERENT call, G-392). Only the second stays, answered
+    once; no call is sent unanswered."""
+    session, runtime, requests, _ = parked(provider)
+    record_approval(
+        session, session.thread().rows()[1]["tool_approval_requests"][0]["approval_id"], True
+    )
+    runtime.send(session, "")
+    first = {"id": "h1", "name": "shout", "arguments": {}}
+    other = {"id": "h1", "name": "shout", "arguments": {"value": "b"}}
+    host_turn(session, first)
+    host_turn(session, first, other)
     runtime.send(session, "Next.")
 
     request = requests[-1]
-    assert duplicate_ids(request) == []
     assert misplaced(list(request.messages)) == []
-    host = [m for m in request.messages if m["type"] == "assistant" and m["tool_calls"]]
-    assert [c["arguments"] for m in host for c in m["tool_calls"] if c["id"] == "h1"] == [{}]
+    steps = [m for m in request.messages if m["type"] == "assistant" and m["tool_calls"]]
+    assert [c["arguments"] for c in steps[-1]["tool_calls"]] == [{"value": "b"}]
+    answers = [
+        e["result"]
+        for m in request.messages
+        if m["type"] == "tool_result"
+        for e in m["tool_results"]
+        if e["tool_call_id"] == "h1"
+    ]
+    # The second host turn's result row answers its one kept call by the
+    # readers' assignment (A3): its first result (the copy's, id and tool
+    # matching) is the kept call's, and the second is a repeated result.
+    assert answers == ["r:{}", "r:{}"]
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_a_host_row_reusing_an_id_with_other_arguments_keeps_both_calls(provider: str) -> None:
+    """One host row, h1 shout {} and h1 shout {value: b}, no earlier copy:
+    both are calls (G-392), each answered once in its own run. (The id is
+    then sent twice: not covered, stated, fail-closed.)"""
+    session, runtime, requests, _ = parked(provider)
+    host_turn(
+        session,
+        {"id": "h1", "name": "shout", "arguments": {}},
+        {"id": "h1", "name": "shout", "arguments": {"value": "b"}},
+    )
+    runtime.send(session, "Next.")
+
+    request = requests[-1]
+    assert misplaced(list(request.messages)) == []
+    steps = [m for m in request.messages if m["type"] == "assistant" and m["tool_calls"]]
+    assert [c["arguments"] for c in steps[-1]["tool_calls"]] == [{}, {"value": "b"}]
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_a_host_copy_of_a_harness_text_row_sends_its_message_item_once(provider: str) -> None:
+    """The second seam: the runtime's text row carries output_items [message
+    msg_1]; a host records an exact copy of it; msg_1 is sent once."""
+    session = a_session("guarded")
+    session.using_provider(provider)
+    requests: list[LlmRequest] = []
+    item = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Hello."}],
+    }
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        return LlmResponse(
+            text="Hello.", finish_reason="stop", additional_content={"output_items": [item]}
+        )
+
+    runtime = guarded_runtime(client, {})
+    runtime.send(session, "go")
+    row = next(
+        copy.deepcopy(m.message)
+        for m in session.thread().messages()
+        if m.message.get("type") == "assistant"
+    )
+    session.thread().record([row])
+    runtime.send(session, "Next.")
+
+    for request in requests:
+        assert duplicate_ids(request) == []
+    ids = [i.get("id") for i in bodies(requests[-1])["responses"] if isinstance(i, dict)]
+    assert ids.count("msg_1") == 1

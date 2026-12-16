@@ -365,3 +365,47 @@ def test_what_is_sent_answers_each_call_with_the_result_the_readers_count() -> N
     assert "second" not in answers
     assert len(answers) == 2
     assert misplaced(messages) == []
+
+
+# -- A11 (round 18): an id-only paired result is sent as its call's ----------------
+
+
+def test_a_result_paired_by_id_alone_is_sent_with_its_calls_ids_and_tool_name() -> None:
+    """A host step calls h1 ``shout``; the host records a result under id h1
+    naming ``lookup``. Every reader counts it as h1's outcome (the id-only
+    last resort), so it is sent, with the call's tool name."""
+    session = a_session("guarded")
+    requests: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        return LlmResponse(text="Done.", finish_reason="stop")
+
+    runtime = guarded_runtime(client, {})
+    runtime.send(session, "go")
+    session.thread().record(
+        [
+            {"type": "user", "content": "Host turn."},
+            {
+                "type": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "h1", "name": "shout", "arguments": {}}],
+            },
+            {
+                "type": "tool_result",
+                "tool_results": [
+                    {"tool_call_id": "h1", "tool_name": "lookup", "args": {}, "result": "ok"}
+                ],
+            },
+        ]
+    )
+    runtime.send(session, "Next.")
+
+    sent = [
+        (entry["tool_call_id"], entry["tool_name"], entry["result"])
+        for m in requests[-1].messages
+        if m["type"] == "tool_result"
+        for entry in m["tool_results"]
+        if entry["tool_call_id"] == "h1"
+    ]
+    assert sent == [("h1", "shout", "ok")]
