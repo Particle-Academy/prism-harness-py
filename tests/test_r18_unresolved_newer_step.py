@@ -135,3 +135,54 @@ def test_a_decision_on_the_turns_own_step_keeps_it_awaiting_approval(decision: b
     assert (("echo", {"n": 1}) in world.ran_with) is decision
     for request in world.requests:
         assert misplaced(list(request.messages)) == []
+
+
+@pytest.mark.parametrize("gated_too", [False, True])
+def test_a_host_step_written_mid_turn_never_takes_the_runs_own_step_identity(
+    gated_too: bool,
+) -> None:
+    """A16 (the TS Lane C probe P2, ported): while the run's ungated call
+    runs, a host records a step with an UNGATED call and no request. The
+    run's NEXT step is recorded after the replaced denial that host step is
+    given, and the run knows its own step by the row it wrote (the last of
+    its write), never the denial: its ungated call runs once, its gated call
+    (when there is one) parks listed, and every request is valid."""
+    world = Both()
+    world.during = lambda: world.root().thread().record(
+        [
+            {
+                "type": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "h1", "name": "lookup", "arguments": {"n": 50}}],
+                "additional_content": {},
+                "tool_approval_requests": [],
+            }
+        ]
+    )
+    say(world, ("u1", "lookup", {"n": 1}))
+    if gated_too:
+        say(world, ("u2", "lookup", {"n": 2}), ("c3", "echo", {"n": 3}))
+    else:
+        say(world, ("u2", "lookup", {"n": 2}))
+    world.text("Outer done.")
+
+    outcome = _outcome(world)
+
+    assert world.ran_with == [("lookup", {"n": 1}), ("lookup", {"n": 2})]
+    if gated_too:
+        assert outcome == "awaiting_approval"
+    else:
+        assert outcome == "stop"
+    for request in world.requests:
+        assert misplaced(list(request.messages)) == []
+    replayed = placed_view(world.fresh().root().thread().rows())
+    if not gated_too:  # a parked step's undecided call has no answer yet
+        assert misplaced(replayed) == []
+    u2 = [
+        entry["result"]
+        for row in replayed
+        if row.get("type") == "tool_result"
+        for entry in row["tool_results"]
+        if entry.get("tool_call_id") == "u2"
+    ]
+    assert u2 == ["lookup:2"]
