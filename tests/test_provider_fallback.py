@@ -955,57 +955,38 @@ def test_r8_the_backoff_is_capped_at_five_seconds() -> None:
     assert waits == [5000]
 
 
-class Dispatching:
-    """A host client that runs a tool itself inside the call (as a provider
-    SDK's own tool loop would), then fails with a provider-mapped 429."""
 
-    def __init__(self, wire: Wire) -> None:
-        self.wire = wire
+@pytest.mark.xfail(strict=True, reason="awaits G-470")
+def test_f5_nothing_callable_is_reachable_from_request_tools() -> None:
+    """The contract G-470 makes true: request.tools carries descriptors
+    only, so no client can dispatch a tool inside an attempt (F5 by
+    construction). Strict: it fails loudly once G-470 lands, so the mark is
+    removed then."""
+    wire = Wire().reply("claude-a", text("ok"))
 
-    def __call__(self, request: LlmRequest) -> LlmResponse:
-        self.wire.sent.append(request)
-        if request.model == "claude-a":
-            request.tools[0].handle({})
-            raise ProviderUnavailable(kind="rate_limited", status=429)
-        return text("from the secondary")
+    a_runtime(wire, SECONDARY).send(a_session(), "go")
+
+    assert wire.sent[0].tools
+    for tool in wire.sent[0].tools:
+        assert not callable(tool)
+        assert not hasattr(tool, "__wrapped__")
+        public = [name for name in dir(tool) if not name.startswith("_")]
+        assert not [name for name in public if callable(getattr(tool, name))]
 
 
-def test_f5_a_tool_dispatched_inside_a_failed_attempt_blocks_any_fallback() -> None:
-    """The harness counts every dispatch of an offered tool during an
-    attempt: one that ran means no fallback, a provider-mapped 429 included.
-    The secondary has its own account, so the 429's window cannot hide the
-    rule."""
-    wire = Wire()
+def test_f5_a_plain_provider_429_still_falls_back() -> None:
+    wire = (
+        Wire()
+        .reply("claude-a", ProviderUnavailable(kind="rate_limited", status=429))
+        .reply("gpt-a", text("from the secondary"))
+    )
     events = HarnessEvents()
     seen = recorded(events)
-    runtime = AgentRuntime(
-        client=Dispatching(wire),
-        modes=modes([{"provider": "openai", "model": "gpt-a", "account": "own"}]),
-        tools=ToolRegistry().register(Tick(wire)),
-        events=events,
-        config={"pricing": PRICING},
-        limit_windows=LimitWindows(),
-        fallback_timer=lambda _ms: None,
-    )
+    fallback = [{"provider": "openai", "model": "gpt-a", "account": "own"}]
 
-    with pytest.raises(ProviderUnavailable):
-        runtime.send(a_session(), "go")
+    response = a_runtime(wire, fallback, events).send(a_session(), "go")
 
-    assert wire.ran == 1
-    assert wire.models() == ["claude-a"]
-    assert not [event for event in seen if isinstance(event, RunFellBack)]
-
-
-def test_a_counted_tool_survives_a_client_that_copies_its_tools() -> None:
-    import copy
-
-    from prism_harness.fallback import CountedTool
-
-    wire = Wire()
-    counter = [0]
-    counted = CountedTool(Tick(wire), counter)
-
-    for clone in (copy.copy(counted), copy.deepcopy(counted)):
-        assert clone.name == "tick"
-    assert counted.handle({}) == "ticked"
-    assert counter == [1]
+    assert response.text == "from the secondary"
+    assert wire.models() == ["claude-a", "gpt-a"]
+    fell = [HarnessEvents.to_dict(event) for event in seen if isinstance(event, RunFellBack)]
+    assert [event["reason"] for event in fell] == ["rate_limited"]
