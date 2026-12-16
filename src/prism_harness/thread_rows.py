@@ -228,7 +228,54 @@ def placed_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 }
         before |= _asks(original)
         placed.append(row)
-    return _as_decided(_folded(_provider_items(placed)), rows)
+    return _as_decided(_folded(_assigned(_provider_items(placed)), assigned=True), rows)
+
+
+def _assigned(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The placed rows with each step's results cut to what is SENT (G-387
+    round 18, A3: one assignment for readers and for what is sent): every
+    result in a step's segment is given the call every reader gives it
+    (:func:`call_results`' per-row rule, carried across the segment's result
+    rows), and only the FIRST result per call is kept, with that call's ids.
+    A result whose call already has one (a repeated result), or that answers
+    no call of the step, is not sent; it stays stored. Results before any
+    step are left as they are."""
+    out: list[Mapping[str, Any]] = []
+    step: list[dict[str, Any]] | None = None
+    matched: dict[int, dict[str, Any]] = {}
+    for row in placed:
+        if row.get("type") == "assistant" and is_tool_step(row):
+            normalised = _normalise(row, [])
+            step = normalised["tool_calls"] if normalised is not None else None
+            matched = {}
+            out.append(row)
+            continue
+        raw = row.get("tool_results")
+        if step is None or row.get("type") != "tool_result" or not isinstance(raw, list):
+            out.append(row)
+            continue
+        normalised = _normalise(row, [])
+        entries = normalised["tool_results"] if normalised is not None else []
+        taken: set[int] = set()
+        kept: list[Any] = []
+        for stored, entry in zip(_dicts(raw), entries, strict=True):
+            at = _answered_call(step, entry, taken, matched)
+            if at is None:
+                continue
+            taken.add(at)
+            if at in matched:
+                continue
+            matched[at] = entry
+            call = step[at]
+            kept.append(
+                {
+                    **stored,
+                    "tool_call_id": _text(call.get("id")),
+                    "tool_call_result_id": _nullable_text(call.get("result_id")),
+                }
+            )
+        out.append({**row, "tool_results": kept})
+    return out
 
 
 def _provider_items(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -488,7 +535,11 @@ def _as_decided(
     return out
 
 
-def _folded(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _folded(rows: Sequence[Mapping[str, Any]], assigned: bool = False) -> list[dict[str, Any]]:
+    """The rows normalised, consecutive tool result rows folded into one, each
+    result shown once per segment. ``assigned``: the results are already cut
+    to one per call (:func:`_assigned`), so the fold and :func:`_once` keep
+    every one of them (two identical calls' results share one key)."""
     view: list[dict[str, Any]] = []
 
     for row in rows:
@@ -498,11 +549,11 @@ def _folded(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             continue
 
         if normalised["type"] == "tool_result" and view and view[-1]["type"] == "tool_result":
-            view[-1] = _fold(view[-1], normalised)
+            view[-1] = _fold(view[-1], normalised, assigned)
         else:
             view.append(normalised)
 
-    return _once(view)
+    return _once(view, assigned)
 
 
 @_reading
@@ -719,7 +770,7 @@ def _replayed_rows(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]
 _RESULT_KINDS = ("tool_result", "tool_approval_response")
 
 
-def _once(view: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _once(view: list[dict[str, Any]], assigned: bool = False) -> list[dict[str, Any]]:
     """The folded view with each result shown once per segment (G-387 round
     14). A segment is the rows after an assistant row with tool calls, up to
     the next one. A tool result row there drops each result the segment has
@@ -746,7 +797,7 @@ def _once(view: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for entry in row["tool_results"]:
             same = (entry["tool_call_id"], entry["tool_name"], _canonical(entry["args"]))
             seen[same] = seen.get(same, 0) + 1
-            if seen[same] > shown.get(same, 0):
+            if assigned or seen[same] > shown.get(same, 0):
                 results.append(entry)
         decisions = [d for d in row["tool_approval_responses"] if d["approval_id"] not in decided]
         for same, count in seen.items():
@@ -2219,7 +2270,9 @@ def _normalise(row: Mapping[str, Any], view: list[dict[str, Any]]) -> dict[str, 
     return {key: value for key, value in row.items() if key != HARNESS}
 
 
-def _fold(earlier: Mapping[str, Any], later: Mapping[str, Any]) -> dict[str, Any]:
+def _fold(
+    earlier: Mapping[str, Any], later: Mapping[str, Any], assigned: bool = False
+) -> dict[str, Any]:
     """Two consecutive tool result rows as one (G-403).
 
     Of a result for the SAME call in both, the EARLIER one stands, in its
@@ -2240,7 +2293,11 @@ def _fold(earlier: Mapping[str, Any], later: Mapping[str, Any]) -> dict[str, Any
         for entry in row["tool_results"]:
             same = (entry["tool_call_id"], entry["tool_name"], _canonical(entry["args"]))
             seen[same] = seen.get(same, 0) + 1
-            results.setdefault((same[0], same[1], same[2], seen[same]), entry)
+            if assigned:
+                # Already one result per call (:func:`_assigned`).
+                results[(same[0], same[1], same[2], len(results))] = entry
+            else:
+                results.setdefault((same[0], same[1], same[2], seen[same]), entry)
 
     for decision in [*earlier["tool_approval_responses"], *later["tool_approval_responses"]]:
         decisions[decision["approval_id"]] = decision
