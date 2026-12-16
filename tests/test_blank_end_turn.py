@@ -48,6 +48,7 @@ from prism_harness.blank_turns import (
     visibly_empty,
 )
 from prism_harness.events import RunContinued, RunFinished
+from prism_harness import run_outcome
 from prism_harness.run_outcome import provider_stop_reason
 
 SCHEMA: dict[str, Any] = {
@@ -442,8 +443,12 @@ def test_a_cancel_that_lands_during_the_blank_step_wins_no_continuation_is_sent(
     assert response.finish_reason == "budget_exhausted"
     assert response.blank_continuations == 0
     assert response.is_empty is False
-    assert response.outcome != "empty"
+    assert response.outcome == "cancelled"
+    assert response.stop_reason == "cancelled"
+    assert response.is_error is False
     assert world.finished().finish_reason != "empty"
+    assert world.finished().outcome == "cancelled"
+    assert world.finished().stop_reason == "cancelled"
     rows = session.thread().rows()
     # The blank turn is still kept, flagged; no continuation row was written.
     assert rows[-1].get(ROW_BLANK) is True
@@ -686,6 +691,43 @@ def test_a_run_parked_on_a_person_reads_awaiting_approval_and_end_turn() -> None
     assert response.outcome == "awaiting_approval"
     assert response.stop_reason == "end_turn"
     assert response.blank_continuations == 0
+
+
+def test_a_host_cancel_between_steps_reads_cancelled_never_max_steps() -> None:
+    """A host that cancels the run through its own ledger is told the run was
+    CANCELLED: never ``max_steps`` (a budget it did not spend) and never a
+    clean stop. The legacy finish string and ``stopped_code`` are unchanged."""
+    context = RunContext.root("cancel-host", RunBudget(8))
+
+    def cancel_on_first(request: int) -> None:
+        if request == 1:
+            context.ledger.cancel("the operator stopped it")
+
+    world = World([tool_step(), text_step()], on_request=cancel_on_first)
+
+    response = world.runtime.send(a_session(), "Weather in Paris?", context=context)
+
+    assert len(world.client.requests) == 1
+    assert response.finish_reason == "budget_exhausted"
+    assert response.stopped_code == "cancelled"
+    assert response.outcome == "cancelled"
+    assert response.stop_reason == "cancelled"
+    finished = world.finished()
+    assert finished.outcome == "cancelled"
+    assert finished.stop_reason == "cancelled"
+
+
+def test_the_cancelled_outcome_is_spelled_once() -> None:
+    assert run_outcome.CANCELLED == "cancelled"
+    # Only a cancel reads cancelled: every other budget stop is max_steps.
+    for code in ("steps", "time", "cost", "cost_unenforceable", None):
+        assert run_outcome.report("budget_exhausted", False, code) == (
+            "max_steps",
+            "max_turn_requests",
+        )
+    assert run_outcome.report("budget_exhausted", False, "cancelled") == ("cancelled", "cancelled")
+    # A cancel wins over an empty end.
+    assert run_outcome.report("budget_exhausted", True, "cancelled") == ("cancelled", "cancelled")
 
 
 def test_a_spent_step_budget_reads_max_steps_and_max_turn_requests() -> None:
