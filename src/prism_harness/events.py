@@ -15,6 +15,7 @@ __all__ = [
     "RunCancelled",
     "RunFailed",
     "RunFinished",
+    "RunIndexOverflowed",
     "RunReaped",
     "RunStarted",
     "RunSuspect",
@@ -106,6 +107,20 @@ class RunSuspect:
     turn_id: str | None = None
     reason: str = ""
     harness_agent: str | None = None
+
+
+@dataclass(frozen=True)
+class RunIndexOverflowed:
+    """The run reaper's index was full (G-391.5): ``dropped`` running runs were
+    pushed out of it since the last sweep that said so, and the reaper will
+    never look at them. Emitted once per sweep that finds any, so the cap is
+    never silent. ``max`` is the index's cap (5000). Not a run's event: no run
+    lineage. ``session_key`` is the index's own record key."""
+
+    type: str = field(default="run.index_overflowed", init=False)
+    session_key: str = ""
+    dropped: int = 0
+    max: int = 0
 
 
 @dataclass(frozen=True)
@@ -227,6 +242,7 @@ HarnessEvent = (
     | RunFailed
     | RunReaped
     | RunSuspect
+    | RunIndexOverflowed
     | RunCancelled
     | ToolAutoAllowed
     | ToolApprovalAsked

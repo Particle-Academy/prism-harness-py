@@ -17,6 +17,10 @@
   raises `session_lock_lost`, writes no failure and emits no `run.failed`.
 - A pid the reaper cannot see because `/proc` is mounted with `hidepid` is
   never read as a dead worker (`unknown`, so the run stays `suspect`).
+- The run index never overflows silently: entries past the 5000 cap are
+  counted, and the next sweep emits `run.index_overflowed`
+  (`RunIndexOverflowed(session_key, dropped, max)`) once. Runs that ended on
+  their own leave the index in one write per sweep.
 - On an installation that reaps, a run's end is read and written under the
   session's cancel lock, the lock the reaper ends a run under, so a worker
   finishing while the reaper sweeps ends the run exactly once.

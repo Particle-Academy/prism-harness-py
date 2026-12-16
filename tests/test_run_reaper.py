@@ -18,6 +18,8 @@ from typing import Any, TypeVar
 import pytest
 
 from prism_harness import (
+    RUN_INDEX_KEY,
+    RUN_INDEX_MAX,
     AgentRuntime,
     Durability,
     HarnessError,
@@ -152,7 +154,14 @@ class Rig:
                 rig.ran["weather"] += 1
                 return "Sunny"
 
-        kinds = {"run.reaped", "run.suspect", "run.cancelled", "run.finished", "run.failed"}
+        kinds = {
+            "run.reaped",
+            "run.suspect",
+            "run.cancelled",
+            "run.finished",
+            "run.failed",
+            "run.index_overflowed",
+        }
         self.events.listen(lambda event: self.seen.append(event) if event.type in kinds else None)
         self.runtime = AgentRuntime(
             client=self._client,
@@ -567,6 +576,91 @@ def test_never_reaps_a_parked_run_and_its_approval_still_needs_a_decision() -> N
     r.queue.append(LlmResponse(text="Sunny it is.", finish_reason="stop"))
     r.runtime.send(r.session(), "")
     assert r.ran["weather"] == 1
+
+
+def test_a_named_agents_run_is_reaped_through_the_same_fence_and_rules() -> None:
+    r = Rig()
+
+    def agent_session() -> Session:
+        return r.harness.for_agent("scout").for_(Participant("User", "ada")).session("chat")
+
+    agent_session().begin_run("run_" + "b" * 24, "chat", "openai", "gpt-4o", lease_seconds=300)
+    assert verdicts(r.reaper(LATE, Registry("live")).sweep()) == ["suspect:host_live"]
+    assert verdicts(r.reaper(LATE, Registry("expired")).sweep()) == ["reaped:host_expired"]
+    run = agent_session().run()
+    assert run is not None
+    assert [run["status"], run["failure"]] == ["failed", "reaped"]
+    assert r.types() == ["run.suspect", "run.reaped"]
+    assert r.seen[1].harness_agent == "scout"
+
+
+def test_a_run_on_its_own_stores_is_reaped_there_and_the_default_reaper_never_drops_it() -> None:
+    r = Rig()
+    durable, ephemeral = Durable(), MemorySessionStore()
+    theirs = PrismHarness(
+        drivers={"e": lambda: ephemeral, "d": lambda: durable},
+        stores={"ephemeral": "e", "durable": "d"},
+        runtime=r.runtime,
+        runs={
+            "installation_id": "inst-a",
+            "now": lambda: T0,
+            "process": ProcessIdentity("host-a", 4242, WORKER_START),
+        },
+    )
+
+    def session() -> Session:
+        return theirs.for_(Participant("User", "ada")).session("chat")
+
+    session().begin_run("run_" + "c" * 24, "chat", "openai", "gpt-4o", lease_seconds=300)
+    assert verdicts(r.reaper(LATE, Registry("expired")).sweep()) == []
+    reaper = RunReaper(
+        ephemeral=ephemeral,
+        durable=durable,
+        installation_id="inst-a",
+        now=lambda: LATE,
+        probe=probe_of({}),
+        registry=Registry("expired"),
+        host="host-b",
+        skew_margin=30,
+        events=r.events,
+    )
+    assert verdicts(reaper.sweep()) == ["reaped:host_expired"]
+    run = session().run()
+    assert run is not None and run["status"] == "failed"
+
+
+def test_the_run_index_never_overflows_silently() -> None:
+    r = Rig()
+    full = {
+        f"filler:{i}": {"run": f"run_filler_{i}", "thread": None, "agent": None}
+        for i in range(RUN_INDEX_MAX)
+    }
+    r.durable.put(RUN_INDEX_KEY, full)
+    # One more run crosses the cap: the oldest entry is dropped, and counted.
+    run_id = r.crashed()
+    reaper = r.reaper(LATE, Registry("expired"))
+
+    reaper.sweep(dry_run=True)
+    assert r.seen == []
+
+    decisions = reaper.sweep()
+    overflow = [event for event in r.seen if event.type == "run.index_overflowed"]
+    assert [HarnessEvents.to_dict(event) for event in overflow] == [
+        {
+            "type": "run.index_overflowed",
+            "session_key": RUN_INDEX_KEY,
+            "dropped": 1,
+            "max": RUN_INDEX_MAX,
+        }
+    ]
+    # The newest run is the one kept, and it is still reaped.
+    assert "reaped:host_expired" in verdicts(decisions)
+    assert r.run()["id"] == run_id and r.run()["status"] == "failed"
+
+    # Announced once: the next sweep has nothing new to say.
+    r.seen.clear()
+    reaper.sweep()
+    assert [event for event in r.seen if event.type == "run.index_overflowed"] == []
 
 
 def test_a_dead_run_whose_cancel_was_requested_ends_cancelled() -> None:

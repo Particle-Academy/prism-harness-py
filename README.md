@@ -638,6 +638,14 @@ A worker that wakes after its run was reaped cannot overwrite that end: its run 
 settles records only: nothing here signals or kills a process. The clock, `RunProbe` and
 `WorkerRegistry` are all injectable.
 
+The reaper finds runs through an index of running runs, kept in the same durable store as the
+session's own state: a named agent's session is indexed like any other, and a session on a
+harness with stores of its own is reaped by a `RunReaper` built over those same stores. The
+index holds at most 5000 runs (`RUN_INDEX_MAX`). Past that, the oldest entries are dropped, and
+a dropped run is never reaped. That is never silent: the next sweep emits
+`run.index_overflowed` (`RunIndexOverflowed`) once, with `dropped` (how many runs were dropped
+since the last announcement), `max` (the cap) and `session_key` (the index's own record key).
+
 ## Agent plans
 
 An agent can propose a plan: a goal and an ordered list of steps. A person

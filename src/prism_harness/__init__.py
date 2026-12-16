@@ -17,6 +17,7 @@ from prism_harness.events import (
     RunCancelled,
     RunFailed,
     RunFinished,
+    RunIndexOverflowed,
     RunReaped,
     RunStarted,
     RunSuspect,
@@ -48,6 +49,9 @@ from prism_harness.plans import (
 )
 from prism_harness.registration import RegistrationCollision
 from prism_harness.runs import (
+    RUN_INDEX_DROPPED_KEY,
+    RUN_INDEX_KEY,
+    RUN_INDEX_MAX,
     ProcessIdentity,
     ProcRunProbe,
     ReapDecision,
@@ -144,6 +148,9 @@ from prism_harness.tools import (
 __all__ = [
     "DEFAULT_LEASE_SECONDS",
     "MAX_DEPTH",
+    "RUN_INDEX_DROPPED_KEY",
+    "RUN_INDEX_KEY",
+    "RUN_INDEX_MAX",
     "SLOT_DURABLE",
     "SLOT_EPHEMERAL",
     "TOOL_TIERS",
@@ -204,6 +211,7 @@ __all__ = [
     "RunFailed",
     "RunFinished",
     "RunIndex",
+    "RunIndexOverflowed",
     "RunLedger",
     "RunOwners",
     "RunProbe",

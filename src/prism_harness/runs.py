@@ -24,7 +24,13 @@ from datetime import datetime, timezone
 from typing import Any, Literal, Protocol
 
 from prism_harness.errors import ErrorCode, HarnessError
-from prism_harness.events import HarnessEvents, RunCancelled, RunReaped, RunSuspect
+from prism_harness.events import (
+    HarnessEvents,
+    RunCancelled,
+    RunIndexOverflowed,
+    RunReaped,
+    RunSuspect,
+)
 from prism_harness.stores.base import SessionStore
 from prism_harness.thread import Thread
 
@@ -48,6 +54,8 @@ _log = logging.getLogger("prism_harness")
 
 RUN_INDEX_KEY = "prism-harness:runs:running"
 RUN_INDEX_MAX = 5000
+#: ``{count}``: entries the cap dropped since a sweep last announced them.
+RUN_INDEX_DROPPED_KEY = "prism-harness:runs:running:dropped"
 REAPER_HEARTBEAT_KEY = "prism-harness:runs:reaper-heartbeat"
 _LEASE_ID = re.compile(r"\A[0-9a-f]{32}\Z")
 _START_IDENTITY = re.compile(r"\Alinux:([0-9a-f-]{36}):(pid:\[[0-9]{1,20}\]):([0-9]{1,20})\Z")
@@ -328,21 +336,62 @@ class RunIndex:
             index.pop(session_key, None)
             index[session_key] = {"run": run_id, "thread": None, "agent": agent}
             keys = list(index)
-            for key in keys[: max(0, len(keys) - RUN_INDEX_MAX)]:
-                del index[key]
+            dropped = len(keys) - RUN_INDEX_MAX
+            if dropped > 0:
+                # Under the index lock, so no drop is ever lost to a race. Never
+                # silent: the next sweep announces the count.
+                store.put(RUN_INDEX_DROPPED_KEY, {"count": RunIndex.dropped(store) + dropped})
+                for key in keys[:dropped]:
+                    del index[key]
             return index
 
         _change_index(store, change)
 
     @staticmethod
     def remove(store: SessionStore, session_key: str, run_id: str) -> None:
+        RunIndex.remove_many(store, {session_key: run_id})
+
+    @staticmethod
+    def remove_many(store: SessionStore, runs: Mapping[str, str]) -> None:
+        """Drop each entry while it still names its run: one write for the lot."""
+        if not runs:
+            return
+
         def change(index: dict[str, Any]) -> dict[str, Any]:
-            entry = index.get(session_key)
-            if isinstance(entry, dict) and entry.get("run") == run_id:
-                del index[session_key]
+            for session_key, run_id in runs.items():
+                entry = index.get(session_key)
+                if isinstance(entry, dict) and entry.get("run") == run_id:
+                    del index[session_key]
             return index
 
         _change_index(store, change)
+
+    @staticmethod
+    def dropped(store: SessionStore) -> int:
+        """How many entries the cap has dropped since they were last taken."""
+        count = (store.get(RUN_INDEX_DROPPED_KEY) or {}).get("count")
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+            return count
+        return 0
+
+    @staticmethod
+    def take_dropped(store: SessionStore) -> int:
+        """Take (read and reset) the dropped count, under the index lock. 0 when unreadable."""
+
+        def locked() -> int:
+            count = RunIndex.dropped(store)
+            if count > 0:
+                store.put(RUN_INDEX_DROPPED_KEY, {"count": 0})
+            return count
+
+        try:
+            return store.with_lock(RUN_INDEX_KEY, locked, 10, 5)
+        except Exception as error:  # noqa: BLE001 - never fails the sweep
+            _log.error(
+                "prism-harness: the run index overflow count could not be read (%s).",
+                type(error).__name__,
+            )
+            return 0
 
     @staticmethod
     def all(store: SessionStore) -> dict[str, dict[str, Any]]:
@@ -455,15 +504,29 @@ class RunReaper:
         if not self.enabled():
             return []
         decisions: list[ReapDecision] = []
+        gone: dict[str, str] = {}
         for session_key, entry in RunIndex.all(self.durable).items():
             try:
-                decisions.append(self._consider(session_key, entry, dry_run))
+                decision = self._consider(session_key, entry, dry_run)
+                decisions.append(decision)
+                if decision.verdict == "gone":
+                    gone[session_key] = entry["run"]
             except Exception as error:  # noqa: BLE001 - one session never stops the sweep
                 _log.error(
                     "prism-harness: the run reaper could not read a session (%s).",
                     type(error).__name__,
                 )
         if not dry_run:
+            # The runs that ended on their own leave the index in one write.
+            RunIndex.remove_many(self.durable, gone)
+            # Never silent: runs the cap dropped are never reaped, so say how many, once.
+            dropped = RunIndex.take_dropped(self.durable)
+            if dropped > 0 and self.events is not None:
+                self.events.emit(
+                    RunIndexOverflowed(
+                        session_key=RUN_INDEX_KEY, dropped=dropped, max=RUN_INDEX_MAX
+                    )
+                )
             self.durable.put(REAPER_HEARTBEAT_KEY, {"at": self.now()})
         return decisions
 
@@ -493,8 +556,7 @@ class RunReaper:
             self.registry,
         )
         if verdict == "gone":
-            if not dry_run:
-                RunIndex.remove(self.durable, session_key, run_id)
+            # Removed from the index by the sweep, in one write with the rest.
             return ReapDecision(session_key, run_id, "gone")
         if verdict == "suspect":
             if not dry_run:
