@@ -51,7 +51,6 @@ from prism_harness.events import RunAwaitingTool, RunFinished, RunStarted
 from prism_harness.pending_tools import (
     BAD_DEADLINE,
     BAD_HANDLE,
-    CANCELLED_TEXT,
     EXPIRED_TEXT,
     NOT_HERE,
     NOT_STARTED,
@@ -924,9 +923,10 @@ def test_f3_cancelling_a_run_awaiting_tools_settles_every_call_and_never_resumes
 
     assert runtime.cancel_awaiting_tool(world.session, held.run_id) is True
 
-    assert CANCELLED_TEXT == "Not run: the run was cancelled before this tool completed."
-    assert world.results_for("c1") == [CANCELLED_TEXT]
-    assert world.results_for("c2") == [CANCELLED_TEXT]
+    # R2 as amended: every held call started, so it may have run.
+    assert world.results_for("c1") == ["Tool call was interrupted, it may have run"]
+    assert world.results_for("c2") == ["Tool call was interrupted, it may have run"]
+    assert "Not run" not in json.dumps(world.session.thread().rows())
     assert len(client.sent) == 1
     assert world.resumes(held.run_id) == []
     assert world.session.pending_tools() == []
@@ -1197,7 +1197,7 @@ def test_a_run_that_fails_after_its_step_was_held_can_be_cancelled(
 
     assert runtime.cancel_awaiting_tool(world.session, held_run) is True
 
-    assert world.results_for("c1") == [CANCELLED_TEXT]
+    assert world.results_for("c1") == ["Tool call was interrupted, it may have run"]
     assert runtime.complete_tool(world.session, writer.capabilities[0], "late") is (
         CompleteOutcome.ALREADY_DONE
     )
@@ -1233,3 +1233,45 @@ def test_a_stored_cost_left_only_narrows_what_the_resume_may_spend(
     runtime.complete_tool(world.session, writer.capabilities[0], "doc")
 
     assert len(client.sent) - 1 == calls_after
+
+
+
+def test_a_call_after_a_cancel_in_the_same_step_is_what_this_port_does_today() -> None:
+    """One step: a stopper that cancels the run (its ledger's cancel flag),
+    then write_report. This port has NO in-step cancel guard yet (PHP's
+    CancelGuardedTool is G-285's, not ported): write_report runs and its job
+    starts. Pinned so the gap is visible and changes on purpose; the run
+    then holds that call, and the session is unblocked by completing,
+    expiring or cancelling it."""
+    from prism_harness.runtime import current_turn_run
+
+    world = World("tasks")
+
+    class Stopper:
+        name = "echo"
+
+        def handle(self, args: dict[str, Any]) -> Any:
+            run = current_turn_run(world.session.key())
+            assert run is not None
+            run.ledger.cancel()
+            return "stopped"
+
+    writer = Writer()
+    client = Script(calls(("s1", "echo"), ("c1", DOC)), done("never"))
+    runtime = AgentRuntime(
+        client=client,
+        modes=MODES,
+        tools=ToolRegistry().register(writer).register(Stopper()),
+        events=world.events,
+        pending_clock=world.clock,
+    )
+
+    held = runtime.send(world.session, "go")
+
+    assert world.results_for("s1") == ["stopped"]
+    assert len(writer.capabilities) == 1  # started: no in-step guard (G-285)
+    assert held.finish_reason == "awaiting_tool"
+    assert runtime.cancel_awaiting_tool(world.session, held.run_id) is True
+    assert world.results_for("c1") == ["Tool call was interrupted, it may have run"]
+    assert world.session.pending_tools() == []
+    assert len(client.sent) == 1
