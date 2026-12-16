@@ -227,8 +227,116 @@ def placed_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                     ],
                 }
         before |= _asks(original)
-        placed.append(row)
+        placed.append(_as_sent(row))
     return _as_decided(_folded(placed), rows)
+
+
+def _as_sent(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    """An assistant row as a provider is sent it (G-415, carried from 0.5.4):
+    a row the harness wrote (read with :data:`HARNESS` set) is sent
+    unchanged, byte for byte. On any other row (a host's), provider-native
+    content is sent only when it is the row's OWN (:func:`_own_content`),
+    else the row is sent as its text and tool calls; and its tool calls
+    carry no reasoning id or summary, which a client would send back as a
+    reasoning item that cannot be checked against the row."""
+    if row.get("type") != "assistant" or row.get(HARNESS) is True:
+        return row
+    normalised = _normalise(row, [])
+    if normalised is None:
+        return row
+    sent = dict(row)
+    if not _own_content(normalised):
+        sent["additional_content"] = {}
+    if isinstance(row.get("tool_calls"), list):
+        sent["tool_calls"] = [
+            {**call, "reasoning_id": None, "reasoning_summary": None}
+            if isinstance(call, dict)
+            else call
+            for call in row["tool_calls"]
+        ]
+    return sent
+
+
+#: Provider-native keys a client replays that cannot be checked against the
+#: row's text and tool calls: reasoning (G-415).
+_UNCHECKABLE_KEYS = ("thinking", "thinking_signature", "thinking_blocks")
+
+
+def _own_content(row: Mapping[str, Any]) -> bool:
+    """Whether an assistant row's provider-native content is its OWN (G-415,
+    the rule aligned across the three languages on 2026-11-27).
+
+    Its tool items (Anthropic ``content_blocks`` of a ``*tool_use`` type,
+    OpenAI ``output_items`` of a ``*_call`` type) are exactly the row's
+    ``tool_calls`` by id and name, as a multiset; its text is the row's
+    ``content``; and it holds nothing else a client would replay that cannot
+    be checked against the row, such as a reasoning item. Content with no
+    replayed keys is trivially the row's own."""
+    extra = row["additional_content"]
+    if any(key in extra for key in _UNCHECKABLE_KEYS):
+        return False
+    calls = sorted((call["id"], call["name"]) for call in row["tool_calls"])
+    blocks = extra.get("content_blocks")
+    if blocks is not None and not _own_items(
+        blocks, row["content"], calls, _anthropic_text, _anthropic_tool
+    ):
+        return False
+    items = extra.get("output_items")
+    return items is None or _own_items(items, row["content"], calls, _openai_text, _openai_tool)
+
+
+def _own_items(
+    items: object,
+    content: str,
+    calls: list[tuple[str, str]],
+    text_of: Callable[[dict[str, Any]], str | None],
+    tool_of: Callable[[dict[str, Any]], tuple[str, str] | None],
+) -> bool:
+    if not isinstance(items, list):
+        return False
+    texts: list[str] = []
+    tools: list[tuple[str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            return False
+        text = text_of(item)
+        tool = tool_of(item) if text is None else None
+        if text is None and tool is None:
+            return False
+        if text is not None:
+            texts.append(text)
+        if tool is not None:
+            tools.append(tool)
+    return "".join(texts) == content and sorted(tools) == calls
+
+
+def _anthropic_text(block: dict[str, Any]) -> str | None:
+    text = block.get("text")
+    return text if block.get("type") == "text" and isinstance(text, str) else None
+
+
+def _anthropic_tool(block: dict[str, Any]) -> tuple[str, str] | None:
+    if str(block.get("type", "")).endswith("tool_use"):
+        return (_text(block.get("id")), _text(block.get("name")))
+    return None
+
+
+def _openai_text(item: dict[str, Any]) -> str | None:
+    if item.get("type") != "message" or not isinstance(item.get("content"), list):
+        return None
+    parts = item["content"]
+    if not all(
+        isinstance(p, dict) and p.get("type") == "output_text" and isinstance(p.get("text"), str)
+        for p in parts
+    ):
+        return None
+    return "".join(p["text"] for p in parts)
+
+
+def _openai_tool(item: dict[str, Any]) -> tuple[str, str] | None:
+    if str(item.get("type", "")).endswith("_call"):
+        return (_text(item.get("id")), _text(item.get("name")))
+    return None
 
 
 def _as_decided(

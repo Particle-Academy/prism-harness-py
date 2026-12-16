@@ -301,7 +301,9 @@ def _readable(listed: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Stored entries as every reader takes their rows: positions mapped
     (:func:`_indexed`), and each tool result row flagged
     :data:`~prism_harness.thread_rows.HARNESS` exactly when the harness wrote
-    it -- a flag no stored message can carry for itself. On an assistant row
+    it -- a flag no stored message can carry for itself -- and each assistant
+    row the same way (G-415: only the harness's own step is sent with its
+    provider-native content unchecked). On an assistant row
     the harness did not write, its own keys (:data:`_STEP_MARKS` and each
     request's binding,
     :data:`~prism_harness.thread_rows.CALL_BINDING`) read as absent: a request
@@ -318,8 +320,16 @@ def _flagged(row: dict[str, Any], harness: bool) -> dict[str, Any]:
     ``harness`` (any copy of the key a message stored dropped); an assistant
     row the harness did not write without its own keys; every other row
     unchanged. Unchanged rows are the same objects."""
-    if row.get("type") == "assistant" and not harness:
-        return _unmarked_step(row)
+    if row.get("type") == "assistant":
+        # The step's provider-native content is sent unchanged only on a row
+        # the harness wrote (G-415): the flag says so, and no stored copy of
+        # it counts.
+        read = _unmarked_step(row) if not harness else row
+        if harness:
+            return {**read, HARNESS: True}
+        if HARNESS in read:
+            return {key: value for key, value in read.items() if key != HARNESS}
+        return read
     if row.get("type") != "tool_result" or (not harness and HARNESS not in row):
         return row
     flagged = {key: value for key, value in row.items() if key != HARNESS}
