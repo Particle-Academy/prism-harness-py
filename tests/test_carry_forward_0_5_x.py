@@ -259,6 +259,15 @@ def lease_world(second: str) -> dict[str, Any]:
     def second_worker() -> None:
         clock[0] += 1000
         try:
+            if second == "host_lock":
+                # A host advancing the session under the session lock, which
+                # the first worker's lapsed lease let it take.
+                worker_session().lock(
+                    lambda live: live.thread().record(
+                        [{"type": "user", "content": "A host turn under the lock."}]
+                    )
+                )
+                return
             AgentRuntime(
                 client=once([], requests),
                 modes=GUARDED,
@@ -300,6 +309,18 @@ def lease_world(second: str) -> dict[str, Any]:
         ],
         "sent": [problem for r in requests for problem in misplaced(list(r.messages))],
         "errors": errors,
+        # The first worker's finishing answer, before the later turn's user row.
+        "first_turn_recorded": any(
+            row.get("type") == "assistant" and str(row.get("content")).startswith("Finished")
+            for row in rows[: next(i for i, r in enumerate(rows) if r.get("content") == "Later.")]
+        ),
+        "replayed_interrupted": any(
+            entry["tool_call_id"] == "p" and entry["result"] == INTERRUPTED
+            for r in requests
+            for m in r.messages
+            if m["type"] == "tool_result"
+            for entry in m["tool_results"]
+        ),
     }
 
 
@@ -455,3 +476,42 @@ def test_a_non_streamed_reasoning_step_stores_its_calls_as_a_list_and_parks() ->
     assert [p.tool_call_id for p in response.pending_approvals] == ["fc_1"]
     step = session.thread().messages()[1].message
     assert isinstance(step["tool_calls"], list) and step["tool_calls"][0]["id"] == "fc_1"
+
+
+# -- G-414 / A1 (round 18): the turn's own writes are fenced by the session lease ----
+
+
+#: Measured on this branch before the fence (G-414 report): the lease-lost
+#: run's result and its finishing turn were written after the host's turn
+#: under the lock: 1 run, 1 stored outcome, every request valid, the
+#: lease-lost run's turn recorded. After it (the reference's rule): the
+#: lease-lost run stores NOTHING and fails ``session_lock_lost``; the call
+#: that ran has no stored result and is replayed "interrupted" (its one
+#: outcome); still 1 run and every request valid.
+@pytest.mark.parametrize("second", ["resume", "prompt", "host_lock"])
+def test_a_run_whose_session_lease_lapsed_writes_nothing_of_its_turn(second: str) -> None:
+    measured = lease_world(second)
+
+    assert measured["runs"] == 1
+    assert measured["sent"] == []
+    if second == "host_lock":
+        # Another holder took the session lock while the call ran.
+        assert measured["errors"] == ["first:session_lock_lost"]
+        assert measured["outcomes"] == []
+        assert measured["first_turn_recorded"] is False
+        assert measured["replayed_interrupted"] is True
+    else:
+        # No other worker took the lease (a resume finds the call started and
+        # waits on nothing; a new message never takes the session lock): the
+        # run keeps it, and its result is the call's one outcome.
+        assert measured["errors"] == []
+        assert measured["outcomes"] == ["echo:P"]
+        assert measured["first_turn_recorded"] is True
+
+
+def test_the_lease_lost_text_is_the_reference_text() -> None:
+    error = HarnessError.session_lock_lost()
+    assert error.code == "session_lock_lost"
+    assert str(error.message) == (
+        "session_lock_lost: the harness run no longer owns the session lock."
+    )
