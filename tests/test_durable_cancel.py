@@ -814,7 +814,11 @@ def test_refuses_an_empty_prompt_resume_of_a_run_cancelled_while_running_beginni
     # empty-prompt resume of a run cancelled while it ran is refused before
     # it begins: no run, no row, no event, no provider call.
     world = worlds()
-    world.during["search"] = lambda: world.cancel(world.run_id())
+
+    def cancel_it() -> None:
+        world.cancel(world.run_id())
+
+    world.during["search"] = cancel_it
     world.calls(("search", {"query": "tigers"}), ("weather", {"city": "Detroit"}))
     first = world.turn("send")
     assert first is not None and first.code == "run_cancelled"
