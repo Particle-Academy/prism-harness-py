@@ -704,7 +704,9 @@ def test_a_run_whose_step_was_replaced_meanwhile_never_reports_an_empty_park(
 
 
 @pytest.mark.parametrize("shape", ["text", "structured"])
-def test_a_run_whose_approvals_were_decided_meanwhile_is_still_awaiting_approval(shape: str) -> None:
+def test_a_run_whose_approvals_were_decided_meanwhile_is_still_awaiting_approval(
+    shape: str,
+) -> None:
     """Decision 8 as amended (round-17 security review, TS F1): a person
     approves the gated call while the turn is stopping (here, from the
     ToolApprovalAsked listener). The step is NOT replaced: it is still the
