@@ -668,6 +668,123 @@ so nobody can cancel another participant's run through it, but whether this
 user may stop THIS run is a question only your application can answer.
 Authorize before calling, as for `record_approval()`.
 
+## A person's message while the run works
+
+A person who types while a long tool loop runs need not wait for the turn to
+end, or cancel it and lose its work. Give the running run their message:
+
+```python
+from prism_harness import InjectOutcome
+
+runtime = AgentRuntime(..., injection={"max_pending": 5, "max_bytes": 16384,
+                                       "on_turn_end": "next_turn"})
+
+# In the web request, after YOUR authorization check:
+outcome = runtime.inject(session, run_id, "Also check Paris.")
+# or {"type": "user", "content": "..."} and nothing else
+# InjectOutcome.QUEUED, NOT_RUNNING, REFUSED, FULL or UNSUPPORTED
+# ("queued", "not-running", "refused", "full", "unsupported")
+```
+
+`runtime.inject()` is `session.inject(run_id, message, max_pending,
+max_bytes)` with the runtime's `injection` limits; `session.inject(run_id,
+message)` alone uses the defaults.
+
+- **Delivered at the next step boundary.** The message goes into the
+  session's durable, ordered inbox (under a cancel's lock, so another process
+  sees it). The run delivers it after the step's tool results and before its
+  next model request: after the tool results, the only place a provider
+  accepts new user text there.
+- **Recorded as the person's words, first.** The thread gets a `user` row
+  before the request that carries it is sent, with `injected: {origin:
+  "person", injected_at, after_step}` beside the message. It is NEVER a
+  harness-written row: no trust the harness gives its own rows reaches it. A
+  worker that dies before the boundary loses nothing; the inbox still holds
+  it. (A worker that dies between the record and the inbox update can deliver
+  a message twice.)
+- **When the turn ends first.** A message the turn finished before delivering
+  is not lost. By default (`on_turn_end="next_turn"`) the session's next turn
+  delivers it at its first request, after that turn's own prompt. With
+  `on_turn_end="continue"` (exactly that string), the run takes one more step
+  for it, through every budget gate, at most once per run.
+  `AgentResponse.injections_carried` and `RunFinished.injections_carried` say
+  how many were left undelivered.
+- **Content, never control.** It changes only what the model reads. The run's
+  mode, tool offer, approvals, tool policy and budgets stay those it started
+  with. "Stop" typed here is text to the model; stopping is `cancel()`. A run
+  parked on an approval is `not-running`: the decision API is the only way
+  past an approval, never chat.
+- **A host API, never a tool.** No tool, subagent or model output can reach
+  it.
+- **The outcome.** `queued`. `not-running`: this session's run (its current
+  one or one of its last 20), but ended, cancelled or parked on an approval.
+  `refused`: the id is not one of this session's runs, or the message is not
+  plain text within the cap (attachments, attributes, provider options, any
+  other key, invalid UTF-8 such as a lone surrogate, blank, or over
+  `max_bytes` UTF-8 bytes, default 16384, hard maximum 65536). Blank means
+  only ASCII whitespace, NBSP, the zero-width space and joiners, the word
+  joiner and the BOM: an explicit set, so U+3000 is text. `full`: the inbox
+  already holds `max_pending` messages (default 5, hard maximum 20).
+  `unsupported`: the stores' lock does not reach every process they are
+  shared with, as for `cancel()`.
+- **Event.** `RunInputInjected` (`run.input_injected`) with the `step` it
+  followed, once per message delivered, never with its text.
+- **Structured turns** do not deliver mid-turn. What a structured turn leaves
+  in the inbox, the next `send()` turn delivers.
+
+**Who may inject is your decision**, as for `cancel()`: the principal that may
+prompt this session. Authorize before calling.
+
+## Skills that bring tools
+
+Pass a `SkillRegistry` to the runtime to wire the skills a mode names, as the
+PHP reference does: each skill's `SKILL.md` is appended to the system prompt,
+and the `skill_read` tool (limited to the mode's skills) is offered to a
+legacy-namespace session whose mode names skills, or to a named agent whose
+mode lists `skill_read`. It goes through the same offer pipeline as every
+other tool, the caller's narrowing included.
+
+```python
+runtime = AgentRuntime(..., skills=SkillRegistry("/path/to/skills"))
+```
+
+A skill can declare tools in its `SKILL.md` front matter:
+
+```markdown
+---
+name: travel
+tools: [booking]
+---
+```
+
+(or a block list: `tools:` then `  - booking` lines). A declaration is NEVER a
+grant.
+
+- The run resolves its whole offer once, at start, through the one pipeline
+  every tool goes through: the mode's ceiling, the caller's narrowing,
+  authorisation, the stored offer of a step being resumed, the plan tools. The
+  tools its mode's skills declare are then **held back** from the first
+  request.
+- A successful `skill_read` of a skill inside the run brings that skill's
+  held-back tools into the next request, and `ToolsActivated`
+  (`tools.activated`, with `skill` and `names`) is emitted. A read that
+  failed, was not approved, named a skill outside the mode, or was made
+  outside the run's own tools activates nothing.
+- **Only names the pipeline produced can be held back, so only those can ever
+  be activated.** A skill declaring a tool the run was not authorised for,
+  outside the mode or narrowed away by the caller, never brings it in. A
+  declared name must be EXACTLY a tool name (letters, digits, `_ . : -`, at
+  most 128); a padded or look-alike name is dropped, never normalised. A
+  held-back tool the model calls before it is activated was never offered,
+  and never runs.
+- An activated gated tool stays gated, and the tool policy applies to it
+  unchanged. The offer stored beside a pending approval is the step's,
+  activations included, so a resume offers exactly what was offered when it
+  asked.
+- The mode never changes mid-turn. A changed tool list rebuilds the
+  provider's prompt cache.
+- `effective_tools()` lists the whole resolved offer, nothing held.
+
 ## Agent plans
 
 An agent can propose a plan: a goal and an ordered list of steps. A person

@@ -4,6 +4,33 @@
 
 ### Added
 
+- A person's message at the next step (G-391.4): `runtime.inject(session,
+  run_id, message)` and `session.inject(run_id, message)` return an
+  `InjectOutcome` (`queued`, `not-running`, `refused`, `full`,
+  `unsupported`). The message is queued in the session's durable inbox under
+  the cancel lock, recorded in the thread as the person's `user` row (never
+  harness-written, with `injected: {origin, injected_at, after_step}`) at the
+  run's next step boundary, after the step's tool results, and only then sent.
+  A message the turn ends before delivering opens the next turn, or, with
+  `injection={"on_turn_end": "continue"}`, the run takes one more step for it,
+  once. `AgentResponse.injections_carried`, `RunFinished.injections_carried`
+  and the `run.input_injected` event (no text). Plain text only (a string or
+  `{"type": "user", "content": ...}`), at most 16384 UTF-8 bytes by default
+  (`injection.max_bytes`, hard maximum 65536), not blank by an explicit
+  codepoint set; at most 5 pending (`injection.max_pending`, hard maximum 20).
+  A run parked on an approval is `not-running`. Structured turns do not
+  deliver mid-turn. Pinned by the `harness-step-input` corpus.
+- Skills that bring tools (G-391.4): `AgentRuntime(skills=SkillRegistry(...))`
+  wires the skills a mode names, as the reference does (each `SKILL.md` in the
+  system prompt, `skill_read` offered through the same pipeline as every other
+  tool, limited to the mode's skills). A skill's `tools:` front matter
+  declares tools; those already in the run's resolved offer are held back
+  until a `skill_read` of the skill succeeds inside the run, then offered from
+  the next step, with `tools.activated`. A declaration is never a grant: a
+  name outside the resolved offer, padded or look-alike is never activated.
+  The offer stored beside a pending approval includes the activations.
+  `SkillRegistry.declared_tools()`, `SkillRegistry.parse_declared_tools()`,
+  `SkillRegistry.reader_tool()`.
 - A durable, cross-process cancel (G-285): `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
   `not-running`, `no-turn`, `unsupported`, `refused`). The flag is written to
