@@ -1930,9 +1930,7 @@ class AgentRuntime:
         nothing."""
         found: list[bool] = []
 
-        def check(
-            rows: list[dict[str, Any]], positions: list[int]
-        ) -> list[dict[str, Any]] | None:
+        def check(rows: list[dict[str, Any]], positions: list[int]) -> list[dict[str, Any]] | None:
             at = _at_position(rows, positions, position)
             index = next(i for i, c in enumerate(calls) if c is call)
             found.append(
@@ -2104,13 +2102,6 @@ class AgentRuntime:
         ) -> list[HarnessTool]:
 
             calls, results, decisions, approval_ids, scope, ambiguous, repeated, indexes = work
-            # Whether the harness wrote this step: then it ran each ungated
-            # call itself, in the same turn, so one with neither a started
-            # row nor an outcome never started (G-387 round 17). A host's
-            # step's such call may have run (the host runs them): it is
-            # answered interrupted, the reference's rule.
-            own_at = _at_position(stored, [entry.position for entry in entries], position)
-            harness_step = own_at is not None and entries[own_at].written_by_harness
             # A step a row in the thread already superseded, never answered
             # for it (a thread the 0.5.x line wrote): each call with no
             # result gets its one replaced-step denial (G-387 round 13).
@@ -2223,9 +2214,7 @@ class AgentRuntime:
                 at = _at_position(rows, positions, position)
                 every = [*results, *(entry for _, entry in resolved)]
                 if at is not None:
-                    every.extend(
-                        _never_started(rows, at, {index for index, _ in resolved}, harness_step)
-                    )
+                    every.extend(_never_started(rows, at, {index for index, _ in resolved}))
                 entries = new_results(rows, at, every) if at is not None else every
                 row = tool_result_row(entries, list(decisions.values()))
                 if superseded:
@@ -2566,16 +2555,21 @@ def _at_position(
 
 
 def _never_started(
-    rows: Sequence[Mapping[str, Any]], at: int, answering: Collection[int], own: bool
+    rows: Sequence[Mapping[str, Any]], at: int, answering: Collection[int]
 ) -> list[dict[str, Any]]:
     """The one outcome of each call of the step at ``at`` that no request
     asks about (it needed nobody) and that has neither a started row nor an
     outcome, nor one being written now (``answering``), recorded with the
-    resolution (G-387 round 17). On a step the harness wrote (``own``) its
-    started row was never written, so it never ran:
-    :data:`NOT_STARTED_RESULT`. On a host's step the host may have run it:
-    :data:`INTERRUPTED_RESULT`, the reference's rule."""
-    text = NOT_STARTED_RESULT if own else INTERRUPTED_RESULT
+    resolution (G-387 round 17): :data:`INTERRUPTED_RESULT`, on any step.
+
+    The ABSENCE of a started row never proves a call did not run (G-387
+    round 18, A21): the published 0.5.x line wrote none for an ungated call,
+    so a call it was running when its worker died has none either, and a
+    host's step may have been run by the host. "Not run" is said only by the
+    write that knows it (:meth:`AgentRuntime._not_started`, when the started
+    write failed), never inferred here; a false "not run" would stand as the
+    call's one outcome and invite the model to run a side effect again."""
+    text = INTERRUPTED_RESULT
     calls = step_calls(rows[at])
     requested = {call for _, call in step_requests(rows, at) if call is not None}
     done = set(call_results(calls, owned_rows(rows, at))) | set(started_calls(rows, at))
