@@ -48,6 +48,7 @@ from prism_harness import (
     record_approval,
 )
 from prism_harness.events import (
+    HeldToolsCancelled,
     RunAwaitingTool,
     RunCancelled,
     RunCancelRequested,
@@ -1210,18 +1211,12 @@ def test_a_run_that_fails_after_its_step_was_held_can_be_cancelled(
     assert runtime.complete_tool(world.session, writer.capabilities[0], "late") is (
         CompleteOutcome.ALREADY_DONE
     )
+    # The F3 ruling: the HELD TOOLS are cancelled, not the run.
     after = world.session.run()
-    assert after is not None and after["status"] == "cancelled"
-    pair = [
-        HarnessEvents.to_dict(event)
-        for event in world.seen
-        if isinstance(event, (RunCancelRequested, RunCancelled))
-    ]
-    assert [(event["type"], event.get("state")) for event in pair] == [
-        ("run.cancel_requested", "ended_holding"),
-        ("run.cancelled", None),
-    ]
-    assert all(event["run_id"] == held_run for event in pair)
+    assert after is not None and after["status"] == "failed"
+    assert after["held_cancelled"] is True
+    assert _cancel_sequence(world) == ["requested:ended_holding", "held-cancelled:c1"]
+    assert runtime.cancel_awaiting_tool(world.session, held_run) is False
     assert len(client.sent) == 1
     assert world.resumes(held_run) == []
     assert world.session.pending_tools() == []
@@ -1347,22 +1342,40 @@ def test_cancelling_a_run_awaiting_its_tools_emits_the_pair() -> None:
     ]
 
 
-def test_a_run_that_completed_while_its_step_was_held_is_cancelled_as_ended_holding() -> None:
+def test_a_run_that_completed_while_its_step_was_held_keeps_completed() -> None:
     world = World()
     writer = Writer()
-    runtime = world.runtime(Script(calls(("c1", DOC)), done()), writer)
+    runtime = world.runtime(Script(calls(("c1", DOC), ("c2", DOC)), done()), writer)
     held = runtime.send(world.session, "go")
     world.session.complete_run(held.run_id, "stop")  # simulated: it ended while held
 
     assert runtime.cancel_awaiting_tool(world.session, held.run_id) is True
 
-    assert _cancel_pair(world) == [
-        ("run.cancel_requested", "ended_holding"),
-        ("run.cancelled", None),
-    ]
+    assert _cancel_sequence(world) == ["requested:ended_holding", "held-cancelled:c1,c2"]
     run = world.session.run()
-    assert run is not None and run["status"] == "cancelled"
+    assert run is not None and run["status"] == "completed"
+    assert run["held_cancelled"] is True
     assert world.results_for("c1") == ["Tool call was interrupted, it may have run"]
+    assert world.session.pending_tools() == []
+    assert runtime.cancel_awaiting_tool(world.session, held.run_id) is False
+    for capability in writer.capabilities:
+        assert runtime.complete_tool(world.session, capability, "late") is (
+            CompleteOutcome.ALREADY_DONE
+        )
+    assert _cancel_sequence(world) == ["requested:ended_holding", "held-cancelled:c1,c2"]
+
+
+def _cancel_sequence(world: World) -> list[str]:
+    out: list[str] = []
+    for event in world.seen:
+        data = HarnessEvents.to_dict(event)
+        if isinstance(event, RunCancelRequested):
+            out.append(f"requested:{data['state']}")
+        elif isinstance(event, HeldToolsCancelled):
+            out.append("held-cancelled:" + ",".join(data["tool_call_ids"]))
+        elif isinstance(event, RunCancelled):
+            out.append("cancelled")
+    return out
 
 
 @pytest.mark.parametrize("status", ["reaped", "cancelled", "running"])
