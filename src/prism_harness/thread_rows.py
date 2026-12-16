@@ -420,19 +420,36 @@ def _answer_one(still_open: dict[tuple[str, str, str], int], result: Mapping[str
 
 def _copy_key(call: object) -> tuple[str, str, str] | None:
     """A stored call's identity as a copy is judged: id, tool name and
-    canonical arguments (a JSON string decoded first); None for no id."""
+    canonical arguments; None for no id.
+
+    A JSON string that decodes to an object or a list IS that value (keyed
+    and replayed alike). Any other stored value (a string that does not
+    decode, or decodes to a scalar; a number; a boolean) is keyed by a
+    marker and its RAW value, never as ``{}``, so two different raw values
+    never share a key (coordinator ruling, round 18). No arguments (absent,
+    ``null``, an empty list) key as ``{}``."""
     if not isinstance(call, dict) or not isinstance(call.get("id"), str) or not call["id"]:
         return None
     name = call["name"] if isinstance(call.get("name"), str) else ""
-    arguments = call.get("arguments", {})
-    if isinstance(arguments, str):
+    raw = call.get("arguments")
+    arguments: object = raw
+    if isinstance(raw, str):
         try:
-            arguments = json.loads(arguments)
+            arguments = json.loads(raw)
         except ValueError:
-            arguments = {}
-    if not isinstance(arguments, (dict, list)) or arguments == []:
+            arguments = None
+        if not isinstance(arguments, (dict, list)):
+            return (call["id"], name, _RAW_ARGUMENTS + json.dumps(raw))
+    elif raw is None or raw == []:
         arguments = {}
+    elif not isinstance(raw, (dict, list)):
+        return (call["id"], name, _RAW_ARGUMENTS + json.dumps(raw))
     return (call["id"], name, _canonical(arguments))
+
+
+#: The marker a call key gives arguments that are no object or list: never a
+#: canonical JSON text (which starts with ``{`` or ``[``).
+_RAW_ARGUMENTS = "raw:"
 
 
 def _provider_items(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
