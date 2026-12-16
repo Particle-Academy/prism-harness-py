@@ -36,7 +36,7 @@ from prism_harness.plans.service import Plans
 from prism_harness.run_budgets import allowance, fail_closed, steps_used
 from prism_harness.run_starts import StartRefused, gate
 from prism_harness.run_trees import RunTrees, kept_refs, saved_refs
-from prism_harness.session import CHILD_TURN_LIVE, Session, outside_any_start
+from prism_harness.session import CHILD_TURN_LIVE, Session, outside_any_start, renew_turn_leases
 from prism_harness.structured import schema_name, schema_problems
 from prism_harness.subagents import (
     MAX_DEPTH,
@@ -677,7 +677,11 @@ class AgentRuntime:
         # inside one (a hook or a host callback sending on a session): every
         # reader in it keeps the provisional rule until its own start, if it
         # is one, commits (G-387 round 11).
-        with outside_any_start():
+        # The turn's RUN LEASE (G-387 round 18, A10), taken before anything
+        # is written: another run on the session still live refuses it
+        # ``run_live``, and every row this turn writes as its own is fenced by
+        # it (G-414).
+        with outside_any_start(), session.run_lease(self.lock_ttl(session), prompt != ""):
             return self._run_turn(session, prompt, tool_names, context, additional_content, schema)
 
     def _run_turn(
@@ -1572,6 +1576,7 @@ class AgentRuntime:
                 ):
                     raise HarnessError.parked_elsewhere()
 
+            renew_turn_leases(run_id)  # before each model step (A10)
             request = LlmRequest(
                 system_prompt=mode.system_prompt if system_prompt is None else system_prompt,
                 messages=placed_view(rows),
@@ -2415,6 +2420,7 @@ class AgentRuntime:
             )
 
         try:
+            renew_turn_leases()  # before each tool (A10)
             result = tool.handle(dict(call.arguments))
             # Written down inside the same guard: a result that cannot be
             # recorded is the tool's failure too. Escaping here would leave

@@ -241,6 +241,19 @@ def lease_world(second: str) -> dict[str, Any]:
     reviewer measures."""
     clock = [0.0]
     locks = LeaseLocks(clock)
+    # The run lease (A10) is judged by the same moved clock: the first
+    # worker's lease LAPSES when the lock driver's does.
+    import prism_harness.session as session_module
+
+    real_now = session_module.lease_now
+    session_module.lease_now = lambda: int(clock[0])
+    try:
+        return _lease_world(second, clock, locks)
+    finally:
+        session_module.lease_now = real_now
+
+
+def _lease_world(second: str, clock: list[float], locks: LeaseLocks) -> dict[str, Any]:
     directory = tempfile.mkdtemp(prefix="prism-harness-lease-")
 
     def worker_session() -> Session:
@@ -276,7 +289,16 @@ def lease_world(second: str) -> dict[str, Any]:
         except HarnessError as error:
             errors.append(f"second:{error.code}")
 
-    first_echo = Echo(second_worker)
+    def elsewhere() -> None:
+        # Another worker: its own OS thread, so its own context (the first
+        # turn's run lease is never its own).
+        import threading
+
+        worker = threading.Thread(target=second_worker)
+        worker.start()
+        worker.join(60)
+
+    first_echo = Echo(elsewhere)
     first = worker_session()
     runtime = AgentRuntime(
         client=once([LlmToolCall("p", "echo", {"value": "P"})], requests),
@@ -326,15 +348,24 @@ def lease_world(second: str) -> dict[str, Any]:
 
 @pytest.mark.parametrize("second", ["resume", "prompt"])
 def test_a_second_worker_never_stores_interrupted_for_a_call_still_running(second: str) -> None:
-    """0.5.x #95's scenario on main: the call runs ONCE, its real result is its
-    ONE stored outcome (no stored "interrupted"), and every request sent is
-    valid."""
+    """0.5.x #95's scenario on main: the call runs ONCE, "interrupted" is
+    never STORED, and every request sent is valid. A second worker's resume
+    finds the call started and writes nothing, so it hands the lease back
+    untouched and the first run's real result is the call's one stored
+    outcome. A second worker's new message writes its turn, holding the run
+    lease the first one let lapse (round 18, A10), so the first run's result
+    write is fenced off: the call's one outcome is its started row, replayed
+    "interrupted" (before the round, the late result was stored)."""
     measured = lease_world(second)
 
     assert measured["runs"] == 1
-    assert measured["outcomes"] == ["echo:P"]
     assert INTERRUPTED not in measured["outcomes"]
     assert measured["sent"] == []
+    if second == "resume":
+        assert measured["outcomes"] == ["echo:P"]
+    else:
+        assert measured["outcomes"] == []
+        assert measured["replayed_interrupted"] is True
 
 
 # -- A3 (round 18): readers and what is sent use ONE assignment ---------------------
@@ -494,19 +525,22 @@ def test_a_run_whose_session_lease_lapsed_writes_nothing_of_its_turn(second: str
 
     assert measured["runs"] == 1
     assert measured["sent"] == []
-    if second == "host_lock":
-        # Another holder took the session lock while the call ran.
-        assert measured["errors"] == ["first:session_lock_lost"]
-        assert measured["outcomes"] == []
-        assert measured["first_turn_recorded"] is False
-        assert measured["replayed_interrupted"] is True
-    else:
-        # No other worker took the lease (a resume finds the call started and
-        # waits on nothing; a new message never takes the session lock): the
-        # run keeps it, and its result is the call's one outcome.
+    if second == "resume":
+        # The second worker's resume found the call started and wrote
+        # nothing: it handed the lease back as it found it, and the run kept
+        # it; its result is the call's one outcome.
         assert measured["errors"] == []
         assert measured["outcomes"] == ["echo:P"]
         assert measured["first_turn_recorded"] is True
+        return
+    # Another holder took the session's lease after it lapsed while the call
+    # ran: a host under the session lock, or (round 18, A10: every turn takes
+    # the run lease) a second worker's new message, which wrote its turn.
+    assert measured["errors"] == ["first:session_lock_lost"]
+    assert measured["outcomes"] == []
+    if second != "prompt":  # there the second worker's own answer is recorded
+        assert measured["first_turn_recorded"] is False
+    assert measured["replayed_interrupted"] is True
 
 
 def test_the_lease_lost_text_is_the_reference_text() -> None:

@@ -24,6 +24,9 @@ class ErrorCode(str, Enum):
     #: The run no longer owns its session (G-387 round 18 / G-391.5): its
     #: lease lapsed and another worker, or the run reaper, took the session.
     SESSION_LOCK_LOST = "session_lock_lost"
+    #: Another run on the session is still live: it holds an unexpired run
+    #: lease (G-387 round 18, A10). Nothing was written.
+    RUN_LIVE = "run_live"
     #: A store that reports itself volatile was configured for durable state.
     UNSAFE_STATE_CONFIGURATION = "unsafe_state_configuration"
     #: A store slot names a driver nothing is registered under.
@@ -140,6 +143,16 @@ class HarnessError(Exception):
         return cls(
             ErrorCode.SESSION_LOCK_LOST,
             "session_lock_lost: the harness run no longer owns the session lock.",
+        )
+
+    @classmethod
+    def run_live(cls) -> HarnessError:
+        """A turn that would act on a session while another run on it is
+        still live (its run lease unexpired) is refused, having written
+        nothing (G-387 round 18, A10)."""
+        return cls(
+            ErrorCode.RUN_LIVE,
+            "run_live: another run on this session is still running.",
         )
 
     @classmethod

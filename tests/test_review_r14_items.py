@@ -137,6 +137,8 @@ def test_a_parked_structured_response_carries_no_raw_steps() -> None:
         "pending_approvals",
         "stopped_because",
         "stopped_code",
+        # G-387 round 18 (A20): a flag, the reference's decidedAwaitingResume.
+        "decided_awaiting_resume",
         "structured",
     }
     session = a_session()
