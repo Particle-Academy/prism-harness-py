@@ -387,3 +387,37 @@ def test_a_host_step_asking_the_same_call_again_after_its_answer_is_a_step_run_o
 
     thread.record([ask("apr_g2")])
     assert pending_approval_ids(session.thread().rows()) == []
+
+
+@pytest.mark.parametrize(
+    ("earlier", "later", "copy"),
+    [
+        ("not json", "also not json", False),
+        ("not json", "not json", True),
+        (5, "5", False),
+        (True, 1, False),
+        ('{"n": 1}', {"n": 1}, True),
+        ("[1]", [1], True),
+        (None, {}, True),
+    ],
+)
+def test_a_call_key_never_gives_two_different_raw_arguments_one_key(
+    earlier: object, later: object, copy: bool
+) -> None:
+    """Coordinator ruling (round 18): a stored string that decodes to an
+    object or a list IS that value; anything else is keyed by its RAW value
+    behind a marker, never as {}, so a host call whose arguments differ is
+    never read as a copy. Read through the readers' own pass: the earlier
+    host call is still open, so an exact copy is dropped."""
+    from prism_harness.thread_rows import without_copied_calls
+
+    def step(arguments: object, approval: str) -> dict[str, Any]:
+        return {
+            "type": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "h1", "name": "shout", "arguments": arguments}],
+            "tool_approval_requests": [{"approval_id": approval, "tool_call_id": "h1"}],
+        }
+
+    rows = without_copied_calls([step(earlier, "apr_1"), step(later, "apr_2")])
+    assert (rows[1]["tool_calls"] == []) is copy
