@@ -603,6 +603,71 @@ one whose arguments it matches exactly.
 `runtime.decide(session, approval_id, approved, reason=None)` records the same
 decision and also lets an agent plan read it before the run resumes.
 
+## Cancelling a run
+
+A run executing in one process can be stopped from another: a web request
+stopping a run in a queue worker.
+
+```python
+from prism_harness import CancelOutcome
+
+# In the web request, after YOUR authorization check:
+outcome = runtime.cancel(session, run_id)
+# CancelOutcome.OK, NOT_RUNNING, NO_TURN, UNSUPPORTED or REFUSED
+# ("ok", "not-running", "no-turn", "unsupported", "refused")
+```
+
+`runtime.cancel()` is `session.cancel(run_id, events)` with the runtime's own
+events; `session.cancel(run_id)` alone cancels the same way and announces
+nothing.
+
+- **The flag is durable.** `cancel()` writes it to the session's durable
+  store, so the process running the run reads it at its next check. Nothing in
+  memory is shared.
+- **Where it is checked.** Before every model step and immediately before
+  every tool call. A tool call that is already running is **not
+  interrupted**: it finishes, its result is recorded, and the next tool or
+  step is refused with `Not run: the run was cancelled.` The run then ends
+  `cancelled`, and `send()` and `send_structured()` raise `HarnessError` with
+  code `run_cancelled`. A cancel that lands during the run's last model call
+  still ends the run `cancelled`; the answer that call produced is kept in the
+  thread.
+- **Events.** `RunCancelRequested` (`run.cancel_requested`) is emitted the
+  moment the flag is written, in the process that wrote it. `RunCancelled`
+  (`run.cancelled`) is emitted when the run stops, instead of `RunFinished` or
+  `RunFailed`. Both carry the run's `run_id`, `parent_run_id`, `root_run_id`
+  and `harness_agent`.
+- **A run parked on an approval** is cancelled at once. Its approvals read
+  `session.approval_status(approval_id) == "cancelled"`, never `pending`, and
+  `record_approval()` and `runtime.decide()` raise `approval_not_pending` for
+  them. A cancelled run never resumes: an empty-prompt turn that would
+  continue it raises `run_cancelled`. A run whose approvals a person already
+  decided, but that no resume has acted on yet, is still parked, and is
+  cancelled the same way: the approved call never runs, and its approval reads
+  `cancelled`, because it never ran.
+- **The whole tree stops.** Cancelling a run stops the run tree it began in:
+  its subagents' child runs, and the runs of that tree in other sessions. A
+  subagent child parked on an approval, in its own session, is cancelled with
+  the tree: its approvals read `cancelled` and cannot be decided, and no later
+  turn on the child continues that tree. A plan whose step turn was
+  cancelled, or whose step is held on an approval of a cancelled run, is
+  blocked with `run_cancelled`, and `resume()` continues it with a new run.
+- **The outcome.** `ok`: the flag is set (a repeat cancel of a run still
+  running is `ok` again, and announces nothing). `not-running`: one of this
+  session's runs (its current one or one of its last 20) that has already
+  ended, or a parked run already cancelled; nothing changed. `no-turn`: the
+  session has no run. `unsupported`: the stores' lock does not reach every
+  process they are shared with (a process-local lock over a shared store), so
+  a cancel could not be serialised with the run's end. `refused`: the id is
+  not one of this session's runs, whether malformed, padded, upper-cased, made
+  up or another session's. Nothing in a thread row or a tool result can make
+  an id this session's, or set the flag: only `cancel()` writes it.
+
+**Who may cancel is your decision.** The session is scoped to a participant,
+so nobody can cancel another participant's run through it, but whether this
+user may stop THIS run is a question only your application can answer.
+Authorize before calling, as for `record_approval()`.
+
 ## Agent plans
 
 An agent can propose a plan: a goal and an ordered list of steps. A person

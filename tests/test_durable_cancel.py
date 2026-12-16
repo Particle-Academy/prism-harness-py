@@ -800,13 +800,15 @@ def test_an_empty_prompt_after_a_cancelled_run_is_refused_before_it_begins(
     assert world.ran == {"search": 1, "weather": 0}
 
 
+@pytest.mark.parametrize("host", [False, True])
 def test_a_cancel_of_the_resumed_run_landing_as_the_resume_begins_stops_it_at_its_first_step(
-    worlds: Callable[..., World],
+    worlds: Callable[..., World], host: bool
 ) -> None:
     # Ruling 1, second half: the run an empty-prompt turn resumes is watched
     # beside the new run's own id. The cancel lands after the resume's own
     # check, just before its run begins: the approved call never runs and no
-    # provider call is made.
+    # provider call is made. Under a host context the resume is in the host's
+    # tree, so only that watch (not the parked run's tree mark) can stop it.
     world = worlds()
     world.worker().using_mode("guarded")
     world.calls(("search", {"query": "tigers"}), ("weather", {"city": "Detroit"}))
@@ -818,7 +820,13 @@ def test_a_cancel_of_the_resumed_run_landing_as_the_resume_begins_stops_it_at_it
     requests = world.requests
     world.text("Never asked for.")
 
-    resumed = world.turn("send", "")
+    resumed: HarnessError | None = None
+    try:
+        world.worker_runtime.send(
+            world.worker(), "", context=RunContext.root("host", RunBudget(10)) if host else None
+        )
+    except HarnessError as error:
+        resumed = error
 
     assert outcome == ["ok"]
     assert resumed is not None and resumed.code == "run_cancelled"
