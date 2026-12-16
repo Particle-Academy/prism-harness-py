@@ -1779,18 +1779,30 @@ class AgentRuntime:
                     # The continuation: the mode's constant text, the
                     # harness's own row (never the person's words). The next
                     # step goes through the loop's normal gates.
-                    _record_in_run(
-                        thread,
-                        [
-                            {
-                                "type": "user",
-                                "content": mode.continuation_text,
-                                blank_turns.ROW_ORIGIN: "harness",
-                                blank_turns.ROW_REASON: blank_turns.REASON,
-                            }
-                        ],
-                        run_id,
-                    )
+                    #
+                    # GUARDED: written only while the blank step is still the
+                    # thread's last row, in one write with that check. A row
+                    # another writer recorded since (a host, a listener)
+                    # might be a step it parked, and a user row written
+                    # after it would supersede it, denying its calls. Then
+                    # nothing is written and the loop's pre-step gates
+                    # decide (a parked step there stops the run).
+                    continuation = {
+                        "type": "user",
+                        "content": mode.continuation_text,
+                        blank_turns.ROW_ORIGIN: "harness",
+                        blank_turns.ROW_REASON: blank_turns.REASON,
+                    }
+
+                    def still_last(
+                        _rows: list[dict[str, Any]],
+                        positions: list[int],
+                        at: int = step_position,
+                        row: dict[str, Any] = continuation,
+                    ) -> list[dict[str, Any]] | None:
+                        return [row] if positions and positions[-1] == at else None
+
+                    _record_in_run(thread, [], run_id, still_last)
                     continue
                 # Out of continuations, or of steps: the run ends EMPTY,
                 # visibly, never as a clean stop.
