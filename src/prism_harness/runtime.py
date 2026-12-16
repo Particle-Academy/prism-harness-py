@@ -60,6 +60,7 @@ from prism_harness.thread_rows import (
     answering_step,
     approval_run_steps,
     approval_tool_scope,
+    as_stored_call,
     assistant_row,
     binds,
     call_results,
@@ -1659,6 +1660,13 @@ class AgentRuntime:
             )
 
             row = assistant_row(response.text, calls, metadata, requests)
+            # Unusable arguments are STORED as the marker, flagged (G-387
+            # round 18, thr-0055; core's record): the model's text is never
+            # kept, and the record never reads back as a call that can run.
+            row["tool_calls"] = [
+                as_stored_call(stored) if usable_arguments(call.arguments) is None else stored
+                for stored, call in zip(row["tool_calls"], response.tool_calls, strict=True)
+            ]
             if requests:
                 row["harness_tool_names"] = [tool.name for tool in offered]
                 # The steps this run has used, children included, and what

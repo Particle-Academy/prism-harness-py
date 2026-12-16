@@ -229,24 +229,38 @@ def placed_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 
 #: Set while :func:`placed_rows` / :func:`placed_view` build what a reader
-#: and a request are shown: a call with unusable arguments is carried as
-#: stored and flagged (:func:`_as_stored`). Every other reader keeps reading
+#: and a request are shown: a call with unusable arguments is shown as
+#: stored (:func:`as_stored_call`). Every other reader keeps reading
 #: such a call as ``{}`` (and refuses to run it).
 _PLACING: ContextVar[bool] = ContextVar("_PLACING", default=False)
 
 
-def _as_stored(sent: dict[str, Any], stored: Mapping[str, Any]) -> dict[str, Any]:
-    """``sent`` (a call as built from its stored row) with UNUSABLE stored
-    arguments carried VERBATIM, as the row stores them, and flagged
-    ``arguments_malformed`` (G-387 round 18, thr-0055; the reference's key
-    order). The harness never rewrites them to ``{}``: a client must not
+#: How unusable arguments are STORED and shown (G-387 round 18, thr-0055;
+#: the reference core's ``ToolCall::UNUSABLE_ARGUMENTS_RECORD``, spelled the
+#: same): a text no JSON reader accepts, repaired or not, beside
+#: ``arguments_malformed: true``. The model's own text is never kept, and the
+#: record fails closed if it is ever read back into a call.
+UNUSABLE_ARGUMENTS_RECORD = "]"
+
+
+def malformed_arguments(call: Mapping[str, Any]) -> bool:
+    """Whether a stored call's arguments are unusable: flagged
+    ``arguments_malformed`` (whatever arguments it carries, as core reads
+    such a record), or not readable as a map of named values."""
+    return (
+        call.get("arguments_malformed") is True or usable_arguments(call.get("arguments")) is None
+    )
+
+
+def as_stored_call(call: dict[str, Any]) -> dict[str, Any]:
+    """``call`` (an ``assistant_row`` call whose arguments are unusable) as
+    it is stored and shown: :data:`UNUSABLE_ARGUMENTS_RECORD` and
+    ``arguments_malformed``, in the reference's key order. A client must not
     send such a call as it is."""
-    if usable_arguments(stored.get("arguments")) is not None:
-        return sent
     shown: dict[str, Any] = {}
-    for key, value in sent.items():
+    for key, value in call.items():
         if key == "arguments":
-            shown["arguments"] = stored.get("arguments")
+            shown["arguments"] = UNUSABLE_ARGUMENTS_RECORD
             shown["arguments_malformed"] = True
         elif key != "arguments_malformed":
             shown[key] = value
@@ -1826,11 +1840,7 @@ def unusable_stored_calls(rows: Sequence[Mapping[str, Any]]) -> set[str]:
     """
     for row in reversed(rows):
         if is_tool_step(row):
-            return {
-                _text(call.get("id"))
-                for call in step_calls(row)
-                if usable_arguments(call.get("arguments")) is None
-            }
+            return {_text(call.get("id")) for call in step_calls(row) if malformed_arguments(call)}
     return set()
 
 
@@ -2424,7 +2434,7 @@ def _normalise(row: Mapping[str, Any], view: list[dict[str, Any]]) -> dict[str, 
         )
         if _PLACING.get():
             step["tool_calls"] = [
-                _as_stored(sent, stored)
+                as_stored_call(sent) if malformed_arguments(stored) else sent
                 for sent, stored in zip(step["tool_calls"], step_calls(row), strict=True)
             ]
         return step
