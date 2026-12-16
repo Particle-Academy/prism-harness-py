@@ -3017,8 +3017,8 @@ class AgentRuntime:
         """The turn continues as exactly an empty-prompt send, unless the
         held step asks a person, the run is a subagent child's (its parent
         decides), or the session's run is no longer that run awaiting tools."""
-        facts = settled.get("resume")
-        if settled.get("asks") or settled.get("child") or not isinstance(facts, Mapping):
+        facts = _resume_facts_of(settled.get("resume"))
+        if settled.get("asks") or settled.get("child") or facts is None:
             return
         session._cached_state = None
         current = session.run()
@@ -3129,6 +3129,25 @@ _Unresolved = tuple[
 ]
 
 
+def _resume_facts_of(value: object) -> dict[str, Any] | None:
+    """The stored resume facts, only in the exact shape the harness writes:
+    an offer of tool names, a whole non-negative steps-used count and the
+    agent's spend (or None). Anything else: no automatic resume (F1)."""
+    if not isinstance(value, Mapping) or set(value) != {"offer", "steps_used", "agent_spend"}:
+        return None
+    offer, used, spend = value["offer"], value["steps_used"], value["agent_spend"]
+    if (
+        not isinstance(offer, list)
+        or not all(isinstance(name, str) for name in offer)
+        or isinstance(used, bool)
+        or not isinstance(used, int)
+        or used < 0
+        or (spend is not None and not isinstance(spend, Mapping))
+    ):
+        return None
+    return {"offer": list(offer), "steps_used": used, "agent_spend": spend}
+
+
 def _minted() -> tuple[str, list[str], str]:
     """A fresh call nonce, the capability in a clearable list, and its hash."""
     nonce, capability, hashed = mint()
@@ -3137,12 +3156,17 @@ def _minted() -> tuple[str, list[str], str]:
 
 def _stripped_stop(stop: BaseException) -> BaseException:
     """``stop``'s class, with nothing ``start`` could have put in it: no
-    arguments, no traceback, no cause or context (F2)."""
-    try:
-        bare = type(stop)()
-    except Exception:  # noqa: BLE001 - a class that needs arguments
-        bare = stop
-        bare.args = ()
+    message, no traceback, no cause or context (F2). A ``SystemExit`` keeps a
+    numeric exit code, so the process exits as the host asked."""
+    bare: BaseException
+    if isinstance(stop, SystemExit) and (stop.code is None or isinstance(stop.code, int)):
+        bare = SystemExit(stop.code)
+    else:
+        try:
+            bare = type(stop)()
+        except Exception:  # noqa: BLE001 - a class that needs arguments
+            bare = stop
+            bare.args = ()
     bare.__traceback__ = None
     bare.__cause__ = None
     bare.__context__ = None
