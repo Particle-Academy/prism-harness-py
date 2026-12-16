@@ -71,7 +71,7 @@ def run_case(case: dict[str, Any]) -> dict[str, Any]:
 
 def test_corpus_is_the_media_bound_suite() -> None:
     assert CORPUS["suite"] == "harness-media-bound"
-    assert len(CASES) == 52
+    assert len(CASES) == 56
     assert MAX_TOKENS == 9007199254740991
     assert DEFAULT_COUNT_MARGIN == 0.25
 

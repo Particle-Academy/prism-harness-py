@@ -231,11 +231,12 @@ def _positive_units(value: object) -> int | None:
 
 
 def _count(value: object) -> int | None:
+    """A count for a request holding a part is never zero: zero is a broken counter."""
     if isinstance(value, float):
-        if math.isfinite(value) and value.is_integer() and 0 <= value <= MAX_TOKENS:
+        if math.isfinite(value) and value.is_integer() and 1 <= value <= MAX_TOKENS:
             return int(value)
         return None
-    if _is_int(value) and 0 <= value <= MAX_TOKENS:
+    if _is_int(value) and 1 <= value <= MAX_TOKENS:
         return value
     return None
 
