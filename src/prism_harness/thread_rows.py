@@ -340,12 +340,14 @@ def _own_provider_content(row: Mapping[str, Any]) -> dict[str, Any]:
       thinking keys go, and every call is sent with no reasoning id or
       summary;
     - ``output_items`` stay only when no item answers a call, the
-      ``function_call`` items are the row's calls (id and name, as a
-      multiset), and the message items' ``output_text`` is the row's text;
+      tool-shaped items (every ``*_call`` type) are the row's calls (id and
+      name, as a multiset), and the message items' ``output_text`` is the
+      row's text;
     - ``content_blocks`` stay only when no block answers a call, the
-      ``tool_use`` blocks of the model that served it (after the last
-      ``fallback`` block) are the row's calls, and the text blocks are the
-      row's text."""
+      tool-shaped blocks (every ``*tool_use`` type) of the model that served
+      it (after the last ``fallback`` block) are the row's calls, and the
+      text blocks are the row's text. An unknown tool-shaped item fails the
+      match closed (coordinator ruling, round 18)."""
     sent = dict(row)
     extra = row.get("additional_content")
     content: dict[str, Any] = dict(extra) if isinstance(extra, dict) else {}
@@ -383,7 +385,9 @@ def _output_items_own(items: list[Any], calls: list[tuple[str, str]], text: str)
     for item in items:
         if not isinstance(item, dict) or item.get("type") == "function_call_output":
             return False
-        if item.get("type") == "function_call":
+        if str(item.get("type", "")).endswith("_call"):
+            # Every tool-shaped item counts (a custom or server tool call
+            # too): one that is not the row's call fails the match closed.
             tools.append((_scalar(item.get("id")), _scalar(item.get("name"))))
         if item.get("type") == "message":
             texts.append(
@@ -409,7 +413,7 @@ def _content_blocks_own(blocks: list[Any], calls: list[tuple[str, str]], text: s
     tools = sorted(
         (_scalar(block.get("id")), _scalar(block.get("name")))
         for block in blocks[fallback + 1 :]
-        if block.get("type") == "tool_use"
+        if str(block.get("type", "")).endswith("tool_use")
     )
     return tools == calls and texts == text
 
