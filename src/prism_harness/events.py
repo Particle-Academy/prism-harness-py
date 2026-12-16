@@ -19,6 +19,7 @@ __all__ = [
     "ToolApproved",
     "ToolAutoAllowed",
     "ToolDenied",
+    "ToolsActivated",
 ]
 
 
@@ -171,6 +172,24 @@ class PlanBudgetExhausted:
     harness_agent: str | None = None
 
 
+@dataclass(frozen=True)
+class ToolsActivated:
+    """A skill a run read brought tools into its offer (G-391.4).
+
+    Only tools the run was already authorised to offer when it began: a
+    declaration is never a grant. NAMES only, in declared order.
+    """
+
+    type: str = field(default="tools.activated", init=False)
+    session_key: str = ""
+    run_id: str = ""
+    skill: str = ""
+    names: tuple[str, ...] = ()
+    parent_run_id: str | None = None
+    root_run_id: str = ""
+    harness_agent: str | None = None
+
+
 HarnessEvent = (
     RunStarted
     | RunFinished
@@ -182,6 +201,7 @@ HarnessEvent = (
     | ToolApprovalExpired
     | PlanUpdated
     | PlanBudgetExhausted
+    | ToolsActivated
 )
 HarnessListener = Callable[[HarnessEvent], None]
 

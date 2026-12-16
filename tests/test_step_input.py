@@ -77,12 +77,14 @@ class World:
         }
         config: dict[str, Any] = {"default": "chat", "modes": modes}
         if agent is not None:
-            config["agents"] = {agent: {"default": "chat", "modes": modes}}
+            config["agents"] = {agent: {"default": "chat", "owner": "host", "modes": modes}}
         self.modes = ModeRegistry(config)
         self.ran = dict.fromkeys(TOOLS, 0)
         self.registry = ToolRegistry()
         for name in TOOLS:
-            self.registry.for_agent(agent).register(NamedTool(name, self.ran))
+            self.registry.for_agent(agent).register(
+                NamedTool(name, self.ran), None if agent is None else "host"
+            )
         self.script: list[LlmResponse] = []
         self.requests: list[LlmRequest] = []
         self.events: list[HarnessEvent] = []
@@ -366,4 +368,3 @@ def test_effective_tools_lists_the_whole_offer_with_nothing_held(tmp_path: Path)
     world = World(skills=["research"])
     names = [entry["name"] for entry in world.runtime().effective_tools(world.session())]
     assert names == ["search", "weather", "skill_read"]
-

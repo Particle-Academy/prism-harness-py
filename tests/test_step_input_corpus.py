@@ -58,10 +58,10 @@ def test_a_lone_surrogate_is_not_valid_utf8_and_is_refused() -> None:
 
 def test_blank_is_the_explicit_set_never_the_languages_own_whitespace() -> None:
     # str.isspace() calls U+3000, U+2028 and U+0085 whitespace; the set does not.
-    for text in ("　", " ", "\u0085", " "):
+    for text in ("\u3000", "\u2028", "\u0085", "\u1680"):
         assert not is_blank(text)
         assert text_of(text, DEFAULT_MAX_BYTES) == text
-    assert is_blank("​﻿  \t")
+    assert is_blank("\u200b\ufeff\u00a0 \t")
 
 
 def test_only_a_plain_user_message_is_accepted() -> None:

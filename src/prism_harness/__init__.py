@@ -22,6 +22,7 @@ from prism_harness.events import (
     ToolApproved,
     ToolAutoAllowed,
     ToolDenied,
+    ToolsActivated,
 )
 from prism_harness.harness import AgentHarness, AgentHarnessConfig, PendingSession, PrismHarness
 from prism_harness.modes import AgentMode, ModeRegistry
@@ -212,6 +213,7 @@ __all__ = [
     "ToolProvider",
     "ToolRegistry",
     "ToolTier",
+    "ToolsActivated",
     "admit_attachments",
     "args_digest",
     "assistant_row",

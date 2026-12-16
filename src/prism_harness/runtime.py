@@ -27,6 +27,7 @@ from prism_harness.events import (
     ToolApproved,
     ToolAutoAllowed,
     ToolDenied,
+    ToolsActivated,
 )
 from prism_harness.failures import class_label, failure_of, harness_code
 from prism_harness.modes import AgentMode, ModeRegistry
@@ -37,6 +38,7 @@ from prism_harness.run_budgets import allowance, fail_closed, steps_used
 from prism_harness.run_starts import StartRefused, gate
 from prism_harness.run_trees import RunTrees, kept_refs, saved_refs
 from prism_harness.session import CHILD_TURN_LIVE, Session, outside_any_start
+from prism_harness.skills import SkillReader, SkillRegistry, skill_reads_to
 from prism_harness.structured import schema_name, schema_problems
 from prism_harness.subagents import (
     MAX_DEPTH,
@@ -91,6 +93,7 @@ from prism_harness.thread_rows import (
     unusable_stored_calls,
 )
 from prism_harness.tool_arguments import usable_arguments
+from prism_harness.tool_offer import ToolOffer
 from prism_harness.tool_policy import ToolPolicy, args_digest, tool_declaration
 from prism_harness.tools import HarnessTool, ToolAuthorizer, ToolRegistry
 
@@ -327,7 +330,10 @@ class AgentRuntime:
         allow_legacy_tool_list_widening: bool = False,
         tool_policy: ToolPolicy | None = None,
         plans: Plans | Mapping[str, Any] | None = None,
+        skills: SkillRegistry | None = None,
     ) -> None:
+        if skills is not None and not isinstance(skills, SkillRegistry):
+            raise TypeError("skills must be a SkillRegistry")
         if narrow_requested_tools is not None and not isinstance(narrow_requested_tools, bool):
             raise TypeError("narrow_requested_tools must be a boolean")
         if not isinstance(allow_legacy_tool_list_widening, bool):
@@ -361,6 +367,12 @@ class AgentRuntime:
         # The durable half of run tree budgets, for children resumed outside
         # the runner.
         self._trees = RunTrees()
+        # The skills a mode names (G-391.4, as the reference wires them): each
+        # one's SKILL.md in the system prompt, the ``skill_read`` tool offered
+        # through the same pipeline as every other tool, and the tools a skill
+        # declares held back until it is read. None: modes' skills are not
+        # wired, as before.
+        self._skills = skills
 
     @property
     def plans(self) -> Plans:
@@ -567,12 +579,15 @@ class AgentRuntime:
     ) -> tuple[list[HarnessTool], list[dict[str, str]]]:
         def resolve(view: Session) -> tuple[list[HarnessTool], list[dict[str, str]]]:
             names = (
-                _narrowed_tools(mode.tools, requested)
+                _narrowed_tools(self._skill_ceiling(mode, view.agent), requested)
                 if session.agent is not None or self._narrow_requested_tools
                 else (requested or mode.tools)
             )
+            names, reader = self._skill_reader(mode, view.agent, names)
             detailed = self._tools.resolve_detailed(names, view)
             tools = {name: entry.tool for name, entry in detailed.items()}
+            if reader is not None:
+                tools[reader.name] = reader
             if view.agent is not None and "complete_task" in tools:
                 authorizer = (
                     self._authorizer.for_agent(view.agent) if self._authorizer is not None else None
@@ -587,17 +602,55 @@ class AgentRuntime:
                 if self._authorizer is not None
                 else list(tools.values())
             )
-            ownership = {entry.tool.name: entry for entry in detailed.values()}
+            ownership = {
+                entry.tool.name: (entry.owner, entry.source) for entry in detailed.values()
+            }
+            if reader is not None:
+                ownership[reader.name] = ("harness", "builtin")
             return offered, [
                 {
                     "name": tool.name,
-                    "owner": ownership[tool.name].owner,
-                    "source": ownership[tool.name].source,
+                    "owner": ownership[tool.name][0],
+                    "source": ownership[tool.name][1],
                 }
                 for tool in offered
             ]
 
         return session.resolve_read_only(mode.name, resolve)
+
+    def _skill_ceiling(self, mode: AgentMode, agent: str | None) -> Sequence[str]:
+        """The mode's ceiling, with ``skill_read`` in it where the reference
+        offers it without the mode listing it: a legacy-namespace session whose
+        mode names skills (G-391.4). A caller's narrowing still applies to it."""
+        if (
+            self._skills is None
+            or agent is not None
+            or not mode.skills
+            or "skill_read" in mode.tools
+            or "*" in mode.tools
+        ):
+            return mode.tools
+        return [*mode.tools, "skill_read"]
+
+    def _skill_reader(
+        self, mode: AgentMode, agent: str | None, names: Sequence[str]
+    ) -> tuple[list[str], SkillReader | None]:
+        """The names the tool registry resolves, and the harness's own
+        ``skill_read`` when this run is offered it (G-391.4): limited to the
+        mode's skills, and only where the narrowed names hold it. A named
+        agent is offered it only when its mode lists ``skill_read``, as in the
+        reference; a legacy-namespace session when its mode names skills."""
+        if self._skills is None:
+            return list(names), None
+        wanted = "skill_read" in names or "*" in names
+        offered = (
+            bool(mode.skills) and wanted if agent is None else "skill_read" in mode.tools and wanted
+        )
+        if not offered:
+            return list(names), None
+        return [name for name in names if name != "skill_read"], self._skills.reader_tool(
+            mode.skills
+        )
 
     def send(
         self,
@@ -827,15 +880,27 @@ class AgentRuntime:
             # a system prompt contribution, not a message. A turn with a new
             # user message reads the plan as if nothing were pending.
             plan_context = self._plans.context(session, prompt, mode.name)
+            # The mode's skills, each SKILL.md as a tagged section (G-391.4,
+            # as the reference wires them).
+            base_prompt = (
+                self._skills.augment_prompt(mode.system_prompt, mode.skills)
+                if self._skills is not None and mode.skills
+                else mode.system_prompt
+            )
             system_prompt = (
-                mode.system_prompt
+                base_prompt
                 if plan_context == ""
-                else "\n\n".join(part for part in (mode.system_prompt, plan_context) if part)
+                else "\n\n".join(part for part in (base_prompt, plan_context) if part)
             )
             if session.agent is None and not self._narrow_requested_tools:
-                resolved = self._tools.resolve(
-                    list(tool_names) if tool_names else mode.tools, session
+                legacy_names, legacy_reader = self._skill_reader(
+                    mode,
+                    None,
+                    list(tool_names) if tool_names else self._skill_ceiling(mode, None),
                 )
+                resolved = self._tools.resolve(legacy_names, session)
+                if legacy_reader is not None:
+                    resolved[legacy_reader.name] = legacy_reader
                 offered = (
                     self._authorizer.allowed(session, resolved)
                     if self._authorizer is not None
@@ -963,6 +1028,7 @@ class AgentRuntime:
                 # cancellation or the time before any model step. A runner
                 # start is committed once past its gate, so it records its task
                 # as any runner start does, and the loop's gate stops it.
+                offer = ToolOffer()
                 return self._loop(
                     session,
                     mode,
@@ -970,11 +1036,12 @@ class AgentRuntime:
                     run_id,
                     provider,
                     model,
-                    offered,
+                    self._settle(offer, mode, offered, scope is not None),
                     called,
                     schema,
                     system_prompt,
                     plan_gates,
+                    offer=offer,
                 )
 
             # A resume (an empty prompt) acts on the decisions recorded since
@@ -1008,15 +1075,18 @@ class AgentRuntime:
                 # started row and is answered-in-progress, never denied.
                 self._record_new_message(session, run_id, turn)
             if started is None:
-                offered = self._resolve_approvals(
-                    session,
-                    mode,
-                    offered,
-                    run_id,
-                    called,
-                    scope is not None and scope[1],
-                    stored if prompt == "" else None,
-                )
+                # A skill read by an approved call is no outer run's (G-391.4):
+                # a resume offers its stored set, activations included.
+                with skill_reads_to(None):
+                    offered = self._resolve_approvals(
+                        session,
+                        mode,
+                        offered,
+                        run_id,
+                        called,
+                        scope is not None and scope[1],
+                        stored if prompt == "" else None,
+                    )
 
             ended: list[ToolCallInput] = []
             if prompt != "" and started is not None:
@@ -1043,6 +1113,7 @@ class AgentRuntime:
                         "A tool decision event failed: %s.", class_label(problem)
                     )
 
+            offer = ToolOffer()
             return self._loop(
                 session,
                 mode,
@@ -1050,12 +1121,13 @@ class AgentRuntime:
                 run_id,
                 provider,
                 model,
-                offered,
+                self._settle(offer, mode, offered, scope is not None),
                 called,
                 schema,
                 system_prompt,
                 plan_gates,
                 read_rows=len(stored),
+                offer=offer,
             )
         except Exception as error:
             # THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A
@@ -1488,6 +1560,20 @@ class AgentRuntime:
             tool.name: tool for tool in tools if tool.name in allowed
         }
 
+    def _settle(
+        self, offer: ToolOffer, mode: AgentMode, offered: list[HarnessTool], scoped: bool
+    ) -> list[HarnessTool]:
+        """The run's first offer (G-391.4): the resolved offer without the
+        tools its mode's skills declare, which a successful ``skill_read`` of
+        the skill brings in at the next step. Only names the pipeline already
+        produced can be held back, so only those can ever be activated."""
+        declared = (
+            {skill: self._skills.declared_tools(skill) for skill in mode.skills}
+            if self._skills is not None
+            else {}
+        )
+        return offer.settle(offered, declared, scoped)
+
     def _loop(
         self,
         session: Session,
@@ -1502,10 +1588,15 @@ class AgentRuntime:
         system_prompt: str | None = None,
         plan_gates: Mapping[str, PlanTool] | None = None,
         read_rows: int | None = None,
+        offer: ToolOffer | None = None,
     ) -> AgentResponse:
         """``read_rows``: how many rows the thread held when the run read its
         history; a step recorded at or after that index by another writer
-        that waits on approval stops the run before its next model step."""
+        that waits on approval stops the run before its next model step.
+
+        ``offer``: the run's tool offer (G-391.4). ``offered`` is always what
+        it offers NOW: the request, the approval gate, the stored offer beside
+        a pending approval and the calls that run all read it."""
         thread = session.thread()
         gates = plan_gates or {}
         text = ""
@@ -1547,6 +1638,25 @@ class AgentRuntime:
                     and not self._own_step(entries, newest, run_id)
                 ):
                     raise HarnessError.parked_elsewhere()
+
+            # THE STEP BOUNDARY (G-391.4): the tools a skill this run read
+            # brought in enter the offer, right before the request is built.
+            if offer is not None:
+                activated = offer.apply()
+                if activated:
+                    offered = offer.current()
+                    for skill, names in activated.items():
+                        self._emit(
+                            ToolsActivated(
+                                session_key=session.key(),
+                                run_id=run_id,
+                                skill=skill,
+                                names=tuple(names),
+                                parent_run_id=run.parent_run_id,
+                                root_run_id=run.root_run_id,
+                                harness_agent=session.agent,
+                            )
+                        )
 
             request = LlmRequest(
                 system_prompt=mode.system_prompt if system_prompt is None else system_prompt,
@@ -1779,7 +1889,10 @@ class AgentRuntime:
                     self._tool_decision(ToolAutoAllowed, session, run_id, call, declared, "policy")
 
                 called.append(call.name)
-                results.append(self._invoke(offered, call))
+                # While it runs, a skill_read that returns the file is this
+                # run's (G-391.4); a nested run sets its own.
+                with skill_reads_to(offer.read if offer is not None else None):
+                    results.append(self._invoke(offered, call))
 
             if results:
                 _record_in_run(
