@@ -38,7 +38,12 @@ from prism_harness.run_budgets import allowance, fail_closed, steps_used
 from prism_harness.run_starts import StartRefused, gate
 from prism_harness.run_trees import RunTrees, kept_refs, saved_refs
 from prism_harness.session import CHILD_TURN_LIVE, Session, outside_any_start
-from prism_harness.step_deadline import partial_text_of, step_deadline_for, step_deadline_seconds
+from prism_harness.step_deadline import (
+    is_deadline_failure,
+    partial_text_of,
+    step_deadline_for,
+    step_deadline_seconds,
+)
 from prism_harness.structured import schema_name, schema_problems
 from prism_harness.subagents import (
     MAX_DEPTH,
@@ -231,9 +236,9 @@ class AgentResponse:
     @property
     def partial_text(self) -> str | None:
         """Set only when the run's time ran out DURING a model step (G-430): the
-        text that step delivered, from a client error's ``partial_text`` or a
-        result that came back too late. Not in the thread; it never replays as
-        an answer. Model output: untrusted data. Absent from dataclass
+        text that step delivered, from a client error's ``partial_text`` (a
+        result that came back too late is refused, never returned here). Not in
+        the thread; it never replays as an answer. Model output: untrusted data. Absent from dataclass
         serialization."""
         value: object = getattr(self, "_partial_text", None)
         return value if isinstance(value, str) else None
@@ -1111,7 +1116,8 @@ class AgentRuntime:
                 # Housekeeping: the start's writes are provisional.
                 self._undo_start(session, member, run_id, started)
             failure = _failure(error)
-            _quietly(lambda: session.fail_run(run_id, failure))
+            stopped_by = _deadline_failure(error)
+            _quietly(lambda: session.fail_run(run_id, failure, stopped_by))
             _quietly(lambda: self._plans.after_turn(session))
             # The holds released BEFORE RunFailed (G-387 round 12): a
             # listener never observes, or races, a hold about to go, and its
@@ -1595,8 +1601,19 @@ class AgentRuntime:
             try:
                 response = self._client(request)
             except Exception as failure:
-                if deadline is None or step_deadline_module.clock() - started < deadline.seconds:
+                # Only a failure that SAYS it was the deadline is relabelled: a
+                # 401 that happened to arrive late is still the client's own
+                # failure, and fails the run as it always did.
+                if (
+                    deadline is None
+                    or step_deadline_module.clock() - started < deadline.seconds
+                    or not is_deadline_failure(failure)
+                ):
                     raise
+                stopped_by = class_label(failure)
+                logging.getLogger(__name__).warning(
+                    "A model step was stopped by its %s deadline (%s).", deadline.bound, stopped_by
+                )
                 # The request was sent and ran until it was stopped: it is
                 # counted, and its cost is unknown, so it is charged as
                 # unmetered (a cost cap fails closed on it, as PHP settles a
@@ -1605,10 +1622,10 @@ class AgentRuntime:
                 run.ledger.record_cost(None, run.agent)
                 if deadline.bound == "step":
                     raise HarnessError.step_deadline_exceeded(
-                        deadline.seconds, partial_text_of(failure)
+                        deadline.seconds, partial_text_of(failure), stopped_by
                     ) from failure
                 return self._ran_out_of_time(
-                    session, run_id, called, text, run, schema, partial_text_of(failure)
+                    session, run_id, called, text, run, schema, partial_text_of(failure), stopped_by
                 )
             if deadline is not None and step_deadline_module.clock() - started >= deadline.seconds:
                 # The client ignored the deadline: its result came too late and
@@ -1616,9 +1633,15 @@ class AgentRuntime:
                 # drops a late answer). It was paid for, so it is charged.
                 run.ledger.record_steps(1)
                 run.ledger.record_cost(response.cost_usd, run.agent)
+                logging.getLogger(__name__).warning(
+                    "A model step answered after its %s deadline; the answer was refused.",
+                    deadline.bound,
+                )
                 if deadline.bound == "step":
-                    raise HarnessError.step_deadline_exceeded(deadline.seconds, None)
-                return self._ran_out_of_time(session, run_id, called, text, run, schema, None)
+                    raise HarnessError.step_deadline_exceeded(deadline.seconds, None, "late answer")
+                return self._ran_out_of_time(
+                    session, run_id, called, text, run, schema, None, "late answer"
+                )
 
             run.ledger.record_steps(1)
             run.ledger.record_cost(response.cost_usd, run.agent)
@@ -2464,6 +2487,7 @@ class AgentRuntime:
         run: RunContext,
         schema: dict[str, Any] | None,
         partial_text: str | None,
+        stopped_by: str,
     ) -> AgentResponse:
         """A step cut to the run's remaining time ran out (G-430): the run ends
         exactly as the between-steps check ends a spent time budget.
@@ -2476,7 +2500,15 @@ class AgentRuntime:
             f"{run.budget.max_seconds}s used)"
         )
         spent = self._finish(
-            session, run_id, called, "budget_exhausted", text, run, exhausted, "time"
+            session,
+            run_id,
+            called,
+            "budget_exhausted",
+            text,
+            run,
+            exhausted,
+            "time",
+            deadline_failure=stopped_by,
         )
         result = spent if schema is None else _structured(spent, None)
         if partial_text:
@@ -2493,8 +2525,9 @@ class AgentRuntime:
         run: RunContext,
         stopped_because: str | None,
         stopped_code: str | None = None,
+        deadline_failure: str | None = None,
     ) -> AgentResponse:
-        session.complete_run(run_id, finish_reason, called)
+        session.complete_run(run_id, finish_reason, called, deadline_failure)
         # G-360: when the run is over, the plan reads the thread it left.
         self._plans.after_turn(session)
         # A root run that holds part of a run tree's budget settles it, and
@@ -2645,6 +2678,14 @@ def _quietly(step: Callable[[], object]) -> None:
 
 def _nothing() -> None:
     """The leave of a turn that is not a runner start: it entered no view."""
+
+
+def _deadline_failure(error: BaseException) -> str | None:
+    """The class label a step deadline recorded on its error (G-430), if any."""
+    if not isinstance(error, HarnessError) or error.code != "step_deadline_exceeded":
+        return None
+    label = getattr(error, "deadline_failure", None)
+    return label if isinstance(label, str) else None
 
 
 def _failure(error: BaseException) -> str:

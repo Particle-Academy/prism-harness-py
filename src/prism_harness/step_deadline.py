@@ -40,7 +40,11 @@ def step_deadline_seconds(value: object, source: str) -> float | None:
     )
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(message)
-    seconds = float(value)
+    try:
+        seconds = float(value)
+    except (ArithmeticError, ValueError, TypeError) as refused:
+        # An int past a float's range (10**400) overflows: refused, never raised as is.
+        raise ValueError(message) from refused
     if not math.isfinite(seconds) or seconds < MINIMUM_SECONDS or seconds > MAXIMUM_SECONDS:
         raise ValueError(message)
     return seconds
@@ -79,5 +83,34 @@ def step_deadline_for(requested: float | None, run: RunContext) -> StepDeadline 
 
 def partial_text_of(failure: BaseException) -> str | None:
     """The text a streaming client had received when it gave up, if its error says."""
-    text = getattr(failure, "partial_text", None)
+    try:
+        text = getattr(failure, "partial_text", None)
+    except Exception:  # noqa: BLE001 - a getter that raises reports no text
+        return None
     return text if isinstance(text, str) and text != "" else None
+
+
+#: How far along ``__cause__`` a deadline failure is looked for.
+CAUSE_DEPTH = 8
+
+
+def is_deadline_failure(failure: BaseException) -> bool:
+    """Whether a client's error says the step was stopped by its deadline: a
+    ``TimeoutError`` (``socket.timeout`` and prism-ai-core's request timeout
+    included), or an error carrying ``partial_text`` (a streaming client giving
+    up), itself or along its explicit ``__cause__`` chain. Anything else (a
+    401, a refused request) is the client's own failure, whenever it came, and
+    is never relabelled as the deadline."""
+    seen: BaseException | None = failure
+    for _ in range(CAUSE_DEPTH):
+        if seen is None:
+            return False
+        if isinstance(seen, TimeoutError):
+            return True
+        try:
+            if isinstance(getattr(seen, "partial_text", None), str):
+                return True
+        except Exception:  # noqa: BLE001, S110 - a getter that raises carries nothing
+            pass
+        seen = seen.__cause__
+    return False

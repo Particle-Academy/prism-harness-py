@@ -481,6 +481,12 @@ session.with_step_deadline(None)  # back to the mode's or the app's
   response (`response.partial_text`), is never recorded in the thread, and is model output to
   treat as untrusted data. A stopped step counts as a step and is charged (as unmetered when its
   cost is unknown), so a cost cap fails closed on it.
+- **Only a deadline is relabelled.** A client error raised after the deadline is read as the
+  deadline only when it says so: a `TimeoutError` (prism-ai-core's request timeout is one), one
+  chained from it with `raise ... from`, or an error carrying `partial_text`. Anything else, a
+  401 included, fails the run as it always did. When an error is relabelled, its class (never its
+  message) is logged as a warning and written on the run row as `deadline_failure`; a refused late
+  answer is recorded as `late answer`.
 
 ## Failed model steps
 

@@ -1062,7 +1062,11 @@ class Session:
         return _stored_pair(tree, "session", "run")
 
     def complete_run(
-        self, run_id: str, finish_reason: str, tool_calls: Sequence[str] = ()
+        self,
+        run_id: str,
+        finish_reason: str,
+        tool_calls: Sequence[str] = (),
+        deadline_failure: str | None = None,
     ) -> Session:
         """``tool_calls`` is the NAMES of the tools this run invoked, in order.
 
@@ -1072,13 +1076,29 @@ class Session:
         carries them behind an opt-in capture gate with a length cap, and
         recording them a second time here, ungated, would quietly undo that
         decision for everyone who installed both.
+
+        ``deadline_failure`` (G-430) is the CLASS label of a client error a
+        step deadline replaced, never its message; written only when set.
         """
         return self._finish_run(
-            run_id, "completed", {"finish_reason": finish_reason, "tool_calls": list(tool_calls)}
+            run_id,
+            "completed",
+            {
+                "finish_reason": finish_reason,
+                "tool_calls": list(tool_calls),
+                **({} if deadline_failure is None else {"deadline_failure": deadline_failure}),
+            },
         )
 
-    def fail_run(self, run_id: str, failure: str) -> Session:
-        return self._finish_run(run_id, "failed", {"failure": failure})
+    def fail_run(self, run_id: str, failure: str, deadline_failure: str | None = None) -> Session:
+        return self._finish_run(
+            run_id,
+            "failed",
+            {
+                "failure": failure,
+                **({} if deadline_failure is None else {"deadline_failure": deadline_failure}),
+            },
+        )
 
     def lock(
         self,

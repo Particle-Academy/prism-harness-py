@@ -120,6 +120,8 @@ class HarnessError(Exception):
         #: (G-430), when its client said; None otherwise. NOT in the thread:
         #: the step never finished. It is model output: untrusted data.
         self.partial_text = partial_text or None
+        #: The class label of a client error a step deadline replaced (G-430).
+        self.deadline_failure: str | None = None
 
     def __repr__(self) -> str:
         return f"HarnessError(code={self.code!r}, message={self.message!r})"
@@ -228,14 +230,20 @@ class HarnessError(Exception):
         return cls(ErrorCode.MODE_MALFORMED, f"Harness mode [{name}] is malformed: {detail}.")
 
     @classmethod
-    def step_deadline_exceeded(cls, seconds: float, partial_text: str | None) -> HarnessError:
-        """One model step ran past its own deadline (G-430)."""
+    def step_deadline_exceeded(
+        cls, seconds: float, partial_text: str | None, stopped_by: str | None = None
+    ) -> HarnessError:
+        """One model step ran past its own deadline (G-430). ``stopped_by`` is
+        the class label of the client error the deadline replaced (never its
+        message), recorded on the failed run row as ``deadline_failure``."""
         shown = f"{seconds:.3f}".rstrip("0").rstrip(".")
-        return cls(
+        error = cls(
             ErrorCode.STEP_DEADLINE_EXCEEDED,
             f"A model step did not finish within its {shown}-second step deadline.",
             partial_text=partial_text,
         )
+        error.deadline_failure = stopped_by
+        return error
 
     @classmethod
     def mode_declaration(cls, message: str) -> HarnessError:

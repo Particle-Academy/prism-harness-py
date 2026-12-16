@@ -20,6 +20,10 @@
   thread.
 - A step stopped by its deadline is counted and charged (as unmetered when its
   cost is unknown), so a `max_cost_usd` or spend ceiling fails closed on it.
+- Only an error that says it was the deadline (a `TimeoutError`, one chained
+  from it, or one carrying `partial_text`) is relabelled; a late 401 still
+  fails the run. A relabelled error's class is logged and written on the run
+  row as `deadline_failure`, never its message.
 
 ### Changed
 

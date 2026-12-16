@@ -31,6 +31,7 @@ from prism_harness import (
     RunBudget,
     RunContext,
     Session,
+    SubagentRunner,
     ToolRegistry,
 )
 from prism_harness import step_deadline as step_deadline_module
@@ -420,3 +421,186 @@ def test_a_result_inside_the_deadline_is_recorded_as_usual(clock: FakeClock) -> 
     assert response.text == "done"
     assert response.partial_text is None
     assert len(assistant_rows(session)) == 1
+
+
+# -- only a deadline is relabelled (G-430 review) ------------------------------
+
+
+class AuthFailure(Exception):
+    """A client failure that is not the deadline, whenever it arrives."""
+
+
+def fails_late(clock: FakeClock, error: Exception) -> Callable[[LlmRequest], LlmResponse]:
+    def client(request: LlmRequest) -> LlmResponse:
+        assert request.step_deadline is not None
+        clock.now += request.step_deadline + 1
+        raise error
+
+    return client
+
+
+@pytest.mark.parametrize("requested", [840, 30], ids=["run-bound", "step-bound"])
+def test_a_late_failure_that_is_not_the_deadline_still_fails_the_run(
+    clock: FakeClock, requested: float
+) -> None:
+    bus = HarnessEvents()
+    events = collect(bus)
+    session = a_session().with_step_deadline(requested)
+
+    with pytest.raises(AuthFailure):
+        a_runtime(fails_late(clock, AuthFailure("401 invalid key")), events=bus).send(
+            session, "go", context=RunContext.root("late-401", RunBudget(10, None, 60))
+        )
+
+    assert "RunFailed" in [kind(e) for e in events]
+    assert "RunFinished" not in [kind(e) for e in events]
+    run = session.run()
+    assert run is not None and run["status"] == "failed"
+    assert "AuthFailure" in run["failure"]
+    assert "deadline_failure" not in run
+
+
+def test_recognises_a_timeout_error_and_one_chained_from_it(clock: FakeClock) -> None:
+    class Wrapped(Exception):
+        pass
+
+    try:
+        raise Wrapped("the provider call failed") from TimeoutError("timed out")
+    except Wrapped as chained:
+        wrapped = chained
+
+    for error in (TimeoutError("Prism request timed out."), wrapped):
+        with pytest.raises(HarnessError) as stopped:
+            a_runtime(fails_late(clock, error)).send(
+                a_session().with_step_deadline(30),
+                "go",
+                context=RunContext.root("t", RunBudget(10, None, 3600)),
+            )
+        assert stopped.value.code == "step_deadline_exceeded"
+
+
+def test_records_the_replaced_errors_class_never_its_message(
+    clock: FakeClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    secret = "provider body with a key sk-123"
+    run_bound = a_session().with_step_deadline(840)
+    a_runtime(fails_late(clock, TimeoutError(secret))).send(
+        run_bound, "go", context=RunContext.root("rb", RunBudget(10, None, 60))
+    )
+    step_bound = a_session().with_step_deadline(30)
+    with pytest.raises(HarnessError):
+        a_runtime(fails_late(clock, TimeoutError(secret))).send(
+            step_bound, "go", context=RunContext.root("sb", RunBudget(10, None, 3600))
+        )
+
+    for session, status in ((run_bound, "completed"), (step_bound, "failed")):
+        run = session.run()
+        assert run is not None and run["status"] == status
+        assert run["deadline_failure"] == "TimeoutError"
+        assert secret not in str(run)
+    assert "TimeoutError" in caplog.text
+    assert secret not in caplog.text
+
+
+def test_refuses_an_int_past_a_floats_range_as_malformed() -> None:
+    with pytest.raises(ValueError, match="step_deadline"):
+        a_session().with_step_deadline(10**400)
+    with pytest.raises(ValueError, match="step_deadline"):
+        a_runtime(recording([]), config={"step_deadline": 10**400})
+    seen: list[LlmRequest] = []
+    with pytest.raises(HarnessError) as refused:
+        a_runtime(recording(seen), chat={"step_deadline": 10**400}).send(a_session(), "go")
+    assert refused.value.code == "mode_malformed"
+    assert seen == []
+
+
+# -- a late result's reported cost is charged (cross-language ruling) ----------
+
+
+def test_a_late_result_charges_its_reported_cost_and_one_without_is_unmetered(
+    clock: FakeClock,
+) -> None:
+    for cost, metered in ((0.25, True), (None, False)):
+        context = RunContext.root("late", RunBudget(10, 5.0, 3600))
+
+        def late(_request: LlmRequest, cost: float | None = cost) -> LlmResponse:
+            clock.now += 31
+            return LlmResponse(text="too late", finish_reason="stop", cost_usd=cost)
+
+        with pytest.raises(HarnessError):
+            a_runtime(late).send(a_session().with_step_deadline(30), "go", context=context)
+        assert context.ledger.unmetered_runs == (0 if metered else 1)
+        assert context.ledger.cost_usd == (0.25 if metered else 0.0)
+
+
+# -- end to end: a subagent child stopped by its deadline ----------------------
+
+DELEGATING = ModeRegistry(
+    {
+        "default": "parent",
+        "modes": {
+            "parent": {
+                "system_prompt": "You delegate.",
+                "tools": ["researcher"],
+                "max_steps": 8,
+                "subagents": {"researcher": {"mode": "child", "max_steps": 2}},
+            },
+            "child": {"system_prompt": "You research.", "tools": [], "max_steps": 2},
+        },
+    }
+)
+
+
+@pytest.mark.parametrize("child_deadline", [30, 840], ids=["step-bound", "run-bound"])
+def test_a_child_stopped_by_its_deadline_leaks_no_partial_text_and_the_cost_cap_fails_closed(
+    clock: FakeClock, child_deadline: float
+) -> None:
+    from prism_harness import LlmToolCall
+
+    directory = tempfile.mkdtemp(prefix="prism-harness-deadline-sub-")
+    harness = PrismHarness(
+        drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
+        stores={"ephemeral": "memory", "durable": "files"},
+    )
+    parent = harness.for_(Participant("User", 1)).session("support")
+    parent.using_mode("parent").using_provider("anthropic").using_model("m")
+    secret = "PARTIAL-CHILD-TEXT"
+    parent_requests: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        if request.system_prompt.startswith("You research."):
+            assert request.step_deadline is not None
+            clock.now += request.step_deadline
+            raise StreamStopped(secret)
+        parent_requests.append(request)
+        return LlmResponse(
+            text="",
+            finish_reason="tool_calls",
+            tool_calls=[LlmToolCall(f"c{len(parent_requests)}", "researcher", {"task": "dig"})],
+            cost_usd=0.01,
+        )
+
+    tools = ToolRegistry()
+    runtime = AgentRuntime(
+        client=client,
+        modes=DELEGATING,
+        tools=tools,
+        config={"step_deadline": child_deadline},
+    )
+    # The run's own time (60 s) binds the child's 840 s ask; 30 s is the child's own.
+    context = RunContext.root("tree", RunBudget(8, 1.0, 60))
+    runner = SubagentRunner(harness, runtime)
+    subagent = DELEGATING.resolve("parent").subagents["researcher"]
+    tools.register_factory("researcher", lambda s: runner.tool(subagent, s, context, "tree"))
+    response = runtime.send(parent, "go", context=context)
+
+    # The child's stop never reaches the parent's model as text.
+    results = [m for m in parent.thread().messages() if m.message["type"] == "tool_result"]
+    assert results, "the parent must have received the child's tool result"
+    assert secret not in str([m.message for m in parent.thread().messages()])
+    assert all(secret not in str(r.messages) for r in parent_requests)
+    # The child's stopped step is unmetered, so the parent's next step is refused.
+    assert context.ledger.unmetered_runs >= 1
+    assert response.finish_reason == "budget_exhausted"
+    assert response.stopped_code == "cost_unenforceable"
+    assert len(parent_requests) == 1
