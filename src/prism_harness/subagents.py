@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 from prism_harness.errors import HarnessError
+from prism_harness.fallback import FallbackBinding, parse_fallback
 
 __all__ = [
     "MAX_DEPTH",
@@ -516,6 +517,11 @@ class RunContext:
     spend_ceiling: float | None = None
     #: Set by the runner for a subagent child; None resolves like a root run.
     binding: ChildBinding | None = None
+    #: This run's narrowing of its mode's fallback list (G-391.6): only the
+    #: mode's bindings this list also names may answer it. None keeps the
+    #: mode's list; an empty tuple turns fallback off. It can never add a
+    #: binding the mode does not list. Not inherited by a child run.
+    fallback: tuple[FallbackBinding, ...] | None = None
 
     @classmethod
     def root(cls, run_id: str, budget: RunBudget) -> RunContext:
@@ -544,6 +550,15 @@ class RunContext:
 
     def with_binding(self, binding: ChildBinding) -> RunContext:
         return replace(self, binding=binding)
+
+    def with_fallback(self, bindings: Sequence[object] | None) -> RunContext:
+        """Narrow this run's fallback to the listed bindings (G-391.6). Each
+        entry is ``{provider, model, account?}``, read as strictly as a mode's
+        list (``ValueError`` when malformed). None keeps the mode's list."""
+        return replace(
+            self,
+            fallback=None if bindings is None else parse_fallback(bindings, "A run context"),
+        )
 
     def agent_stop(self) -> HarnessError | None:
         """Why this context's agent may not call a model again, or None.

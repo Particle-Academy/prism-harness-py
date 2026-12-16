@@ -29,6 +29,16 @@ from prism_harness.events import (
     ToolDenied,
 )
 from prism_harness.failures import class_label, failure_of, harness_code
+from prism_harness.fallback import (
+    ANSWERED_BY,
+    FallbackBinding,
+    FallbackPlan,
+    FallbackTimer,
+    LimitWindows,
+    assert_priced,
+    default_timer,
+    narrowed,
+)
 from prism_harness.modes import AgentMode, ModeRegistry
 from prism_harness.plans import budget as plan_budget
 from prism_harness.plans.refusal import PlanRefused
@@ -183,6 +193,11 @@ class LlmResponse:
     #: a fence that never closed. The harness tells that case apart from a
     #: document with the wrong shape, because the caller's next move differs.
     structured: Any = None
+    #: The rate-limit windows the provider reported with this answer
+    #: (G-391.6), as :class:`~prism_harness.fallback.RateLimit` values or maps
+    #: with ``name``, ``limit``, ``remaining`` and ``resets_at`` (unix
+    #: seconds). Read only by a run with a fallback chain.
+    rate_limits: list[Any] = field(default_factory=list)
 
 
 LlmClient = Callable[[LlmRequest], LlmResponse]
@@ -295,6 +310,16 @@ class RuntimeConfig(TypedDict, total=False):
     #: Positive finite USD this NAMED agent may spend per root run tree, against
     #: the tree's own ledger. Read only from ``agents=``; no per-day window.
     spend_ceiling: float | None
+    #: One cap per model step for its retries and fallbacks together
+    #: (G-391.6, shared with G-391.5): at most ``1 + step_retries`` calls.
+    step_retries: int
+    #: Waited between two attempts of one step, through the injected timer.
+    fallback_backoff_ms: int
+    #: Trusted per-provider/model prices, the reference's shape
+    #: (``{provider: {model: {inputPerMTok, outputPerMTok, ...}}}``). A run
+    #: with a fallback chain refuses to start (``budget_unpriced``) unless
+    #: every binding it may be answered by, the primary included, is priced.
+    pricing: dict[str, Any]
 
 
 class AgentRuntime:
@@ -327,6 +352,8 @@ class AgentRuntime:
         allow_legacy_tool_list_widening: bool = False,
         tool_policy: ToolPolicy | None = None,
         plans: Plans | Mapping[str, Any] | None = None,
+        limit_windows: LimitWindows | None = None,
+        fallback_timer: FallbackTimer | None = None,
     ) -> None:
         if narrow_requested_tools is not None and not isinstance(narrow_requested_tools, bool):
             raise TypeError("narrow_requested_tools must be a boolean")
@@ -361,6 +388,26 @@ class AgentRuntime:
         # The durable half of run tree budgets, for children resumed outside
         # the runner.
         self._trees = RunTrees()
+        # Sequential provider fallback (G-391.6): what this process has read
+        # of each (account, provider)'s limit windows, and the timer every
+        # wait between attempts goes through. Both injectable.
+        self._windows = limit_windows if limit_windows is not None else LimitWindows()
+        self._timer = fallback_timer if fallback_timer is not None else default_timer()
+
+    @property
+    def limit_windows(self) -> LimitWindows:
+        """The limit windows this runtime's fallback reads (G-391.6)."""
+        return self._windows
+
+    def step_retries(self, session: Session) -> int:
+        """The retries and fallbacks one model step may take (G-391.6)."""
+        value = self._settings(session).get("step_retries", 2)
+        return value if isinstance(value, int) and not isinstance(value, bool) else 2
+
+    def fallback_backoff_ms(self, session: Session) -> int:
+        """Milliseconds waited between two attempts of one step (G-391.6)."""
+        value = self._settings(session).get("fallback_backoff_ms", 0)
+        return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
     @property
     def plans(self) -> Plans:
@@ -501,6 +548,7 @@ class AgentRuntime:
             run.agent,
             run.spend_ceiling,
             run.binding,
+            run.fallback,
         )
 
     def _labelled(self, session: Session, run: RunContext) -> RunContext:
@@ -521,6 +569,7 @@ class AgentRuntime:
             session.agent,
             ceiling,
             run.binding,
+            run.fallback,
         )
 
     def _binding(self, session: Session, mode: AgentMode, run: RunContext) -> tuple[str, str]:
@@ -823,6 +872,9 @@ class AgentRuntime:
                     harness_agent=session.agent,
                 )
             )
+            # Its sequential fallback, every binding priced before the first
+            # call or any decision is acted on (G-391.6).
+            fallback = self._fallback_plan(session, mode, provider, model, run, run_id)
             # The plan context (G-360), computed once per run and never stored:
             # a system prompt contribution, not a message. A turn with a new
             # user message reads the plan as if nothing were pending.
@@ -975,6 +1027,7 @@ class AgentRuntime:
                     schema,
                     system_prompt,
                     plan_gates,
+                    fallback=fallback,
                 )
 
             # A resume (an empty prompt) acts on the decisions recorded since
@@ -1056,6 +1109,7 @@ class AgentRuntime:
                 system_prompt,
                 plan_gates,
                 read_rows=len(stored),
+                fallback=fallback,
             )
         except Exception as error:
             # THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A
@@ -1502,6 +1556,7 @@ class AgentRuntime:
         system_prompt: str | None = None,
         plan_gates: Mapping[str, PlanTool] | None = None,
         read_rows: int | None = None,
+        fallback: FallbackPlan | None = None,
     ) -> AgentResponse:
         """``read_rows``: how many rows the thread held when the run read its
         history; a step recorded at or after that index by another writer
@@ -1539,14 +1594,7 @@ class AgentRuntime:
             # on approval. Another model step here would answer past it and
             # replace the step its caller was just told is waiting, so the
             # run stops instead, before the provider is asked anything.
-            if read_rows is not None and pending_approval_ids(rows):
-                newest = requested_step(rows)
-                if (
-                    newest is not None
-                    and newest >= read_rows
-                    and not self._own_step(entries, newest, run_id)
-                ):
-                    raise HarnessError.parked_elsewhere()
+            self._assert_not_parked_elsewhere(thread, read_rows, run_id, rows, entries)
 
             request = LlmRequest(
                 system_prompt=mode.system_prompt if system_prompt is None else system_prompt,
@@ -1561,10 +1609,15 @@ class AgentRuntime:
                 object.__setattr__(
                     request, "_max_output_tokens", run.budget.max_output_tokens_per_call
                 )
-            response = self._client(request)
-
-            run.ledger.record_steps(1)
-            run.ledger.record_cost(response.cost_usd, run.agent)
+            answered_by: FallbackBinding | None = None
+            if fallback is None:
+                response = self._client(request)
+                run.ledger.record_steps(1)
+                run.ledger.record_cost(response.cost_usd, run.agent)
+            else:
+                response, answered_by = self._attempts(
+                    run, run_id, thread, read_rows, request, fallback
+                )
             text = response.text
             finish_reason = response.finish_reason
 
@@ -1623,6 +1676,10 @@ class AgentRuntime:
                 if answering
                 else response.additional_content
             )
+            if answered_by is not None:
+                # Which binding answered (G-391.6): only a run with a chain
+                # writes it, so no other run's rows change.
+                metadata = {**metadata, ANSWERED_BY: answered_by.to_dict()}
 
             row = assistant_row(response.text, calls, metadata, requests)
             if requests:
@@ -1856,6 +1913,126 @@ class AgentRuntime:
                 # A structured turn that parks answers in the structured shape,
                 # with no document yet, as a spent one does.
                 return parked if schema is None else _structured(parked, None)
+
+    def _assert_not_parked_elsewhere(
+        self,
+        thread: Thread,
+        read_rows: int | None,
+        run_id: str,
+        rows: Sequence[Mapping[str, Any]] | None = None,
+        entries: Sequence[ThreadMessage] | None = None,
+    ) -> None:
+        """The nested-park stop before a model call (G-387 round 16)."""
+        if read_rows is None:
+            return
+        if rows is None or entries is None:
+            rows, entries = thread.snapshot()
+        if pending_approval_ids(rows):
+            newest = requested_step(rows)
+            if (
+                newest is not None
+                and newest >= read_rows
+                and not self._own_step(entries, newest, run_id)
+            ):
+                raise HarnessError.parked_elsewhere()
+
+    def _fallback_plan(
+        self,
+        session: Session,
+        mode: AgentMode,
+        provider: str,
+        model: str,
+        run: RunContext,
+        run_id: str,
+    ) -> FallbackPlan | None:
+        """The run's sequential provider fallback (G-391.6), or None when its
+        mode lists none or the run narrowed it to none: such a run is exactly
+        the run it was before fallback existed.
+
+        Every binding, the primary included, is priced HERE, before the first
+        call: an unpriced one refuses the run (``budget_unpriced``) now, never
+        at failover."""
+        if not mode.fallback:
+            return None
+        primary = FallbackBinding(provider, model)
+        chain = narrowed(mode.fallback, run.fallback, primary)
+        if not chain:
+            return None
+        pricing = self._settings(session).get("pricing")
+        for binding in (primary, *chain):
+            assert_priced(pricing, binding.provider, binding.model)
+        return FallbackPlan(
+            primary,
+            chain,
+            mode.provider_options,
+            self.step_retries(session),
+            self.fallback_backoff_ms(session),
+            self._windows,
+            self._timer,
+            self._emit,
+            {
+                "session_key": session.key(),
+                "run_id": run_id,
+                "parent_run_id": run.parent_run_id,
+                "root_run_id": run.root_run_id,
+                "harness_agent": session.agent,
+            },
+        )
+
+    def _attempts(
+        self,
+        run: RunContext,
+        run_id: str,
+        thread: Thread,
+        read_rows: int | None,
+        request: LlmRequest,
+        fallback: FallbackPlan,
+    ) -> tuple[LlmResponse, FallbackBinding]:
+        """One model step, attempted on the run's binding and then, on an
+        availability failure, on the next binding the host listed (G-391.6).
+
+        SEQUENTIAL. Every attempt is a model step to the ledger: admitted
+        (the run's step, cost, time and cancel gate, the agent's ceiling and
+        the nested-park stop, the first attempt's by the loop), counted, and
+        charged what its client reported, so a fallback never resets a
+        budget. A step falls back only when the failure is an availability
+        failure, the run was not cancelled, and the step's cap
+        (``step_retries``) is not reached; no tool runs during an attempt here
+        (the step's calls run after its answer). Otherwise the ORIGINAL
+        failure is raised."""
+        attempted: list[FallbackBinding] = []
+        while True:
+            if attempted:
+                stop = run.ledger.exhaustion_code(run.budget)
+                if stop is not None:
+                    reason = (
+                        "it was cancelled"
+                        if stop == "cancelled"
+                        else run.ledger.exhaustion(run.budget) or stop
+                    )
+                    raise HarnessError.run_not_permitted(f"This run may not proceed: {reason}.")
+                refused = run.agent_stop()
+                if refused is not None:
+                    raise refused
+                self._assert_not_parked_elsewhere(thread, read_rows, run_id)
+            binding = fallback.current
+            attempted.append(binding)
+            sent = fallback.request_for(request, binding)
+            if request.max_output_tokens is not None:
+                object.__setattr__(sent, "_max_output_tokens", request.max_output_tokens)
+            run.ledger.record_steps(1)
+            try:
+                response = self._client(sent)
+            except Exception as failure:
+                if (
+                    fallback.next(failure, request.messages, attempted, run.ledger.cancelled)
+                    is None
+                ):
+                    raise
+                continue
+            run.ledger.record_cost(response.cost_usd, run.agent)
+            fallback.answered(binding, response.rate_limits)
+            return response, binding
 
     @staticmethod
     def _own_step(entries: Sequence[ThreadMessage], index: int, run_id: str) -> bool:
@@ -2846,6 +3023,14 @@ def _validate_runtime_config(config: Mapping[str, object]) -> None:
             isinstance(value, bool) or not isinstance(value, int) or value < 1
         ):
             raise ValueError("Agent step/output ceilings must be positive integers or null.")
+    for key in ("step_retries", "fallback_backoff_ms"):
+        if key in config:
+            value = config[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"Agent {key} must be a whole number of zero or more.")
+    pricing = config.get("pricing")
+    if pricing is not None and not isinstance(pricing, Mapping):
+        raise ValueError("Agent pricing must be a map of provider to model to price.")
     for key in ("lock_ttl", "lock_wait"):
         if key in config:
             value = config[key]

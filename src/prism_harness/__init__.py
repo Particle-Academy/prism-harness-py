@@ -15,6 +15,8 @@ from prism_harness.events import (
     HarnessEvents,
     HarnessListener,
     RunFailed,
+    RunFallbackSkipped,
+    RunFellBack,
     RunFinished,
     RunStarted,
     ToolApprovalAsked,
@@ -23,6 +25,7 @@ from prism_harness.events import (
     ToolAutoAllowed,
     ToolDenied,
 )
+from prism_harness.fallback import FallbackBinding, LimitWindows, ProviderUnavailable, RateLimit
 from prism_harness.harness import AgentHarness, AgentHarnessConfig, PendingSession, PrismHarness
 from prism_harness.modes import AgentMode, ModeRegistry
 from prism_harness.plans import (
@@ -141,6 +144,7 @@ __all__ = [
     "DoctorReport",
     "Durability",
     "ErrorCode",
+    "FallbackBinding",
     "FileSessionStore",
     "HarnessError",
     "HarnessEvent",
@@ -149,6 +153,7 @@ __all__ = [
     "HarnessTool",
     "IndexLockScopeUnsupported",
     "IndexRecoveryRequired",
+    "LimitWindows",
     "LlmClient",
     "LlmRequest",
     "LlmResponse",
@@ -171,10 +176,14 @@ __all__ = [
     "Plans",
     "PlansDisabled",
     "PrismHarness",
+    "ProviderUnavailable",
+    "RateLimit",
     "RegistrationCollision",
     "RunBudget",
     "RunContext",
     "RunFailed",
+    "RunFallbackSkipped",
+    "RunFellBack",
     "RunFinished",
     "RunLedger",
     "RunStarted",

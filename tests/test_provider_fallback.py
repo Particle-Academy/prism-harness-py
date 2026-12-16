@@ -34,7 +34,9 @@ from prism_harness import (
     Session,
     ToolRegistry,
     record_approval,
+    subagent_from_config,
 )
+from prism_harness.events import RunFallbackSkipped, RunFellBack
 from prism_harness.fallback import (
     ANSWERED_BY,
     FallbackBinding,
@@ -43,7 +45,6 @@ from prism_harness.fallback import (
     RateLimit,
     classify,
 )
-from prism_harness.events import RunFallbackSkipped, RunFellBack
 
 PRICE = {"inputPerMTok": 1.0, "outputPerMTok": 2.0}
 PRICING = {
@@ -122,7 +123,7 @@ def tick_step(model: str) -> LlmResponse:
     )
 
 
-def modes(fallback: list[Any], **extra: Any) -> ModeRegistry:
+def modes(fallback: object, **extra: Any) -> ModeRegistry:
     chat: dict[str, Any] = {
         "system_prompt": "Be brief.",
         "tools": ["tick"],
@@ -159,7 +160,7 @@ def a_runtime(
         modes=modes(fallback, **config.pop("mode", {})),
         tools=ToolRegistry().register(Tick(wire)),
         events=events,
-        config={"pricing": PRICING if pricing is None else pricing, **config},  # type: ignore[typeddict-item]
+        config={"pricing": PRICING if pricing is None else pricing, **config},  # type: ignore[arg-type]
         limit_windows=windows or LimitWindows(),
         fallback_timer=(waits.append if waits is not None else (lambda _ms: None)),
     )
@@ -257,7 +258,9 @@ def test_classifies_only_availability_failures() -> None:
     assert classify(HarnessError("run_not_permitted", "cancelled")) is None
     assert classify(HarnessError("budget_unpriced", "x")) is None
     assert classify(HarnessError("step_deadline_exceeded", "x")) is None
-    assert classify(_wrapped(RuntimeError("s"), HarnessError("step_deadline_exceeded", "x"))) is None
+    assert (
+        classify(_wrapped(RuntimeError("s"), HarnessError("step_deadline_exceeded", "x"))) is None
+    )
     # A transport timeout: the call may have billed.
     assert classify(TimeoutError("read")) is None
     assert classify(ConnectionError("cURL error 28: Operation timed out")) is None
@@ -306,7 +309,7 @@ def test_an_empty_run_list_turns_fallback_off() -> None:
     "entry",
     [
         {"provider": "openai ", "model": "gpt-a"},
-        {"provider": "open​ai", "model": "gpt-a"},
+        {"provider": "open\u200bai", "model": "gpt-a"},
         {"provider": "OpenAI\n", "model": "gpt-a"},
         {"provider": "openai", "model": "gpt-a", "api_key": "x"},
         {"provider": "openai", "model": "gpt-a", "account": 7},
@@ -347,7 +350,7 @@ def test_ships_with_no_fallback_and_the_documented_defaults() -> None:
 @pytest.mark.parametrize("value", [-1, True, 1.5, "2", None])
 def test_refuses_malformed_retry_config(key: str, value: Any) -> None:
     with pytest.raises(ValueError, match=key):
-        AgentRuntime(client=Wire(), modes=modes([]), tools=ToolRegistry(), config={key: value})  # type: ignore[misc]
+        AgentRuntime(client=Wire(), modes=modes([]), tools=ToolRegistry(), config={key: value})  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("capped", [True, False])
@@ -396,9 +399,7 @@ def test_skips_a_binding_that_would_need_a_provider_file_re_uploaded() -> None:
 
     assert wire.models() == ["claude-a"]
     skipped = [event for event in seen if isinstance(event, RunFallbackSkipped)]
-    assert [HarnessEvents.to_dict(event)["reason"] for event in skipped] == [
-        "non_portable_content"
-    ]
+    assert [HarnessEvents.to_dict(event)["reason"] for event in skipped] == ["non_portable_content"]
     assert skipped[0].binding == {"provider": "openai", "model": "gpt-a", "account": None}
     assert not [event for event in seen if isinstance(event, RunFellBack)]
 
@@ -672,7 +673,9 @@ def test_falls_back_in_a_structured_turn() -> None:
     wire = Wire().reply("claude-a", overloaded())
     wire.reply(
         "gpt-a",
-        LlmResponse(text='{"ok":true}', finish_reason="stop", cost_usd=0.0, structured={"ok": True}),
+        LlmResponse(
+            text='{"ok":true}', finish_reason="stop", cost_usd=0.0, structured={"ok": True}
+        ),
     )
     schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
 
@@ -708,3 +711,5 @@ def test_a_child_run_does_not_inherit_the_narrowing() -> None:
     context = RunContext.root("r", RunBudget(6)).with_fallback([])
     assert context.fallback == ()
     assert context.with_fallback(None).fallback is None
+    child = context.for_child(subagent_from_config("helper", {"mode": "chat"}), "parent")
+    assert child.fallback is None
