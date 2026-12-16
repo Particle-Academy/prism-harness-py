@@ -171,6 +171,15 @@ class World:
         return found[0]  # type: ignore[no-any-return]
 
 
+def transcript(session: Session) -> tuple[list[dict[str, Any]], list[bool]]:
+    """The thread's rows and whether the harness wrote each, without the
+    write-ahead started rows this port records before a call runs."""
+    rows = session.thread().rows()
+    entries = session.thread().messages()
+    kept = [index for index, row in enumerate(rows) if "harness_started" not in row]
+    return [rows[index] for index in kept], [entries[index].written_by_harness for index in kept]
+
+
 # -- recovery after tool results ------------------------------------------
 
 
@@ -192,8 +201,7 @@ def test_asks_again_after_a_blank_end_turn_that_follows_tool_results() -> None:
     assert world.tool.ran == 1
     assert len(world.client.requests) == 3
 
-    rows = session.thread().rows()
-    entries = session.thread().messages()
+    rows, written = transcript(session)
     assert [row["type"] for row in rows] == [
         "user",
         "assistant",
@@ -209,7 +217,7 @@ def test_asks_again_after_a_blank_end_turn_that_follows_tool_results() -> None:
     assert rows[4]["content"] == "Please continue."
     assert rows[4].get(ROW_ORIGIN) == "harness"
     assert rows[4].get(ROW_REASON) == "blank_end_turn"
-    assert entries[4].written_by_harness is True
+    assert written[4] is True
     # Beside the message content, never inside it.
     assert "harness" not in rows[4]["content"]
     # Nothing else is marked: the person's prompt and the answer are not.
@@ -217,7 +225,9 @@ def test_asks_again_after_a_blank_end_turn_that_follows_tool_results() -> None:
     assert ROW_BLANK not in rows[5]
     assert ROW_BLANK not in rows[1]
 
-    names = [event.type for event in world.events if event.type in ("run.continued", "run.finished")]
+    names = [
+        event.type for event in world.events if event.type in ("run.continued", "run.finished")
+    ]
     assert names == ["run.continued", "run.finished"]
     (continued,) = world.of(RunContinued)
     assert continued.reason == "blank_end_turn"
@@ -241,7 +251,9 @@ def test_asks_again_after_a_blank_end_turn_that_follows_tool_results() -> None:
 def test_ends_empty_when_every_attempt_is_blank_after_exactly_one_plus_limit_requests(
     limit: int,
 ) -> None:
-    world = World([blank_step() for _ in range(limit + 2)], mode_config={"blank_continuations": limit})
+    world = World(
+        [blank_step() for _ in range(limit + 2)], mode_config={"blank_continuations": limit}
+    )
     session = a_session()
 
     response = world.runtime.send(session, "Hello?")
@@ -301,7 +313,9 @@ def test_limit_zero_turns_continuation_off() -> None:
 
 
 def test_a_run_may_lower_the_mode_limit_and_is_refused_raising_it_before_any_request() -> None:
-    world = World([blank_step(), blank_step(), blank_step()], mode_config={"blank_continuations": 1})
+    world = World(
+        [blank_step(), blank_step(), blank_step()], mode_config={"blank_continuations": 1}
+    )
 
     with pytest.raises(
         ValueError,
@@ -334,7 +348,9 @@ def test_refuses_a_mode_limit_that_is_not_a_whole_number_from_0_to_3(limit: Any)
 
 @pytest.mark.parametrize("limit", [-1, 4, True, False, 1.0, "1", 2**63])
 def test_refuses_a_session_limit_outside_0_to_3(limit: Any) -> None:
-    with pytest.raises(ValueError, match=r"^blank_continuations must be a whole number from 0 to 3\.$"):
+    with pytest.raises(
+        ValueError, match=r"^blank_continuations must be a whole number from 0 to 3\.$"
+    ):
         a_session().using_blank_continuations(limit)
 
 
@@ -343,7 +359,9 @@ def test_a_session_limit_stored_out_of_range_reads_as_not_asked(stored: Any) -> 
     session = a_session()
     session._write("blank_continuations", stored)  # a forged/garbled state value
     assert session.blank_continuations() is None
-    world = World([blank_step(), blank_step(), blank_step()], mode_config={"blank_continuations": 1})
+    world = World(
+        [blank_step(), blank_step(), blank_step()], mode_config={"blank_continuations": 1}
+    )
 
     response = world.runtime.send(session, "Hello?")
 
@@ -373,7 +391,7 @@ def test_sends_the_configured_continuation_text_never_anything_from_the_turn() -
 
     world.runtime.send(session, "Weather in Paris?")
 
-    rows = session.thread().rows()
+    rows, _ = transcript(session)
     assert rows[4]["content"] == "Carry on."
     last = world.client.requests[2].messages[-1]
     assert last["type"] == "user"
@@ -422,11 +440,11 @@ def test_a_listener_that_raises_on_run_continued_never_stops_the_run() -> None:
 
     def explode(event: HarnessEvent) -> None:
         if isinstance(event, RunContinued):
-            raise RuntimeError("listener broke")
+            raise TypeError("listener broke")
 
     world.bus.listen(explode)
 
-    with pytest.warns(UserWarning, match=r"\[run\.continued\]: RuntimeError"):
+    with pytest.warns(UserWarning, match=r"\[run\.continued\]: TypeError"):
         response = world.runtime.send(a_session(), "Weather in Paris?")
 
     assert len(world.client.requests) == 3
