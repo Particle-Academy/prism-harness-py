@@ -21,8 +21,8 @@ class ErrorCode(str, Enum):
 
     #: A lock on a session key could not be acquired before the wait expired.
     SESSION_LOCKED = "session_locked"
-    #: A run's write found that its session lock had lapsed and another
-    #: worker had taken the session since (G-414): nothing of it was stored.
+    #: The run no longer owns its session (G-387 round 18 / G-391.5): its
+    #: lease lapsed and another worker, or the run reaper, took the session.
     SESSION_LOCK_LOST = "session_lock_lost"
     #: A store that reports itself volatile was configured for durable state.
     UNSAFE_STATE_CONFIGURATION = "unsafe_state_configuration"
@@ -136,10 +136,7 @@ class HarnessError(Exception):
 
     @classmethod
     def session_lock_lost(cls) -> HarnessError:
-        """The run no longer owns the session lock it took (G-387 round 18,
-        A1/G-414, the reference's text): its lease lapsed while it ran, and
-        another worker took the session. The write that found it stored
-        nothing."""
+        """The run no longer owns its session (the reference's text, exactly)."""
         return cls(
             ErrorCode.SESSION_LOCK_LOST,
             "session_lock_lost: the harness run no longer owns the session lock.",
