@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ from prism_harness import (
     HarnessError,
     LlmRequest,
     LlmResponse,
+    LlmToolCall,
     MemorySessionStore,
     ModeRegistry,
     Participant,
@@ -47,14 +49,23 @@ class NamedTool:
         return "ok"
 
 
+Reply = Callable[[LlmRequest, int], LlmResponse]
+
+
+def _seen(_request: LlmRequest, _call: int) -> LlmResponse:
+    return LlmResponse(text="Seen.", finish_reason="stop")
+
+
 class Rig:
     def __init__(
         self,
         mode: dict[str, Any] | None = None,
         provider: str = "anthropic",
         model: str = "claude-sonnet-5-5",
+        reply: Reply = _seen,
     ) -> None:
         self.requests: list[LlmRequest] = []
+        self._reply = reply
         modes = ModeRegistry(
             {
                 "default": "chat",
@@ -80,7 +91,7 @@ class Rig:
 
     def _client(self, request: LlmRequest) -> LlmResponse:
         self.requests.append(request)
-        return LlmResponse(text="Seen.", finish_reason="stop")
+        return self._reply(request, len(self.requests))
 
     def session(self) -> Session:
         session = self._harness.for_(Participant("User", 1)).session("chat")
@@ -98,18 +109,27 @@ def test_produces_the_reference_layout_for_every_corpus_vector_byte_for_byte() -
     for name, vector in CORPUS.items():
         given = vector["input"]
         policy = given["policy"]
-        layout = build_prompt_layout(
-            given["provider"],
-            given["model"],
-            given["base"],
-            given["contexts"],
-            CachePolicy(policy["system"], policy["conversation"], policy["key"]),
-            given["toolNames"],
-            given["hostMarks"],
-            given["position"],
-            given["newUserTurn"],
-        )
-        assert json.dumps(layout) == json.dumps(vector["layout"]), name
+
+        def build(given: dict[str, Any] = given, policy: dict[str, str] = policy) -> dict[str, Any]:
+            return build_prompt_layout(
+                given["provider"],
+                given["model"],
+                given["base"],
+                given["contexts"],
+                CachePolicy(policy["system"], policy["conversation"], policy["key"]),
+                given["toolNames"],
+                given["hostMarks"],
+                given["position"],
+                given["newUserTurn"],
+                given.get("sensitive", False),
+            )
+
+        if "error" in vector:
+            with pytest.raises(HarnessError) as refused:
+                build()
+            assert refused.value.code == vector["error"], name
+            continue
+        assert json.dumps(build()) == json.dumps(vector["layout"]), name
 
 
 def test_asks_an_anthropic_client_for_the_system_mark_and_the_moving_mark_by_default() -> None:
@@ -189,6 +209,7 @@ def test_lets_a_session_narrow_and_refuses_a_widening_before_anything_is_sent_or
         {"context_position": "user"},
         {"cache": ["5m"]},
         {"cache": {"system": True}},
+        {"sensitive": True, "cache": {"conversation": "on"}},
     ],
 )
 def test_refuses_a_malformed_cache_declaration_rather_than_caching_anyway(
@@ -291,3 +312,83 @@ def test_does_not_fold_a_lookalike_provider_name_into_a_marked_one() -> None:
     )
     assert layout["systemBlocks"][0]["cacheTtl"] is None
     assert layout["conversationMark"] is False
+
+
+def test_hands_every_request_its_own_layout_a_client_editing_it_never_changes_a_later_step() -> (
+    None
+):
+    seen: list[str] = []
+
+    def careless(request: LlmRequest, call: int) -> LlmResponse:
+        seen.append(json.dumps(request.layout))
+        layout = request.layout
+        assert layout is not None
+        layout["systemBlocks"][0]["text"] = "tampered"
+        layout["systemBlocks"][0]["cacheTtl"] = None
+        layout["dropped"].append({"mark": "system", "reason": "tampered"})
+        layout["conversationMark"] = False
+        if call == 1:
+            return LlmResponse(
+                text="",
+                finish_reason="tool_calls",
+                tool_calls=[LlmToolCall(id="c1", name="lookup", arguments={})],
+            )
+        return LlmResponse(text="Done.", finish_reason="stop")
+
+    rig = Rig(reply=careless)
+    rig.runtime.send(rig.session(), "Hello")
+
+    assert len(rig.requests) == 2
+    # Both steps arrive laid out exactly as the reference lays out this run,
+    # the edits to step 1's copy nowhere in step 2's.
+    reference = json.dumps(CORPUS["seam-two-step-anthropic"]["layout"])
+    assert seen == [reference, reference]
+    assert rig.requests[0].layout is not rig.requests[1].layout
+
+
+def test_never_puts_a_sensitive_modes_context_before_a_mark_or_into_the_key() -> None:
+    policy = CachePolicy.defaults(True)
+    contexts = [{"text": "Ada, diagnosis", "stable": True}]
+    anthropic = build_prompt_layout(
+        "anthropic", "m", "P", contexts, policy, [], [], "conversation", True, True
+    )
+    assert anthropic["systemBlocks"] == [
+        {"text": "P", "stable": True, "cacheTtl": "5m"},
+        {"text": "Ada, diagnosis", "stable": False, "cacheTtl": None},
+    ]
+    assert anthropic["conversationMark"] is False
+
+    ada = build_prompt_layout(
+        "openai", "gpt-4o", "P", contexts, policy, ["t"], [], "conversation", True, True
+    )
+    bob = build_prompt_layout(
+        "openai",
+        "gpt-4o",
+        "P",
+        [{"text": "Bob, diagnosis", "stable": True}],
+        policy,
+        ["t"],
+        [],
+        "conversation",
+        True,
+        True,
+    )
+    assert ada["promptCacheKey"] == bob["promptCacheKey"]
+    assert ada["prefixDigest"] == bob["prefixDigest"]
+    assert ada["contextMessages"] == [{"role": "system", "content": "Ada, diagnosis"}]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"cache_control": {"type": "ephemeral"}}, {"tool_result_cache_type": "ephemeral"}],
+)
+def test_refuses_a_sensitive_run_whose_conversation_would_sit_before_a_host_mark(
+    options: dict[str, Any],
+) -> None:
+    rig = Rig({"sensitive": True, "provider_options": options})
+    session = rig.session()
+    with pytest.raises(HarnessError) as refused:
+        rig.runtime.send(session, "Hello")
+    assert refused.value.code == "cache_policy_widened"
+    assert rig.requests == []
+    assert session.thread().messages() == []
