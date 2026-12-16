@@ -746,18 +746,28 @@ class StoreTaskSource:
 
         return self._locked(hold)
 
-    def hold_claimed(self, run_id: str, call_id: str | None, until: int) -> list[str]:
-        """Hold every task this list has CLAIMED with a live lease (G-391.6):
-        the run ``run_id`` is waiting on tool call ``call_id``, until unix
-        second ``until``. Internal: the runtime calls it when a turn goes
-        pending. The ids it held."""
+    def hold_claimed(
+        self, run_id: str, call_id: str | None, until: int, workers: Iterable[str] = ()
+    ) -> list[str]:
+        """Hold the tasks this list has CLAIMED with a live lease by one of
+        ``workers`` (G-391.6, F11: only claims the run can answer for): the
+        run ``run_id`` is waiting on tool call ``call_id``, until unix second
+        ``until``. Internal: the runtime calls it when a turn goes pending,
+        naming the workers its own complete_task tools act as. The ids it
+        held."""
+        holders = set(workers)
+        if not holders:
+            return []
 
         def hold() -> list[str]:
             stored, records = self._read()
             _expire(records, self._clock(), self._lease_seconds)
             held: list[str] = []
             for record in records:
-                if record.get("state") != TaskState.CLAIMED.value:
+                if (
+                    record.get("state") != TaskState.CLAIMED.value
+                    or record.get("claimed_by") not in holders
+                ):
                     continue
                 record["state"] = TaskState.HELD.value
                 record["held_run"] = run_id
@@ -892,6 +902,12 @@ class TaskCompletionTool:
     @property
     def name(self) -> str:
         return "complete_task"
+
+    @property
+    def worker(self) -> str:
+        """The worker identity this tool releases tasks as. A run that offers
+        it answers for that worker's claims (G-391.6 F11)."""
+        return self._worker
 
     def handle(self, args: dict[str, Any]) -> Any:
         task_id = args.get("task_id")

@@ -32,6 +32,7 @@ from typing import Any
 __all__ = [
     "BAD_DEADLINE",
     "BAD_HANDLE",
+    "CANCELLED_TEXT",
     "DEFAULT_DEADLINE",
     "EXPIRED_TEXT",
     "MAX_DEADLINE",
@@ -51,6 +52,8 @@ BAD_DEADLINE = "Not run: a pending tool's deadline must be between 1 and 86400 s
 BAD_HANDLE = "Not run: a pending tool's handle is malformed."
 NOT_STARTED = "Not run: the tool could not start."
 EXPIRED_TEXT = "Error: the tool did not complete before its deadline."
+#: A pending call of a run cancelled while it waited (G-391.6 review F3).
+CANCELLED_TEXT = "Not run: the run was cancelled before this tool completed."
 
 #: One hour by default, a day at most (tynn review 2026-11-27).
 DEFAULT_DEADLINE = 3600
@@ -160,6 +163,20 @@ def call_for(record: Mapping[str, Any], capability: str) -> int | None:
             stored = "0" * 64
         if hmac.compare_digest(stored, wanted) and found is None:
             found = index
+    return found
+
+
+def was_cancelled(record: Mapping[str, Any], capability: str) -> bool:
+    """Whether ``capability`` was one of a cancelled run's calls (F3): its
+    hash kept, beside no call, only so a late completion reads
+    ``already_done``. Compared in constant time against every kept hash."""
+    wanted = digest(capability)
+    kept = record.get("cancelled")
+    found = False
+    for stored in kept if isinstance(kept, list) else []:
+        if not isinstance(stored, str) or len(stored) != 64:
+            stored = "0" * 64
+        found = hmac.compare_digest(stored, wanted) or found
     return found
 
 

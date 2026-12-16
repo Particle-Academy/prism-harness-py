@@ -137,6 +137,8 @@ def test_a_parked_structured_response_carries_no_raw_steps() -> None:
         "pending_approvals",
         "stopped_because",
         "stopped_code",
+        # G-391.6 A: the calls a turn waits on (views only, never a hash).
+        "awaiting_tool",
         "structured",
     }
     session = a_session()

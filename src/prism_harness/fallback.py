@@ -48,6 +48,7 @@ __all__ = [
     "for_binding",
     "narrowed",
     "parse_fallback",
+    "portable_for",
     "retry_after",
     "status_reason",
 ]
@@ -409,26 +410,41 @@ class LimitWindows:
     def now(self) -> int:
         return int(self._clock()) if self._clock is not None else int(time.time())
 
+    @staticmethod
+    def key_of(binding: FallbackBinding, base_url: str = "") -> str:
+        """Whose windows these are: the binding's account label, its provider
+        and the base URL the host configured for that provider (F10). Two
+        tenants on one provider name with different endpoints never share a
+        window; two on one endpoint share one unless the host sets
+        ``account``."""
+        return binding.window_key() + "\n" + base_url
+
     def observe(
         self,
         binding: FallbackBinding,
         limits: Sequence[RateLimit | Mapping[str, Any]],
         limited: bool = False,
         retry_after: int | None = None,
+        base_url: str = "",
     ) -> None:
         """Record windows read from a response or a 429 (``limited``: the
-        binding is full now, whatever the windows say)."""
-        key, now = binding.window_key(), self.now()
+        binding is full now, whatever the windows say). A window read EMPTY
+        that names no reset holds for :attr:`DEFAULT_RETRY_SECONDS`, then
+        reads unknown again: never full forever."""
+        key, now = self.key_of(binding, base_url), self.now()
         with self._lock:
             windows = self._windows.setdefault(key, {})
             empty = False
             for limit in _limits(list(limits)):
                 if limit.name == "":
                     continue
+                resets = limit.resets_at
+                if resets is None and limit.remaining is not None and limit.remaining <= 0:
+                    resets = now + self.DEFAULT_RETRY_SECONDS
                 windows[limit.name] = {
                     "limit": limit.limit,
                     "remaining": None if limit.remaining is None else max(0, limit.remaining),
-                    "resets_at": limit.resets_at,
+                    "resets_at": resets,
                 }
                 empty = empty or (limit.remaining is not None and limit.remaining <= 0)
             if limited and not empty:
@@ -439,9 +455,9 @@ class LimitWindows:
                     "resets_at": now + (wait or self.DEFAULT_RETRY_SECONDS),
                 }
 
-    def state(self, binding: FallbackBinding) -> str:
+    def state(self, binding: FallbackBinding, base_url: str = "") -> str:
         """``unknown``, ``available`` or ``exhausted``."""
-        key, now = binding.window_key(), self.now()
+        key, now = self.key_of(binding, base_url), self.now()
         with self._lock:
             windows = self._windows.get(key, {})
             known = False
@@ -468,29 +484,34 @@ class LimitWindows:
 # -- the conversation as one binding may receive it ----------------------------
 
 
-def _answered_by(message: Mapping[str, Any]) -> FallbackBinding | None:
+def _marked(message: Mapping[str, Any]) -> bool:
     content = message.get("additional_content")
-    return (
-        FallbackBinding.from_value(content.get(ANSWERED_BY))
-        if isinstance(content, Mapping)
-        else None
-    )
+    return isinstance(content, Mapping) and ANSWERED_BY in content
 
 
-def _belongs(message: Mapping[str, Any], target: FallbackBinding, primary: FallbackBinding) -> bool:
-    answered = _answered_by(message)
-    return target == primary if answered is None else target == answered
+def _belongs(
+    message: Mapping[str, Any], target: FallbackBinding | None, primary: FallbackBinding | None
+) -> bool:
+    """Whether ``message`` (an assistant step) is ``target``'s own. Unmarked:
+    the primary's. Marked: only the binding the mark names, read strictly, so
+    a malformed or forged mark is nobody's (F6)."""
+    if target is None:
+        return False
+    if not _marked(message):
+        return target == primary
+    content = message["additional_content"]
+    return FallbackBinding.from_value(content.get(ANSWERED_BY)) == target
 
 
 def _stripped(message: Mapping[str, Any]) -> dict[str, Any]:
-    """A request copy: same text, same calls (ids, names, arguments, result
-    ids; reasoning dropped), same approval requests, the harness's own
-    additional_content only, no provider options."""
+    """A request copy: same text, same calls (ids, names, arguments; the
+    provider's result ids and reasoning dropped, F7), same approval requests,
+    the harness's own additional_content only, no provider options."""
     copy = dict(message)
     calls = message.get("tool_calls")
     if isinstance(calls, list):
         copy["tool_calls"] = [
-            {**call, "reasoning_id": None, "reasoning_summary": None}
+            {**call, "result_id": None, "reasoning_id": None, "reasoning_summary": None}
             if isinstance(call, Mapping)
             else call
             for call in calls
@@ -506,20 +527,66 @@ def _stripped(message: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def for_binding(
-    messages: Sequence[dict[str, Any]], target: FallbackBinding, primary: FallbackBinding
+    messages: Sequence[dict[str, Any]],
+    target: FallbackBinding | None,
+    primary: FallbackBinding | None,
 ) -> list[dict[str, Any]]:
     """The conversation as ``target`` may receive it (G-415 own content).
 
     An assistant step goes unchanged to the binding that answered it (its
     ``harness_answered_by``), or, with no mark, to the run's PRIMARY; every
-    other binding gets a stripped copy. Copies are request-only: the thread
-    keeps the original. Approval requests are never dropped."""
-    return [
-        _stripped(message)
-        if message.get("type") == "assistant" and not _belongs(message, target, primary)
-        else message
-        for message in messages
-    ]
+    other binding gets a stripped copy, and the results answering that step's
+    calls lose the provider's result ids (F7). Copies are request-only: the
+    thread keeps the original. Approval requests are never dropped."""
+    foreign: set[object] = set()
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        if message.get("type") == "assistant" and not _belongs(message, target, primary):
+            calls = message.get("tool_calls")
+            if isinstance(calls, list):
+                foreign.update(
+                    call.get("id")
+                    for call in calls
+                    if isinstance(call, Mapping) and isinstance(call.get("id"), str)
+                )
+            out.append(_stripped(message))
+        elif message.get("type") == "tool_result" and foreign:
+            out.append(_without_result_ids(message, foreign))
+        else:
+            out.append(message)
+    return out
+
+
+def _without_result_ids(message: Mapping[str, Any], calls: set[object]) -> dict[str, Any]:
+    results = message.get("tool_results")
+    if not isinstance(results, list):
+        return dict(message)
+    return {
+        **message,
+        "tool_results": [
+            {**entry, "tool_call_result_id": None}
+            if isinstance(entry, Mapping) and entry.get("tool_call_id") in calls
+            else entry
+            for entry in results
+        ],
+    }
+
+
+def portable_for(
+    messages: Sequence[dict[str, Any]], provider: str, model: str
+) -> list[dict[str, Any]]:
+    """The conversation as a run WITH NO FALLBACK PLAN may send it to its own
+    binding (F6): unchanged unless the history carries a
+    ``harness_answered_by`` mark, and then each step another binding answered
+    (or whose mark is not readable) is stripped as :func:`for_binding` would.
+    Unmarked steps are this binding's."""
+    if not any(message.get("type") == "assistant" and _marked(message) for message in messages):
+        return list(messages)
+    try:
+        target: FallbackBinding | None = FallbackBinding(provider, model)
+    except ValueError:
+        target = None
+    return for_binding(messages, target, target)
 
 
 def _file_ids(parts: object) -> bool:
@@ -635,6 +702,7 @@ class FallbackPlan:
         timer: FallbackTimer,
         emit: Callable[[HarnessEvent], None],
         identity: Mapping[str, Any],
+        base_urls: Mapping[str, str] | None = None,
     ) -> None:
         self.primary = primary
         self.chain = tuple(chain)
@@ -646,6 +714,10 @@ class FallbackPlan:
         self._emit = emit
         self._identity = dict(identity)
         self._current = primary
+        self._urls = dict(base_urls or {})
+
+    def _url(self, binding: FallbackBinding) -> str:
+        return self._urls.get(binding.provider, "")
 
     @property
     def current(self) -> FallbackBinding:
@@ -682,7 +754,9 @@ class FallbackPlan:
         if reason == RATE_LIMITED:
             found = _rate_limited(failure)
             limits = _attribute(found, "rate_limits") if found is not None else None
-            self._windows.observe(failed, _limits(limits), True, retry_after(failure))
+            self._windows.observe(
+                failed, _limits(limits), True, retry_after(failure), self._url(failed)
+            )
         if reason is None or unsafe or len(attempted) > self._retries:
             return None
         files = carries_provider_files(messages)
@@ -702,7 +776,7 @@ class FallbackPlan:
                     )
                 )
                 continue
-            if self._windows.state(candidate) == LimitWindows.EXHAUSTED:
+            if self._windows.state(candidate, self._url(candidate)) == LimitWindows.EXHAUSTED:
                 self._emit(
                     RunFallbackSkipped(
                         binding=candidate.to_dict(),
@@ -732,7 +806,7 @@ class FallbackPlan:
     def answered(self, binding: FallbackBinding, rate_limits: object) -> None:
         """A step was answered by ``binding``: its limits are read, and the run
         stays on it."""
-        self._windows.observe(binding, _limits(rate_limits))
+        self._windows.observe(binding, _limits(rate_limits), base_url=self._url(binding))
         self._current = binding
 
 

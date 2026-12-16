@@ -40,9 +40,11 @@ from prism_harness.fallback import (
     assert_priced,
     default_timer,
     narrowed,
+    portable_for,
 )
 from prism_harness.modes import AgentMode, ModeRegistry
 from prism_harness.pending_tools import (
+    CANCELLED_TEXT,
     EXPIRED_TEXT,
     MARKER,
     NOT_HERE,
@@ -54,6 +56,7 @@ from prism_harness.pending_tools import (
     deadline_of,
     mint,
     refusal_of,
+    was_cancelled,
     well_formed,
 )
 from prism_harness.pending_tools import view as pending_view
@@ -72,6 +75,7 @@ from prism_harness.subagents import (
     RunContext,
     binding_route,
 )
+from prism_harness.tasks import TaskCompletionTool
 from prism_harness.thread import Thread, ThreadMessage, _record_in_run
 from prism_harness.thread_rows import (
     ARGUMENTS_AS_SENT,
@@ -341,6 +345,11 @@ class RuntimeConfig(TypedDict, total=False):
     #: with a fallback chain refuses to start (``budget_unpriced``) unless
     #: every binding it may be answered by, the primary included, is priced.
     pricing: dict[str, Any]
+    #: The base URL the host's client uses for each provider
+    #: (``{provider: url}``). Limit windows are kept per account, provider AND
+    #: base URL (G-391.6 F10), so two endpoints under one provider name never
+    #: share a window. Unlisted: the empty URL.
+    provider_urls: dict[str, str]
 
 
 class AgentRuntime:
@@ -740,7 +749,7 @@ class AgentRuntime:
         context: RunContext | None = None,
         additional_content: Sequence[object] = (),
         schema: dict[str, Any] | None = None,
-        resume_scope: Sequence[str] | None = None,
+        resume: Mapping[str, Any] | None = None,
     ) -> AgentResponse:
         # A turn is never a runner start's OWN run, even one entered from
         # inside one (a hook or a host callback sending on a session): every
@@ -748,7 +757,7 @@ class AgentRuntime:
         # is one, commits (G-387 round 11).
         with outside_any_start():
             return self._run_turn(
-                session, prompt, tool_names, context, additional_content, schema, resume_scope
+                session, prompt, tool_names, context, additional_content, schema, resume
             )
 
     def _run_turn(
@@ -759,7 +768,7 @@ class AgentRuntime:
         context: RunContext | None,
         additional_content: Sequence[object],
         schema: dict[str, Any] | None,
-        resume_scope: Sequence[str] | None = None,
+        resume: Mapping[str, Any] | None = None,
     ) -> AgentResponse:
         # Refused before a run exists: a bad attachment is a mistake in the call,
         # and it should not cost a run, events or budget.
@@ -938,10 +947,12 @@ class AgentRuntime:
                 offered = self._offer(session, mode, tool_names)[0]
             stored = thread.rows()
             scope = approval_tool_scope(stored)
-            if scope is None and resume_scope is not None:
+            if scope is None and resume is not None:
                 # The turn a settled pending tool resumes offers no tool the
-                # run that went pending was not offered (G-391.6 A).
-                scope = (list(resume_scope), False)
+                # run that went pending was not offered (G-391.6 A, F1): its
+                # stored offer, after narrowing and authorization, is
+                # intersected with what this turn would offer.
+                scope = ([str(name) for name in resume["offer"]], False)
             # The run's step allowance (G-387), from facts the harness wrote
             # itself: what the parked run this turn resumes had used (its own
             # row's count, children included), a child's saved ceiling, the
@@ -953,6 +964,14 @@ class AgentRuntime:
                 facts, forged = self._allowance_facts(
                     session, mode, kind, context, prompt, stored, saved_binding
                 )
+                if resume is not None:
+                    # The run that went pending is the SAME run (F1): what it
+                    # had used counts against the same cap, and what its
+                    # agent had spent against the same ceiling.
+                    facts["used"] = max(int(facts["used"]), int(resume["steps_used"]))
+                    spend = resume.get("agent_spend")
+                    if run.agent is not None and spend is not None:
+                        run.ledger.carry_agent_spend(run.agent, *carried_agent_spend(spend))
             claimed = started is not None
             if kind != "runner" and facts["saved_ceiling"] is not None and not forged:
                 # A child's saved ceiling is its DELEGATION's budget: the
@@ -981,6 +1000,7 @@ class AgentRuntime:
             # spent on the context since then count against the child.
             begin_steps = run.ledger.steps if started is None else int(started["base"])
             self._trees.members[run_id]["begin_steps"] = begin_steps
+            self._trees.members[run_id]["context_kind"] = kind
             self._trees.members[run_id]["child_claim"] = claimed
             # A root run opens a tree; any turn on a child session the runner
             # did not start (an answer, a new message, or a host context)
@@ -1656,6 +1676,13 @@ class AgentRuntime:
                 )
             answered_by: FallbackBinding | None = None
             if fallback is None:
+                # With no plan, history another binding answered still goes
+                # out stripped of its own content (G-391.6 F6).
+                request = replace(request, messages=portable_for(request.messages, provider, model))
+                if run.budget.max_output_tokens_per_call is not None:
+                    object.__setattr__(
+                        request, "_max_output_tokens", run.budget.max_output_tokens_per_call
+                    )
                 response = self._client(request)
                 run.ledger.record_steps(1)
                 run.ledger.record_cost(response.cost_usd, run.agent)
@@ -1734,13 +1761,8 @@ class AgentRuntime:
                 # from the allowance recorded when it began and what its
                 # ledger gained since. harness_steps_used is what decides the
                 # resume; harness_steps_left is reported, never read.
-                parked_as = self._trees.member(run_id)
-                allotted = parked_as.get("allowance") if parked_as is not None else None
-                if parked_as is not None and isinstance(allotted, dict):
-                    took = run.ledger.steps - int(parked_as["begin_steps"])
-                    at_park = _allowance(
-                        {**allotted["facts"], "took": took}, bool(allotted["forged"])
-                    )
+                at_park = self._at_park(run, run_id)
+                if at_park is not None:
                     row["harness_steps_used"] = at_park["used_at_park"]
                     row["harness_steps_left"] = at_park["left_at_park"]
                 # What a resume needs to continue this run as the same run.
@@ -1984,6 +2006,17 @@ class AgentRuntime:
                 # with no document yet, as a spent one does.
                 return parked if schema is None else _structured(parked, None)
 
+    def _at_park(self, run: RunContext, run_id: str) -> dict[str, Any] | None:
+        """The run's allowance as it parks (G-387): the steps it has used,
+        children included, and what it leaves. None when the run has no
+        recorded allowance."""
+        parked_as = self._trees.member(run_id)
+        allotted = parked_as.get("allowance") if parked_as is not None else None
+        if parked_as is None or not isinstance(allotted, dict):
+            return None
+        took = run.ledger.steps - int(parked_as["begin_steps"])
+        return _allowance({**allotted["facts"], "took": took}, bool(allotted["forged"]))
+
     def _assert_not_parked_elsewhere(
         self,
         thread: Thread,
@@ -2047,6 +2080,7 @@ class AgentRuntime:
                 "root_run_id": run.root_run_id,
                 "harness_agent": session.agent,
             },
+            self._settings(session).get("provider_urls"),
         )
 
     def _attempts(
@@ -2663,7 +2697,10 @@ class AgentRuntime:
             return tool_result_entry(call, refusal)
         deadline = pending.deadline_seconds
         assert isinstance(deadline, int)
-        nonce, capability, hashed = mint()
+        # The capability lives in ONE place, a list cleared on every exit of
+        # this frame (F2): a traceback taken later, frame locals included,
+        # reads an empty list.
+        nonce, secret, hashed = _minted()
         entry: dict[str, Any] = {
             "id": nonce,
             "hash": hashed,
@@ -2686,16 +2723,24 @@ class AgentRuntime:
             live.put_pending_tool_record(record)
             return True
 
-        # DURABLE BEFORE THE JOB STARTS.
-        if not session.lock(write, *self._locks(session)):
-            return tool_result_entry(call, NOT_HERE)
+        forget = functools.partial(_forget_pending, session, nonce, *self._locks(session))
         try:
-            pending.start(capability)
+            # DURABLE BEFORE THE JOB STARTS.
+            if not session.lock(write, *self._locks(session)):
+                return tool_result_entry(call, NOT_HERE)
+            pending.start(secret[0])
         except Exception:  # noqa: BLE001 - its text is never read: it may carry the capability
-            _quietly(functools.partial(_forget_pending, session, nonce, *self._locks(session)))
+            secret.clear()
+            _quietly(forget)
             return tool_result_entry(call, NOT_STARTED)
+        except BaseException as stop:  # noqa: BLE001 - re-raised, stripped
+            # Host code stopping the process: it propagates, but stripped of
+            # anything start put in it (its message, its frames, its chain).
+            secret.clear()
+            _quietly(forget)
+            raise _stripped_stop(stop) from None
         finally:
-            capability = ""
+            secret.clear()
         opened.append(entry)
         return tool_result_entry(call, MARKER + nonce)
 
@@ -2729,6 +2774,8 @@ class AgentRuntime:
             and result["result"][len(MARKER) :] in by_nonce
         ]
 
+        resume = self._resume_facts(run, run_id, offered)
+
         def change(live: Session) -> list[dict[str, Any]]:
             record = live.pending_tool_record()
             if record is None or record.get("run_id") != run_id:
@@ -2756,6 +2803,7 @@ class AgentRuntime:
                     "asks": bool(requests),
                     "child": run.parent_run_id is not None,
                     "tool_names": [tool.name for tool in offered],
+                    "resume": resume,
                 }
             )
             live.put_pending_tool_record(record)
@@ -2766,7 +2814,12 @@ class AgentRuntime:
         call_ids = [str(call.get("tool_call_id")) for call in held]
         # The session's claimed tasks wait with the turn: never reclaimed or
         # lease-expired while their tool runs outside it.
-        session.tasks().hold_claimed(run_id, call_ids[0] if call_ids else None, max(deadlines))
+        # Only claims this run can answer for (F11): those held by a worker
+        # its own complete_task tool acts as. Until the latest deadline.
+        workers = {tool.worker for tool in offered if isinstance(tool, TaskCompletionTool)}
+        session.tasks().hold_claimed(
+            run_id, call_ids[0] if call_ids else None, max(deadlines), workers
+        )
         session.await_tool(run_id, called)
         self._plans.after_turn(session)
         self._settle_child(session, run_id)
@@ -2807,6 +2860,38 @@ class AgentRuntime:
         )
         return parked if schema is None else _structured(parked, None)
 
+    def _resume_facts(
+        self, run: RunContext, run_id: str, offered: Sequence[HarnessTool]
+    ) -> dict[str, Any] | None:
+        """What an automatic resume needs to continue this run as the SAME
+        run (F1): its effective offer, the steps it has used and what its
+        agent has spent. None when any part of the run's context cannot be
+        persisted faithfully: a context the host handed in (its ledger, cap,
+        allowance and fallback narrowing live in the host's object) or a run
+        with no recorded allowance. Such a turn is settled, never resumed
+        here: the host resumes it with its own context."""
+        member = self._trees.member(run_id)
+        at_park = self._at_park(run, run_id)
+        if (
+            member is None
+            or member.get("context_kind") != "none"
+            or run.fallback is not None
+            or at_park is None
+        ):
+            return None
+        return {
+            "offer": [tool.name for tool in offered],
+            "steps_used": int(at_park["used_at_park"]),
+            "agent_spend": (
+                {
+                    "cost_usd": run.ledger.agent_cost_usd(run.agent),
+                    "unmetered_runs": run.ledger.agent_unmetered_runs(run.agent),
+                }
+                if run.agent is not None
+                else None
+            ),
+        }
+
     def complete_tool(self, session: Session, capability: str, output: object) -> CompleteOutcome:
         """Complete a tool that outlasted its turn, with the capability its
         ``start`` was handed and the job's output (a string, or anything
@@ -2833,12 +2918,14 @@ class AgentRuntime:
         def change(live: Session) -> tuple[CompleteOutcome, dict[str, Any] | None]:
             record = live.pending_tool_record()
             index = call_for(record, capability) if record is not None else None
+            if record is not None and index is None and was_cancelled(record, capability):
+                return CompleteOutcome.ALREADY_DONE, None
             if record is None or index is None:
                 return CompleteOutcome.UNKNOWN, None
             calls = calls_of(record)
             call = calls[index]
             status = call.get("status")
-            if status in ("done", "expired"):
+            if status in ("done", "expired", "cancelled"):
                 return CompleteOutcome.ALREADY_DONE, None
             if status != "pending":
                 return CompleteOutcome.UNKNOWN, None
@@ -2876,6 +2963,47 @@ class AgentRuntime:
             self._resume(session, settled)
         return count
 
+    def cancel_awaiting_tool(self, session: Session, run_id: str) -> bool:
+        """Cancel run ``run_id`` while it waits on tools that outlast its turn
+        (G-391.6 review F3). Under the session lock: every pending call is
+        settled with :data:`~prism_harness.pending_tools.CANCELLED_TEXT`, the
+        held step is recorded, held tasks return to their worker, the stored
+        hashes are dropped and the run ends ``cancelled``. It NEVER resumes;
+        a later completion with any of its capabilities is ``already_done``.
+        False when the session is not waiting on that run.
+
+        This port has no general run cancel yet (G-285): this is the one
+        state in which a run can be cancelled from outside its process."""
+        now = self._pending_now()
+
+        def change(live: Session) -> bool:
+            record = live.pending_tool_record()
+            if record is None or record.get("run_id") != run_id or not record.get("held"):
+                return False
+            for call in calls_of(record):
+                if call.get("status") in ("pending", "starting"):
+                    call["status"], call["output"] = "cancelled", CANCELLED_TEXT
+            _record_held(live, record)
+            # Kept, with every call settled and no hash, so a late completion
+            # reads already_done rather than unknown.
+            live.put_pending_tool_record(
+                {
+                    "run_id": run_id,
+                    "held": [],
+                    "calls": [],
+                    "cancelled": [
+                        call.get("hash")
+                        for call in calls_of(record)
+                        if isinstance(call.get("hash"), str)
+                    ],
+                    "cancelled_at": now,
+                }
+            )
+            live.cancel_awaiting_run(run_id)
+            return True
+
+        return bool(session.lock(change, *self._locks(session, self._completion_wait(session))))
+
     def pending_tools(self, session: Session) -> list[dict[str, Any]]:
         """The calls this session's turn is waiting on. Never a capability
         and never its hash."""
@@ -2889,7 +3017,8 @@ class AgentRuntime:
         """The turn continues as exactly an empty-prompt send, unless the
         held step asks a person, the run is a subagent child's (its parent
         decides), or the session's run is no longer that run awaiting tools."""
-        if settled.get("asks") or settled.get("child"):
+        facts = settled.get("resume")
+        if settled.get("asks") or settled.get("child") or not isinstance(facts, Mapping):
             return
         session._cached_state = None
         current = session.run()
@@ -2899,15 +3028,8 @@ class AgentRuntime:
             or current.get("status") != "awaiting_tool"
         ):
             return
-        names = settled.get("tool_names")
         try:
-            self._turn(
-                session,
-                "",
-                resume_scope=[name for name in names if isinstance(name, str)]
-                if isinstance(names, list)
-                else None,
-            )
+            self._turn(session, "", resume=facts)
         except Exception as failure:  # noqa: BLE001 - reported; the result stays recorded
             logging.getLogger(__name__).warning(
                 "A turn resumed after its pending tools settled failed: %s.", class_label(failure)
@@ -3005,6 +3127,27 @@ _Unresolved = tuple[
     bool,
     list[int],
 ]
+
+
+def _minted() -> tuple[str, list[str], str]:
+    """A fresh call nonce, the capability in a clearable list, and its hash."""
+    nonce, capability, hashed = mint()
+    return nonce, [capability], hashed
+
+
+def _stripped_stop(stop: BaseException) -> BaseException:
+    """``stop``'s class, with nothing ``start`` could have put in it: no
+    arguments, no traceback, no cause or context (F2)."""
+    try:
+        bare = type(stop)()
+    except Exception:  # noqa: BLE001 - a class that needs arguments
+        bare = stop
+        bare.args = ()
+    bare.__traceback__ = None
+    bare.__cause__ = None
+    bare.__context__ = None
+    bare.__suppress_context__ = True
+    return bare
 
 
 def _expire_overdue(record: dict[str, Any], now: int) -> int:
@@ -3505,6 +3648,12 @@ def _validate_runtime_config(config: Mapping[str, object]) -> None:
     pricing = config.get("pricing")
     if pricing is not None and not isinstance(pricing, Mapping):
         raise ValueError("Agent pricing must be a map of provider to model to price.")
+    urls = config.get("provider_urls")
+    if urls is not None and (
+        not isinstance(urls, Mapping)
+        or not all(isinstance(key, str) and isinstance(url, str) for key, url in urls.items())
+    ):
+        raise ValueError("Agent provider_urls must be a map of provider name to base URL.")
     for key in ("lock_ttl", "lock_wait"):
         if key in config:
             value = config[key]

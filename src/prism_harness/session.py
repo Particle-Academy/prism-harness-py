@@ -228,7 +228,15 @@ class Session:
             if self._address_index is not None
             else self._durable
         )
-        return Thread(store, f"{self.key()}:thread")
+        return Thread(store, f"{self.key()}:thread", self._refuse_while_pending)
+
+    def _refuse_while_pending(self) -> None:
+        """A thread is not cleared while a turn waits on a tool that outlasts
+        it (G-391.6 F8): its held step belongs to this conversation. Settle it
+        first (complete it, let its deadline pass, or cancel the run)."""
+        record = self.pending_tool_record()
+        if record is not None and record.get("held"):
+            raise HarnessError.awaiting_tool()
 
     def find_thread(self) -> Thread | None:
         thread = self.thread()
@@ -1071,6 +1079,11 @@ class Session:
             "awaiting_tool",
             {"finish_reason": "awaiting_tool", "tool_calls": list(tool_calls)},
         )
+
+    def cancel_awaiting_run(self, run_id: str) -> Session:
+        """Internal: the run that waited on tools ended ``cancelled``
+        (G-391.6 F3)."""
+        return self._finish_run(run_id, "cancelled", {"finish_reason": "cancelled"})
 
     # -- tools that outlast their turn (G-391.6 A) ----------------------------
 

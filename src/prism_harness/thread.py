@@ -86,9 +86,12 @@ class Thread:
     not a retry afterwards.
     """
 
-    def __init__(self, store: SessionStore, key: str) -> None:
+    def __init__(
+        self, store: SessionStore, key: str, before_clear: Callable[[], None] | None = None
+    ) -> None:
         self._store = store
         self._key = key
+        self._before_clear = before_clear
 
     @property
     def key(self) -> str:
@@ -244,6 +247,9 @@ class Thread:
         ephemeral half. Losing a thread is not a cache miss and must never be a
         side effect of clearing session state.
         """
+
+        if self._before_clear is not None:
+            self._before_clear()
 
         def empty() -> None:
             stored = self._store.get(self._key) or {}

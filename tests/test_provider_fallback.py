@@ -718,7 +718,6 @@ def test_a_child_run_does_not_inherit_the_narrowing() -> None:
     assert child.fallback is None
 
 
-
 # -- independent review of G-391.6 (F4, F6, F7, F10) --------------------------------
 
 
@@ -750,7 +749,7 @@ def test_f4_a_tool_that_fails_like_a_provider_never_triggers_a_fallback() -> Non
         modes=modes(SECONDARY, tools=["tick", "boom"]),
         tools=ToolRegistry().register(Tick(wire)).register(Boom()),
         events=events,
-        config={"pricing": PRICING},  # type: ignore[typeddict-item]
+        config={"pricing": PRICING},
         limit_windows=LimitWindows(),
         fallback_timer=lambda _ms: None,
     )
@@ -871,7 +870,7 @@ def test_f10_windows_are_keyed_by_the_providers_base_url_too() -> None:
     windows = LimitWindows(lambda: 100)
     full = Wire().reply("claude-a", ProviderUnavailable(kind="rate_limited", status=429))
     full.reply("gpt-a", text("ok"))
-    tenant_a = {"provider_urls": {"anthropic": "https://a.example/v1"}}
+    tenant_a: dict[str, Any] = {"provider_urls": {"anthropic": "https://a.example/v1"}}
     a_runtime(full, SECONDARY, windows=windows, **tenant_a).send(a_session(), "go")
 
     events = HarnessEvents()
@@ -880,7 +879,7 @@ def test_f10_windows_are_keyed_by_the_providers_base_url_too() -> None:
     # gpt-a, it is skipped there and eligible at tenant B's.
     back = [{"provider": "anthropic", "model": "claude-a"}]
     wire = Wire().reply("gpt-a", overloaded()).reply("claude-a", text("from b"))
-    other = {"provider_urls": {"anthropic": "https://b.example/v1"}}
+    other: dict[str, Any] = {"provider_urls": {"anthropic": "https://b.example/v1"}}
     response = a_runtime(wire, back, events, windows, **other).send(
         a_session("openai", "gpt-a"), "go"
     )
@@ -889,8 +888,6 @@ def test_f10_windows_are_keyed_by_the_providers_base_url_too() -> None:
 
     again = Wire().reply("gpt-a", overloaded())
     with pytest.raises(ProviderUnavailable):
-        a_runtime(again, back, events, windows, **tenant_a).send(
-            a_session("openai", "gpt-a"), "go"
-        )
+        a_runtime(again, back, events, windows, **tenant_a).send(a_session("openai", "gpt-a"), "go")
     skipped = [event for event in seen if isinstance(event, RunFallbackSkipped)]
     assert [event.reason for event in skipped] == ["limit_exhausted"]

@@ -37,12 +37,12 @@ from prism_harness import (
     ModeRegistry,
     Participant,
     PrismHarness,
-    Session,
-    StoreTaskSource,
     RunBudget,
     RunContext,
-    TaskOutcome,
+    Session,
+    StoreTaskSource,
     TaskCompletionTool,
+    TaskOutcome,
     TaskState,
     ToolRegistry,
     record_approval,
@@ -51,10 +51,10 @@ from prism_harness.events import RunAwaitingTool, RunFinished, RunStarted
 from prism_harness.pending_tools import (
     BAD_DEADLINE,
     BAD_HANDLE,
+    CANCELLED_TEXT,
     EXPIRED_TEXT,
     NOT_HERE,
     NOT_STARTED,
-    CANCELLED_TEXT,
     CompleteOutcome,
     PendingTool,
     pending_tool,
@@ -624,7 +624,7 @@ def test_lease_expiry_ignores_a_held_task_until_its_hold_ends() -> None:
     tasks = StoreTaskSource(store, "s:tasks", lease_seconds=60, clock=lambda: now["t"])
     tasks.add("job", "t-1")
     tasks.claim("worker-a")
-    assert tasks.hold_claimed("run-1", "c1", 1_005_000) == ["t-1"]
+    assert tasks.hold_claimed("run-1", "c1", 1_005_000, ["worker-a"]) == ["t-1"]
 
     now["t"] = 1_000_061  # the claim's lease has lapsed: a held task ignores it
     task = tasks.find("t-1")
@@ -650,7 +650,7 @@ def test_a_held_task_records_its_fields_and_drops_them_when_released() -> None:
     tasks = StoreTaskSource(store, "s:tasks", lease_seconds=60, clock=lambda: 100.0)
     tasks.add("job", "t-1")
     tasks.claim("worker-a")
-    tasks.hold_claimed("run-1", "c1", 5000)
+    tasks.hold_claimed("run-1", "c1", 5000, ["worker-a"])
 
     stored = store.get("s:tasks")
     assert stored is not None
@@ -810,7 +810,6 @@ def test_a_resume_that_fails_is_reported_by_class_and_the_completion_still_count
     assert "secret-detail" not in caplog.text
 
 
-
 # -- independent review of G-391.6 (F1, F2, F3, F8, F11) ---------------------------
 
 
@@ -867,10 +866,19 @@ class Abort(BaseException):
 
 def test_f2_the_capability_never_reaches_an_exception_a_traceback_or_a_repr() -> None:
     world = World()
-    seen: list[str] = []
+
+    class Vault:
+        """Keeps the capability out of this test's own frame locals' repr."""
+
+        value = ""
+
+        def __repr__(self) -> str:
+            return "Vault()"
+
+    vault = Vault()
 
     def start(capability: str) -> None:
-        seen.append(capability)
+        vault.value = capability
         raise Abort(f"stopping with {capability}")
 
     class Stopper:
@@ -894,8 +902,8 @@ def test_f2_the_capability_never_reaches_an_exception_a_traceback_or_a_repr() ->
     formatted = "".join(
         traceback.TracebackException.from_exception(raised.value, capture_locals=True).format()
     )
-    assert len(seen) == 1
-    for form in _encodings(seen[0]):
+    assert vault.value.startswith("phc_")
+    for form in _encodings(vault.value):
         assert form not in formatted
         assert form not in repr(raised.value)
         assert form not in str(raised.value)
@@ -922,7 +930,10 @@ def test_f3_cancelling_a_run_awaiting_tools_settles_every_call_and_never_resumes
     assert len(client.sent) == 1
     assert world.resumes(held.run_id) == []
     assert world.session.pending_tools() == []
-    assert world.stored_record() is None
+    # What is kept is no call: only the hashes, so a late completion reads
+    # already_done. Never an output.
+    kept = world.stored_record()
+    assert kept is None or (kept["held"] == [] and kept["calls"] == [])
     run = world.session.run()
     assert run is not None and run["status"] == "cancelled"
     back = tasks.find("t-1")
