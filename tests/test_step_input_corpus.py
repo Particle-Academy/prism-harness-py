@@ -77,3 +77,13 @@ def test_only_a_plain_user_message_is_accepted() -> None:
     ):
         assert text_of(hostile, DEFAULT_MAX_BYTES) is None, hostile
     assert text_of("a" * 10, 9) is None
+
+
+def test_finds_what_a_delivery_already_recorded_as_the_corpus_pins() -> None:
+    # Imported here so the rest of the corpus stays green without it.
+    from prism_harness.injected_input import already_recorded
+
+    cases = corpus()["delivery_dedup"]
+    assert len(cases) >= 10
+    for case in cases:
+        assert already_recorded(case["entries"], case["rows"]) == case["expected"], case["name"]

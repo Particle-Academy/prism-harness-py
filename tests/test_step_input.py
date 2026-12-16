@@ -821,3 +821,109 @@ def test_never_takes_the_continue_step_for_a_run_cancelled_during_its_last_step(
     assert outcomes == ["queued", "ok"]
     assert len(world.requests) == 1
     assert len(world.pending()) == 1
+
+
+class FailingInbox(FileSessionStore):
+    """A durable store that dies on any write to the inbox: the worker dies
+    between recording a message and clearing it."""
+
+    def put(self, key: str, payload: dict[str, Any], ttl_seconds: float | None = None) -> None:
+        if key.endswith(":inject"):
+            raise RuntimeError("the worker died")
+        super().put(key, payload, ttl_seconds)
+
+    def forget(self, key: str) -> None:
+        if key.endswith(":inject"):
+            raise RuntimeError("the worker died")
+        super().forget(key)
+
+
+def test_delivers_exactly_once_when_the_worker_dies_between_record_and_removal() -> None:
+    world = World()
+    outcome: list[str] = []
+    world.during["search"] = lambda: outcome.append(world.inject("Exactly once."))
+    world.calls(("search", {"query": "tigers"}))
+    world.text("Answered.")
+    directory = world.directory
+    dying = PrismHarness(
+        drivers={
+            "files": lambda: FileSessionStore(directory),
+            "failing": lambda: FailingInbox(directory),
+        },
+        stores={"ephemeral": "files", "durable": "failing"},
+    )
+    worker = (
+        dying.for_(Participant("User", 1))
+        .session("chat")
+        .using_mode("chat")
+        .using_provider("openai")
+        .using_model("gpt-4o")
+    )
+
+    with pytest.raises(RuntimeError, match="the worker died"):
+        world.runtime().send(worker, "go")
+
+    # Recorded, and still in the inbox: the crash window.
+    assert outcome == ["queued"]
+    assert json.dumps(world.session().thread().rows()).count("Exactly once.") == 1
+    assert len(world.pending()) == 1
+
+    world.script = [world.script[0], world.script[1]]
+    world.text("Next.")
+    world.during.clear()
+    assert world.turn("send", "Again.") is False
+
+    last = world.shape(len(world.requests) - 1)
+    assert last.count("user:Exactly once.") == 1
+    assert json.dumps(world.session().thread().rows()).count("Exactly once.") == 1
+    assert world.pending() == []
+
+
+def test_never_lets_a_host_row_naming_the_real_id_suppress_a_real_message() -> None:
+    world = World()
+
+    def on_request(index: int) -> None:
+        if index != 1:
+            return
+        assert world.inject("The real message.") == "queued"
+        real = world.pending()[0]["id"]
+        # A host row naming the real id, with other words.
+        world.session().thread().record(
+            [
+                {
+                    "type": "user",
+                    "content": "Something else.",
+                    "injected": {"id": real, "origin": "person"},
+                }
+            ],
+            world.run_id(),
+        )
+
+    world.on_request = on_request
+    world.text("First.")
+    world.text("Second.")
+
+    assert world.turn("send") is False
+    world.on_request = None
+    assert world.turn("send", "Again.") is False
+
+    assert "user:The real message." in world.shape(1)
+    assert world.pending() == []
+
+
+def test_the_injected_row_names_its_inbox_entry() -> None:
+    world = World()
+    ids: list[str] = []
+
+    def during() -> None:
+        world.inject("Named.")
+        ids.append(world.pending()[0]["id"])
+
+    world.during["search"] = during
+    world.calls(("search", {"query": "tigers"}))
+    world.text("Done.")
+    world.turn("send")
+
+    (_, entry), *_ = _injected_rows(world)
+    assert list(entry.message["injected"]) == ["id", "origin", "injected_at", "after_step"]
+    assert entry.message["injected"]["id"] == ids[0]
