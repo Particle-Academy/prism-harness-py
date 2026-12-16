@@ -41,7 +41,8 @@ from prism_harness import (
     tool_result_entry,
     tool_result_row,
 )
-from prism_harness.thread_rows import ARGUMENTS_AS_SENT
+from prism_harness.events import HarnessEvents, ToolApprovalAsked
+from prism_harness.thread_rows import ARGUMENTS_AS_SENT, pending_approval_ids
 
 CORPUS = json.loads(
     (Path(__file__).parent / "fixtures" / "harness-approval-pairing.json").read_text(
@@ -149,10 +150,51 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
         stores={"ephemeral": "memory", "durable": "files"},
     )
     session = harness.for_(Participant("User", 1)).session("corpus")
-    runtime = AgentRuntime(client=client, modes=modes, tools=tools)
+    events = HarnessEvents()
+    runtime = AgentRuntime(client=client, modes=modes, tools=tools, events=events)
+    # 0.7.0 (G-387 round 18, A20): a host records the decision of every
+    # pending approval while the parking send stops, before it returns. A
+    # parking turn here emits no RunFinished (the reference's hook), so the
+    # window is its ToolApprovalAsked, emitted once the step is written.
+    window = {"approved_in_window": True, "denied_in_window": False}.get(str(row.get("supersede")))
+    if window is not None:
+        decided: list[bool] = []
+
+        def in_window(event: object) -> None:
+            if isinstance(event, ToolApprovalAsked) and not decided:
+                decided.append(True)
+                ids = pending_approval_ids(session.thread().rows())
+                # AFTER the step is written: its requests are pending.
+                assert ids, "the window opened before the step was written"
+                for approval_id in ids:
+                    record_approval(session, approval_id, window)
+
+        events.listen(in_window)
 
     parked = runtime.send(session, "go")
     pending = parked.pending_approvals
+    if window is not None:
+        # BEFORE the turn's post-batch re-read: the decision is in the thread
+        # by the time send() returns, and the turn read it (it lists nothing
+        # undecided of its own step).
+        assert decided, "no decision was recorded in the window"
+        assert pending_approval_ids(session.thread().rows()) == []
+    turn = {
+        "awaiting_approval": parked.finish_reason == "awaiting_approval",
+        "pending": len(pending),
+        "decided_awaiting_resume": parked.decided_awaiting_resume,
+        "stopped_because": parked.stopped_because,
+    }
+    if window is not None:
+        # The approvals the step issued, read from the thread: the turn lists
+        # none (every one was decided in the window).
+        issued = [
+            request["approval_id"]
+            for message in session.thread().rows()
+            if message.get("type") == "assistant"
+            for request in message.get("tool_approval_requests") or []
+        ]
+        runtime.send(session, "")
     # DECISION B (0.2.0): a row that supersedes the parked step, recorded by a
     # host (outside the run that owns the step), or a new message.
     supersede = row.get("supersede")
@@ -324,11 +366,12 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
             continue
         for response in entry.message.get("tool_approval_responses", []):
             recorded.setdefault(response["approval_id"], response["approved"] is True)
+    ids = issued if window is not None else [approval.id for approval in pending]
     outcome: dict[str, Any] = {
-        "approvals": len(pending),
+        "approvals": len(ids),
         "free": free.count,
         "ran": sorted(ran),
-        "decided": [recorded.get(approval.id) for approval in pending],
+        "decided": [recorded.get(approval_id) for approval_id in ids],
     }
     if "supersede" in row or later is not None:
         # The result each call of a step ended with, in call order: its first
@@ -344,6 +387,8 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
         # later step's rounds first. Python records decisions one by one (it
         # has no batch call): a round is refused when any of its decisions is.
         outcome["refusals"] = refusals
+    if window is not None:
+        outcome["turn"] = turn
     if supersede in ("concurrent_user", "concurrent_text"):
         outcome["sent"] = answers_every_call(sent)
     return outcome
