@@ -313,6 +313,10 @@ def _framed(error: BaseException) -> tuple[str, str]:
             reason.format(depth=MAX_DEPTH),
         )
     code = harness_code(error)
+    if code == "run_cancelled":
+        # A person cancelled the tree (G-285): the child stopped, and the
+        # parent stops at its own next check on the same ledger.
+        return "cancelled", REASONS["cancelled"]
     if code is not None and code in CEILINGS:
         # Its agent's ceiling ran out while it ran: a gate on the tree, not
         # the child's failure, and only that agent stops.

@@ -31,6 +31,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from prism_harness.errors import HarnessError
 from prism_harness.plans import budget
 from prism_harness.run_starts import StartRefused
 from prism_harness.stores.base import SessionStore
@@ -47,6 +48,7 @@ __all__ = [
     "membership",
     "saved_refs",
     "saved_tree",
+    "tree_cancelled",
 ]
 
 _log = logging.getLogger("prism_harness.run_trees")
@@ -321,6 +323,10 @@ class RunTrees:
         resumed = route == "open" and tree["run"] != run_id
         if route == "open" and (resumed or _record_of(session, tree) is not None):
             route = "continue"
+        # A turn continuing a run tree a person cancelled never runs (G-285):
+        # the person stopped the whole tree, this run included.
+        if route == "continue" and tree_cancelled(session, tree):
+            raise HarnessError.run_cancelled()
         ledger = run.ledger
         entry: dict[str, Any] = {
             "session": session.key(),
@@ -622,6 +628,13 @@ def _write(
         return result
 
     return store.with_lock(key, swap, 10, 5)
+
+
+def tree_cancelled(session: Session, tree: Mapping[str, str] | None) -> bool:
+    """Whether a person cancelled a run of this run tree (G-285): read from
+    the durable mark :meth:`Session.cancel` writes, kept apart from the tree's
+    budget record and never evicted."""
+    return tree is not None and session.tree_cancelled(tree)
 
 
 def _key(tree: Tree) -> str:

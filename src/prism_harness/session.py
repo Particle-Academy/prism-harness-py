@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import secrets
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -10,21 +11,78 @@ from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Any, TypeVar
 
 from prism_harness.address import ParticipantRef, SessionAddress
-from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
+from prism_harness.address_index import (
+    IndexedSessionStore,
+    IndexLockScopeUnsupported,
+    StoreAddressIndex,
+    store_lock_rank,
+)
 from prism_harness.errors import HarnessError
+from prism_harness.events import HarnessEvents, RunCancelled, RunCancelRequested
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
 from prism_harness.thread import Thread
+from prism_harness.thread_rows import (
+    decided_unresolved_ids,
+    ended_approval_ids,
+    first_decisions,
+    in_progress_calls,
+    is_tool_step,
+    last_tool_step,
+    pending_approval_ids,
+    requested_step,
+    started_calls,
+    superseded_approval_ids,
+)
 
-__all__ = ["Participant", "Session"]
+__all__ = ["CancelOutcome", "Participant", "Session"]
 
 #: How many runs' trees a session keeps in its durable half (G-381).
 _RUN_TREE_HISTORY = 20
 
+#: How many run ids a session remembers (G-285), so cancel() can tell one of
+#: its own earlier runs (``not-running``) from an id it never issued
+#: (``refused``); and how many cancel flags it keeps. The PHP reference's bound.
+RUN_HISTORY = 20
+
+#: The run id this port issues: a lowercase RFC 4122 v4 UUID, matched in full
+#: (G-285). Nothing is trimmed or folded first, so a padded, upper-cased or
+#: newline-terminated copy of a real id is refused like a made-up one.
+_RUN_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+_SCOPE_RANKS = {"process": 0, "host": 1, "distributed": 2}
+
+#: Beside a run slot that :meth:`Session.cancel` settled itself (a run parked
+#: on a person, G-285): that cancel announced its end, so no process running
+#: what is left of it announces it again.
+_SETTLED_BY_CANCEL = "settled_by_cancel"
+
 R = TypeVar("R")
+
+
+class CancelOutcome(str, Enum):
+    """What :meth:`Session.cancel` did (G-285). The values are the wire
+    strings every port returns."""
+
+    #: The cancel flag is set: the run stops at its next step or tool, or, if
+    #: it was parked on a person, it is settled now. A repeat cancel of a run
+    #: still running answers ``ok`` again, and announces nothing.
+    OK = "ok"
+    #: The run is this session's and has ended, or its cancel was already
+    #: settled (a repeat cancel of a parked run). Nothing changed.
+    NOT_RUNNING = "not-running"
+    #: This session has no run at all. Nothing changed.
+    NO_TURN = "no-turn"
+    #: These stores cannot hold a cancel lock every process sharing them sees.
+    #: Nothing changed.
+    UNSUPPORTED = "unsupported"
+    #: Not a run id this session issued: malformed, forged, or another
+    #: session's. Nothing changed.
+    REFUSED = "refused"
 
 
 @dataclass(frozen=True)
@@ -219,6 +277,10 @@ class Session:
 
     def thread(self) -> Thread:
         self._assert_writable()
+        return self._read_thread()
+
+    def _read_thread(self) -> Thread:
+        """The thread, for a read the read-only resolution view may make too."""
         store = (
             IndexedSessionStore(
                 self._raw_durable, self._address_index, self.address, "durable", "thread"
@@ -884,7 +946,27 @@ class Session:
         """The session's current run. A run a runner start began is ABSENT
         until its task row is in the thread (G-387 round 9): the run it
         replaced is read instead, so a start that failed before its task row
-        never stands in for the run the child is parked on."""
+        never stands in for the run the child is parked on.
+
+        A run a person cancelled (G-285) reads ``status`` ``cancelled`` once
+        nothing is running it, even when no process wrote that: a run that
+        ended in a run tree a person cancelled, or one parked on a person."""
+        run = self._current_run()
+        return None if run is None else self._with_cancel(run)
+
+    def _with_cancel(self, run: dict[str, Any]) -> dict[str, Any]:
+        status, run_id = run.get("status"), run.get("id")
+        if status == "cancelled" or not isinstance(run_id, str):
+            return run
+        if status != "running" and self.cancel_requested_for(run_id):
+            return {**run, "status": "cancelled"}
+        # A run parked on a person stays ``running`` in its slot in this port:
+        # one parked in a tree a person cancelled reads cancelled too.
+        if status == "running" and self.cancel_requested_for(run_id) and self._parked_on(run_id):
+            return {**run, "status": "cancelled"}
+        return run
+
+    def _current_run(self) -> dict[str, Any] | None:
         run = self.state().get("run")
         if not isinstance(run, dict) or not isinstance(run.get("id"), str):
             return None
@@ -910,6 +992,8 @@ class Session:
         tree: dict[str, str] | str = "none",
         depth: int = 0,
         provisional: bool = False,
+        parent_run_id: str | None = None,
+        root_run_id: str | None = None,
     ) -> Session:
         """``tree`` and ``depth`` are the run's membership (G-381): the run tree
         it belongs to (``{session, run}``, ``host`` or ``none``) and how deep it
@@ -921,7 +1005,12 @@ class Session:
         ``provisional`` (a runner start): the run state and the run-tree
         history entry are absent to every reader until the run's task row is
         in the thread (G-387 round 9); :meth:`run` reads the run it replaced
-        meanwhile."""
+        meanwhile.
+
+        ``parent_run_id`` and ``root_run_id`` are the run's tags, kept so a
+        cancel from another process carries them on its events (G-285). The
+        run id also joins a bounded history (``run_history``), so cancel()
+        answers ``not-running`` for one of this session's earlier runs."""
         self._assert_writable()
         member: dict[str, Any] = {
             "tree": dict(tree) if isinstance(tree, dict) else tree,
@@ -930,11 +1019,19 @@ class Session:
         marks: dict[str, Any] = {}
         if provisional:
             member[_PROVISIONAL] = run_id
-            marks = {_PROVISIONAL: run_id, _PREVIOUS: deepcopy(self.run())}
+            marks = {_PROVISIONAL: run_id, _PREVIOUS: deepcopy(self._current_run())}
         self._remember_run_tree(run_id, member)
-        return self._write(
-            "run",
-            {
+        stored = self.state().get("run_history")
+        history = (
+            [entry for entry in stored if isinstance(entry, str)]
+            if isinstance(stored, list)
+            else []
+        )
+        history = list(dict.fromkeys([entry for entry in history if entry != run_id] + [run_id]))
+        state = {
+            **self.state(),
+            "run_history": history[-RUN_HISTORY:],
+            "run": {
                 **marks,
                 "id": run_id,
                 "status": "running",
@@ -944,8 +1041,13 @@ class Session:
                 "tree": dict(tree) if isinstance(tree, dict) else tree,
                 "depth": depth,
                 "started_at": datetime.now(timezone.utc).isoformat(),
+                "parent_run_id": parent_run_id,
+                "root_run_id": root_run_id if root_run_id is not None else run_id,
             },
-        )
+        }
+        self._ephemeral.put(self._ephemeral_key(), state, self._ttl_seconds)
+        self._cached_state = state
+        return self
 
     def resumed_run_tree(self, prompt: str) -> dict[str, str] | None:
         """The durable run tree the run parked on this session's approvals
@@ -1053,12 +1155,322 @@ class Session:
         recording them a second time here, ungated, would quietly undo that
         decision for everyone who installed both.
         """
-        return self._finish_run(
+        self.end_run(
             run_id, "completed", {"finish_reason": finish_reason, "tool_calls": list(tool_calls)}
         )
+        return self
 
     def fail_run(self, run_id: str, failure: str) -> Session:
-        return self._finish_run(run_id, "failed", {"failure": failure})
+        self.end_run(run_id, "failed", {"failure": failure})
+        return self
+
+    def end_run(self, run_id: str, status: str, extra: dict[str, Any]) -> tuple[str, bool]:
+        """The run's terminal write, under the cancel lock (G-285).
+
+        A cancel that set the run's flag (or marked its run tree) before this
+        point ends the run ``cancelled``, recording what it would otherwise
+        have ended as in ``ended_as``, even when its last step had already
+        finished: a cancel that returned ``ok`` is never followed by a run
+        that reads ``completed``. Returns the status the run ended with, and
+        whether this process announces ``run.cancelled`` for it: never for a
+        run :meth:`cancel` settled itself, which announced it.
+
+        Internal: written by the runtime."""
+
+        def write() -> tuple[str, bool]:
+            self._cached_state = None
+            stored = self.state().get("run")
+            if (
+                isinstance(stored, dict)
+                and stored.get("id") == run_id
+                and stored.get("status") == "cancelled"
+            ):
+                # Already ended cancelled: by this process's own last write
+                # (announced once, here) or by a cancel that settled it.
+                return "cancelled", stored.get(_SETTLED_BY_CANCEL) is not True
+            final, details = status, extra
+            if status != "cancelled" and self.cancel_requested_for(run_id):
+                final, details = "cancelled", {"failure": "cancelled", "ended_as": status}
+            self._finish_run(run_id, final, details)
+            return final, final == "cancelled"
+
+        return self._under_cancel_lock(write)
+
+    def cancel_run(self, run_id: str) -> bool:
+        """End a run as cancelled (G-285). Returns whether this process
+        announces ``run.cancelled`` for it. Internal: called by the runtime
+        when a cancel stopped the run."""
+        return self.end_run(run_id, "cancelled", {"failure": "cancelled"})[1]
+
+    def run_was_cancelled(self, run_id: str) -> bool:
+        """Whether this run ended cancelled (G-285). Internal."""
+        stored = self.state().get("run")
+        run = self._with_cancel(stored) if isinstance(stored, dict) else None
+        return (
+            isinstance(run, dict) and run.get("id") == run_id and run.get("status") == "cancelled"
+        )
+
+    # -- cancel (G-285) -----------------------------------------------------
+
+    def cancel(self, run_id: str, events: HarnessEvents | None = None) -> CancelOutcome:
+        """Ask this session's run to stop (G-285), from any process.
+
+        The flag is DURABLE: written to the session's durable store, so the
+        process running the run sees it at its next check even when the caller
+        is a different process. The run checks it before every model step and
+        immediately before every tool call. A tool call already executing is
+        NOT interrupted: it finishes, its result is recorded, and the next step
+        or tool is refused with ``Not run: the run was cancelled.``. The run
+        then ends ``cancelled`` and never resumes. Cancelling a run stops the
+        whole run tree it began in: its subagents, and the runs that tree
+        resumes in other sessions.
+
+        A run parked on a person (approvals nobody decided, or decided ones no
+        resume has acted on yet) is settled at once: its approvals read
+        ``cancelled`` (:meth:`approval_status`), deciding one is refused, and
+        an empty-prompt resume of it is refused with ``run_cancelled``.
+
+        ``run_id`` must be this session's run: its current run, or one of its
+        last 20. Anything else is ``refused``, whatever session it belongs to,
+        and nothing in a thread row or a tool result can make it this
+        session's. ``events`` receives ``run.cancel_requested`` (and, for a
+        parked run, ``run.cancelled``) once the flag is written;
+        :meth:`AgentRuntime.cancel <prism_harness.AgentRuntime.cancel>` passes
+        the runtime's own.
+
+        WHO MAY CANCEL IS THE APPLICATION'S DECISION, as with approvals: the
+        session is scoped to a participant, but "this user may stop THIS run"
+        is a question only the host can answer. Authorize before calling.
+        """
+        self._assert_writable()
+        if not self._cancel_supported():
+            return CancelOutcome.UNSUPPORTED
+        if type(run_id) is not str or _RUN_ID.fullmatch(run_id) is None:
+            return CancelOutcome.REFUSED
+
+        announced: list[RunCancelRequested | RunCancelled] = []
+
+        def decide() -> CancelOutcome:
+            # Read fresh: the run is written by whichever process executes it.
+            self._cached_state = None
+            state = self.state()
+            run = self._current_run()
+            if run is None:
+                return CancelOutcome.NO_TURN
+            if run.get("id") != run_id:
+                history = state.get("run_history")
+                return (
+                    CancelOutcome.NOT_RUNNING
+                    if isinstance(history, list) and run_id in history
+                    else CancelOutcome.REFUSED
+                )
+            requested = self.cancel_requested_for(run_id)
+            status = run.get("status")
+            parked = self._parked_on(run_id)
+            parent, root = _tag(run, "parent_run_id"), _tag(run, "root_run_id")
+            if status == "running" and not parked:
+                # Twice is harmless: the flag is already set, and the run
+                # stops once. Only the first cancel announces it.
+                if not requested:
+                    self._record_cancel(run_id)
+                    self._cancel_tree_of(run_id)
+                    announced.append(
+                        RunCancelRequested(
+                            run_id=run_id,
+                            session_key=self.key(),
+                            parent_run_id=parent,
+                            root_run_id=root,
+                            harness_agent=self.agent,
+                            state="running",
+                            at=_now(),
+                        )
+                    )
+                return CancelOutcome.OK
+            if requested or status == "cancelled" or not parked:
+                return CancelOutcome.NOT_RUNNING
+            # Parked on a person: no process is running it, so it is settled
+            # here. Its approvals now read cancelled and cannot be decided,
+            # an approved call no resume acted on included.
+            self._record_cancel(run_id)
+            self._cancel_tree_of(run_id)
+            at = _now()
+            # A parked run stays ``running`` in its slot in this port, so the
+            # cancel writes its end, marked as announced here. Only into its
+            # own slot: a runner start's provisional run beside it is left
+            # alone (run() reads the parked run cancelled from its flag).
+            stored = state.get("run")
+            if isinstance(stored, dict) and stored.get("id") == run_id:
+                self._finish_run(
+                    run_id, "cancelled", {"failure": "cancelled", _SETTLED_BY_CANCEL: True}
+                )
+            announced.append(
+                RunCancelRequested(
+                    run_id=run_id,
+                    session_key=self.key(),
+                    parent_run_id=parent,
+                    root_run_id=root,
+                    harness_agent=self.agent,
+                    state="parked",
+                    at=at,
+                )
+            )
+            announced.append(
+                RunCancelled(
+                    run_id=run_id,
+                    session_key=self.key(),
+                    parent_run_id=parent,
+                    root_run_id=root,
+                    harness_agent=self.agent,
+                    at=at,
+                )
+            )
+            return CancelOutcome.OK
+
+        outcome = self._under_cancel_lock(decide)
+        if events is not None:
+            for event in announced:
+                events.emit(event)
+        return outcome
+
+    def approval_status(self, approval_id: str) -> str:
+        """Where an approval stands (G-285): ``pending``, ``approved``,
+        ``denied``, ``cancelled`` (its run was cancelled before anyone decided,
+        or it was approved and never started before a person cancelled its
+        run), ``superseded`` (never decided and a later turn ended it, or
+        decided and a runner start or a later step ended its call),
+        ``interrupted`` (approved, started, and never given a result: it may
+        have run, and never runs again) or ``unknown`` (this thread never
+        issued it). An approval of a cancelled run never reads ``pending``."""
+        rows, entries = self._read_thread().snapshot()
+        asker = _asker(rows, approval_id)
+        run_id = entries[asker].run_id if asker is not None else None
+        if asker is None or not run_id:
+            return "unknown"
+        decision = _decision_for(rows, asker, approval_id)
+        if decision is not None:
+            if approval_id in ended_approval_ids(rows) | superseded_approval_ids(rows):
+                return "superseded"
+            if decision and is_tool_step(rows[asker]):
+                running = in_progress_calls(rows, asker)
+                if any(
+                    index in running and started == approval_id
+                    for index, started in started_calls(rows, asker).items()
+                ):
+                    return "interrupted"
+            # Approved, never started, in a run a person then cancelled: it
+            # never ran and now never will, so it is not ``approved``.
+            if (
+                decision
+                and self.cancel_requested_for(run_id)
+                and approval_id in _approved_awaiting(rows)
+            ):
+                return "cancelled"
+            return "approved" if decision else "denied"
+        if self.cancel_requested_for(run_id):
+            return "cancelled"
+        return "pending" if approval_id in pending_approval_ids(rows) else "superseded"
+
+    def approval_run_cancelled(self, approval_id: str) -> bool:
+        """Whether the run that asked for this approval was cancelled, or
+        began in a run tree a person cancelled (G-285): a decision on it is
+        refused. Internal."""
+        rows, entries = self._read_thread().snapshot()
+        asker = _asker(rows, approval_id)
+        if asker is None:
+            return False
+        run_id = entries[asker].run_id
+        return bool(run_id) and self.cancel_requested_for(str(run_id))
+
+    def cancel_requested_for(self, run_id: str) -> bool:
+        """Whether a person cancelled this run (G-285), read from the durable
+        store every time: its own flag, or the run tree it began in, whichever
+        session the cancel was made on. Internal: read by the runtime's cancel
+        checks."""
+        record = self._durable.get(self._cancel_key()) or {}
+        runs = record.get("runs")
+        if isinstance(runs, dict) and run_id in runs:
+            return True
+        tree = self._run_tree(run_id)
+        return tree is not None and _tree_cancelled(self._durable, tree)
+
+    def tree_cancelled(self, tree: Mapping[str, str]) -> bool:
+        """Whether a person cancelled a run of this run tree (G-285), read
+        from this session's durable store, where every tree's mark lives.
+        Internal."""
+        return _tree_cancelled(self._durable, tree)
+
+    def resumes_cancelled_run(self, prompt: str) -> bool:
+        """Whether an empty-prompt turn would continue a run parked on
+        approvals that a person cancelled (G-285). Such a turn is refused: a
+        cancelled run never resumes. Internal."""
+        if prompt != "":
+            return False
+        rows, entries = self._read_thread().snapshot()
+        at = requested_step(rows)
+        run_id = entries[at].run_id if at is not None else None
+        return bool(run_id) and self.cancel_requested_for(str(run_id))
+
+    def _parked_on(self, run_id: str) -> bool:
+        """Whether the thread's paused step was asked by this run and is still
+        waiting on a person: an approval nobody decided, or a decided one no
+        resume has acted on (its call has no outcome). Both are a run waiting
+        on a person: a cancel settles it, or the next empty-prompt turn would
+        run an approved call of a run the person stopped."""
+        rows, entries = self._read_thread().snapshot()
+        at = requested_step(rows)
+        if at is None or entries[at].run_id != run_id:
+            return False
+        return bool(pending_approval_ids(rows) or decided_unresolved_ids(rows))
+
+    def _cancel_tree_of(self, run_id: str) -> None:
+        """Mark the run tree a cancelled run began in (G-381), so the other
+        runs of it, parked in other sessions or running in other processes,
+        stop too. A run in the host's tree, or in none, marks nothing."""
+        tree = self._run_tree(run_id)
+        if tree is not None:
+            _cancel_tree(self._durable, tree, _now())
+
+    def _cancel_key(self) -> str:
+        return f"{self.key()}:cancel"
+
+    def _record_cancel(self, run_id: str) -> None:
+        record = self._durable.get(self._cancel_key()) or {}
+        stored = record.get("runs")
+        runs = dict(stored) if isinstance(stored, dict) else {}
+        runs.pop(run_id, None)
+        runs[run_id] = _now()
+        # Bounded: the newest flags are the ones a run or an approval can
+        # still ask about.
+        self._durable.put(self._cancel_key(), {"runs": dict(list(runs.items())[-RUN_HISTORY:])})
+
+    def _cancel_supported(self) -> bool:
+        """Whether the cancel lock is seen by every process these stores are
+        shared with: the lock store's lock scope covers the sharing scope of
+        both the ephemeral store (the run) and the durable store (the flag).
+        A process-local lock over a host-shared store cannot serialise a
+        cancel with a run in another process."""
+        try:
+            lock = store_lock_rank(self._lock_store)
+        except IndexLockScopeUnsupported:
+            return False
+        for store in (self._ephemeral, self._durable):
+            sharing = getattr(store, "sharing_scope", None)
+            scope = sharing() if callable(sharing) else None
+            if not isinstance(scope, str) or scope not in _SCOPE_RANKS:
+                return False
+            if _SCOPE_RANKS[scope] > lock:
+                return False
+        return True
+
+    def _under_cancel_lock(self, work: Callable[[], R]) -> R:
+        """Run a cancel decision, or a run's end, under this session's cancel
+        lock, so a cancel racing a run's last step cannot both return ``ok``
+        and leave the run ``completed``: whichever takes the lock second sees
+        the other. Its own key, never the session lock, which a running run
+        may hold; the order is always session lock, then cancel lock."""
+        if not self._cancel_supported():
+            return work()
+        return self._lock_store.with_lock(f"{self.key()}:cancel-lock", work, 10, 10)
 
     def lock(
         self,
@@ -1126,7 +1538,7 @@ class Session:
         return self
 
     def _finish_run(self, run_id: str, status: str, extra: dict[str, Any]) -> Session:
-        current = self.run()
+        current = self._current_run()
         raw = self.state().get("run")
         if (
             current is None
@@ -1187,6 +1599,83 @@ def outside_any_start() -> Iterator[None]:
         yield
     finally:
         _OWN_START.reset(token)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _tag(run: Mapping[str, Any], key: str) -> str | None:
+    value = run.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _tree_cancel_key(tree: Mapping[str, str]) -> str:
+    return f"{tree['session']}:run-tree:{tree['run']}:cancelled"
+
+
+def _tree_cancelled(store: SessionStore, tree: Mapping[str, str]) -> bool:
+    """Whether a person cancelled a run of this run tree (G-285)."""
+    return isinstance(store.get(_tree_cancel_key(tree)), dict)
+
+
+def _cancel_tree(store: SessionStore, tree: Mapping[str, str], at: str) -> None:
+    """Mark a run tree cancelled (G-285): every run of it stops, the ones
+    parked on a person in other sessions included. Kept apart from the tree's
+    budget record, durable, and never evicted, so a child answered long after
+    the cancel still reads it."""
+    store.put(_tree_cancel_key(tree), {"at": at})
+
+
+def _asker(rows: Sequence[Mapping[str, Any]], approval_id: str) -> int | None:
+    """The index of the assistant row that FIRST asked for an approval id, or
+    None when no row of the thread issued it."""
+    if not isinstance(approval_id, str) or approval_id == "":
+        return None
+    for index, row in enumerate(rows):
+        if row.get("type") != "assistant":
+            continue
+        requests = row.get("tool_approval_requests")
+        if isinstance(requests, list) and any(
+            isinstance(request, dict) and request.get("approval_id") == approval_id
+            for request in requests
+        ):
+            return index
+    return None
+
+
+def _decision_for(rows: Sequence[Mapping[str, Any]], asker: int, approval_id: str) -> bool | None:
+    """The decision that stands for an approval id, recorded after the row
+    that asked for it: the first one, unless a later one denies an approve
+    (ANY DENY IS FINAL, G-401). None when nobody decided."""
+    if asker == last_tool_step(rows):
+        found = first_decisions(rows).get(approval_id)
+        return None if found is None else found.get("approved") is True
+    decided: bool | None = None
+    for row in rows[asker + 1 :]:
+        kind = row.get("type")
+        if kind == "tool_result":
+            responses = row.get("tool_approval_responses")
+        elif kind == "tool_approval_response":
+            responses = [row]
+        else:
+            continue
+        for response in responses if isinstance(responses, list) else []:
+            if isinstance(response, dict) and response.get("approval_id") == approval_id:
+                approved = response.get("approved") is True
+                decided = approved if decided is None else (decided and approved)
+    return decided
+
+
+def _approved_awaiting(rows: Sequence[Mapping[str, Any]]) -> set[str]:
+    """The approvals of the paused step that stand APPROVED and whose call
+    has no outcome and was never started: approvals no run has acted on."""
+    decisions = first_decisions(rows)
+    return {
+        approval
+        for approval in decided_unresolved_ids(rows)
+        if decisions.get(approval, {}).get("approved") is True
+    }
 
 
 def _refs_pair(value: object) -> dict[str, dict[str, str] | None]:

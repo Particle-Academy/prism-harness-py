@@ -19,6 +19,7 @@ from prism_harness.errors import HarnessError
 from prism_harness.events import (
     HarnessEvent,
     HarnessEvents,
+    RunCancelled,
     RunFailed,
     RunFinished,
     RunStarted,
@@ -36,11 +37,12 @@ from prism_harness.plans.refusal import PlanRefused
 from prism_harness.plans.service import Plans
 from prism_harness.run_budgets import allowance, fail_closed, steps_used
 from prism_harness.run_starts import StartRefused, gate
-from prism_harness.run_trees import RunTrees, kept_refs, saved_refs
-from prism_harness.session import CHILD_TURN_LIVE, Session, outside_any_start
+from prism_harness.run_trees import RunTrees, kept_refs, saved_refs, tree_cancelled
+from prism_harness.session import CHILD_TURN_LIVE, CancelOutcome, Session, outside_any_start
 from prism_harness.skills import SkillReader, SkillRegistry, skill_reads_to
 from prism_harness.structured import schema_name, schema_problems
 from prism_harness.subagents import (
+    CANCELLED,
     MAX_DEPTH,
     ChildBinding,
     RunBudget,
@@ -234,6 +236,9 @@ class StructuredAgentResponse(AgentResponse):
     structured: Any = None
 
 
+#: What a tool call the cancel check refused records as its result (G-285).
+CANCEL_REFUSAL = "Not run: the run was cancelled."
+
 #: How long resolving approvals may hold the session lock: long enough for a tool to run.
 _RESOLUTION_LOCK_SECONDS = 300
 
@@ -407,6 +412,16 @@ class AgentRuntime:
             options.get("lock_wait", _RESOLUTION_WAIT_SECONDS),
         )
         self._plans.decided(session)
+
+    def cancel(self, session: Session, run_id: str) -> CancelOutcome:
+        """Ask a run of this session to stop (G-285), from any process, with
+        ``run.cancel_requested`` (and, for a run parked on a person,
+        ``run.cancelled``) emitted on this runtime's events. See
+        :meth:`Session.cancel` for the contract.
+
+        Who may cancel is the application's decision: authorize before calling.
+        """
+        return session.cancel(run_id, self._events)
 
     def lock_ttl(self, session: Session) -> int:
         """How long a held session lock lasts for this session's agent."""
@@ -738,6 +753,15 @@ class AgentRuntime:
         # Refused before a run exists: a bad attachment is a mistake in the call,
         # and it should not cost a run, events or budget.
         attachments = admit_attachments(prompt, additional_content)
+        # A cancelled run never resumes (G-285): refused before it begins,
+        # with no run, no event and no provider call.
+        if session.resumes_cancelled_run(prompt):
+            raise HarnessError.run_cancelled()
+        # The parked run an empty-prompt turn continues, read before this run
+        # begins: a cancel written for it while this turn starts stops this
+        # turn too (G-285).
+        resumed = session.run() if prompt == "" else None
+        resumed_from = resumed.get("id") if isinstance(resumed, dict) else None
         kind = self._trees.context_kind(context)
         # A runner start names the child's mode on its context: the session's
         # mode is written only once the start is committed (G-387 start gate).
@@ -834,6 +858,8 @@ class AgentRuntime:
                 tree=member["tree"],
                 depth=member["depth"],
                 provisional=started is not None,
+                parent_run_id=run.parent_run_id,
+                root_run_id=run.root_run_id,
             )
         except BaseException:
             # Every exception, a BaseException included (G-387 round 10):
@@ -850,6 +876,19 @@ class AgentRuntime:
             raise
 
         turn_token = None
+        # Every check this run's tree makes reads this run's durable cancel
+        # flag (and the parked run it resumes), for as long as the run
+        # executes here (G-285).
+        unwatch = run.ledger.watch_cancel(
+            lambda: (
+                session.cancel_requested_for(run_id)
+                or (
+                    isinstance(resumed_from, str)
+                    and resumed_from != run_id
+                    and session.cancel_requested_for(resumed_from)
+                )
+            )
+        )
         # Set at the task-row write itself: the in-memory fact that the
         # start's task row is in the thread (G-387 round 13). Read before any
         # undo, never a store read.
@@ -1019,7 +1058,9 @@ class AgentRuntime:
             offered, plan_gates = self._with_plan_tools(session, mode, offered, scope)
             called: list[str] = []
 
-            if started is None and (run.ledger.cancelled or _time_spent(run)):
+            if started is None and (
+                run.ledger.cancel_requested() or run.ledger.cancelled or _time_spent(run)
+            ):
                 # A cancelled tree, or a context whose time is spent, acts on
                 # no decision (an approval or a denial) and records no new
                 # prompt: an approved call never runs after its tree was
@@ -1086,6 +1127,7 @@ class AgentRuntime:
                         called,
                         scope is not None and scope[1],
                         stored if prompt == "" else None,
+                        run,
                     )
 
             ended: list[ToolCallInput] = []
@@ -1157,25 +1199,14 @@ class AgentRuntime:
                 # Housekeeping: the start's writes are provisional.
                 self._undo_start(session, member, run_id, started)
             failure = _failure(error)
-            _quietly(lambda: session.fail_run(run_id, failure))
+            ending = _end_failed(session, run_id, run, error, failure)
             _quietly(lambda: self._plans.after_turn(session))
             # The holds released BEFORE RunFailed (G-387 round 12): a
             # listener never observes, or races, a hold about to go, and its
             # own BaseException cannot skip the release.
             _quietly(lambda: self._settle_child(session, run_id))
             _quietly(lambda: self._trees.finished(session, run_id))
-            _quietly(
-                lambda: self._emit(
-                    RunFailed(
-                        run_id=run_id,
-                        session_key=session.key(),
-                        failure=failure,
-                        steps=run.ledger.steps,
-                        at=_now(),
-                        harness_agent=session.agent,
-                    )
-                )
-            )
+            _quietly(lambda: self._announce_end(session, run_id, run, failure, ending))
             raise
         except BaseException as error:
             # Not an Exception (G-387 round 10): host code stopping the
@@ -1192,30 +1223,55 @@ class AgentRuntime:
             if started is not None:
                 self._undo_start(session, member, run_id, started)
             failure = _failure(error)
-            _quietly(lambda: session.fail_run(run_id, failure))
+            ending = _end_failed(session, run_id, run, error, failure)
             # The plan reads the thread the run left, as on every other exit
             # (G-387 round 13).
             _quietly(lambda: self._plans.after_turn(session))
             _quietly(lambda: self._settle_child(session, run_id))
             _quietly(lambda: self._trees.finished(session, run_id))
             # Last: a listener's own BaseException cannot skip the holds.
-            _quietly(
-                lambda: self._emit(
-                    RunFailed(
-                        run_id=run_id,
-                        session_key=session.key(),
-                        failure=failure,
-                        steps=run.ledger.steps,
-                        at=_now(),
-                        harness_agent=session.agent,
-                    )
-                )
-            )
+            _quietly(lambda: self._announce_end(session, run_id, run, failure, ending))
             raise
         finally:
+            unwatch()
             if turn_token is not None:
                 _TURN_RUN.reset(turn_token)
             leave_own()
+
+    def _announce_end(
+        self,
+        session: Session,
+        run_id: str,
+        run: RunContext,
+        failure: str,
+        ending: tuple[str, bool] | None,
+    ) -> None:
+        """The failed run's terminal event: ``run.cancelled`` INSTEAD of
+        ``run.failed`` when it ended cancelled (G-285), and nothing when the
+        cancel that settled it already announced its end."""
+        if ending is not None and ending[0] == "cancelled":
+            if ending[1]:
+                self._emit(
+                    RunCancelled(
+                        run_id=run_id,
+                        session_key=session.key(),
+                        parent_run_id=run.parent_run_id,
+                        root_run_id=run.root_run_id,
+                        harness_agent=session.agent,
+                        at=_now(),
+                    )
+                )
+            return
+        self._emit(
+            RunFailed(
+                run_id=run_id,
+                session_key=session.key(),
+                failure=failure,
+                steps=run.ledger.steps,
+                at=_now(),
+                harness_agent=session.agent,
+            )
+        )
 
     def _start_child(
         self,
@@ -1270,13 +1326,20 @@ class AgentRuntime:
             self._plans.ledger_of(spends) if isinstance(spends, str) else None,
             saved_tree,
             saved_plan_ledger,
-            False,
+            # A tree a person cancelled is not kept: starting the child again
+            # is a new delegation, not a run of the cancelled tree (G-285).
+            saved_tree is not None and tree_cancelled(session, saved_tree),
         )
         decided = gate(
             {
                 "task": start.get("task", prompt),
                 "too_deep": context.too_deep() or run.too_deep(),
-                "cancelled": any(bool(each.ledger.cancelled) for each in contexts),
+                # A person's durable cancel of any run on these trees reads as
+                # a cancel here too (G-285).
+                "cancelled": any(
+                    each.ledger.cancel_requested() or bool(each.ledger.cancelled)
+                    for each in contexts
+                ),
                 "time_spent": any(_time_spent_closed(each) for each in contexts),
                 "steps_left": first["own_left"],
                 "cost": _cost_fact(contexts, run),
@@ -1607,6 +1670,11 @@ class AgentRuntime:
             # that broke the limit has already been paid for.
             stop_code = run.ledger.exhaustion_code(run.budget)
 
+            # A person cancelled this run or its tree (G-285): no next step.
+            # It ends cancelled, never as a spent budget.
+            if stop_code == "cancelled" and run.ledger.cancel_reason == CANCELLED:
+                raise HarnessError.run_cancelled()
+
             if stop_code is not None:
                 exhausted = run.ledger.exhaustion(run.budget) or stop_code
                 spent = self._finish(
@@ -1873,6 +1941,13 @@ class AgentRuntime:
                     )
                     continue
 
+                # Checked immediately before each call (G-285), so a cancel
+                # that lands while an earlier call of this step runs refuses
+                # the rest. A call already running is never interrupted.
+                if run.ledger.cancel_requested():
+                    results.append(tool_result_entry(call, CANCEL_REFUSAL))
+                    continue
+
                 if call in auto_allowed:
                     # Checked again at the moment it would run: a revoke since
                     # the step began refuses it rather than letting it stand.
@@ -1900,6 +1975,10 @@ class AgentRuntime:
                 )
 
             if requests:
+                # A cancel that landed during this step's calls ends the run
+                # here instead of parking it (G-285).
+                if run.ledger.cancel_requested():
+                    raise HarnessError.run_cancelled()
                 # FAILS CLOSED. The gated calls have not run, and the requests are
                 # in the thread, so a different process can resume after a person
                 # answers.
@@ -1939,7 +2018,12 @@ class AgentRuntime:
                     # undecided (a decision recorded meanwhile is acted on
                     # by the next resume, never reported as replaced).
                     why = "parked_elsewhere" if pending_now else "replaced"
-                    session.complete_run(run_id, why, called)
+                    ended_as, _ = session.end_run(
+                        run_id, "completed", {"finish_reason": why, "tool_calls": list(called)}
+                    )
+                    # A cancel that landed meanwhile ends it cancelled (G-285).
+                    if ended_as == "cancelled":
+                        raise HarnessError.run_cancelled()
                     ended = AgentResponse(
                         run_id=run_id,
                         text=text,
@@ -2077,6 +2161,7 @@ class AgentRuntime:
         called: list[str],
         legacy_diagnostic_emitted: bool,
         history: list[dict[str, Any]] | None = None,
+        run: RunContext | None = None,
     ) -> list[HarnessTool]:
         """Act on the decisions recorded for the last turn that stopped for a person.
 
@@ -2218,6 +2303,15 @@ class AgentRuntime:
                     resolved.append(
                         (index, tool_result_entry(cleared, _approval_expired(call.name)))
                     )
+                elif (
+                    decision is not None
+                    and decision["approved"]
+                    and run is not None
+                    and run.ledger.cancel_requested()
+                ):
+                    # A person cancelled the run before this call started
+                    # (G-285): never run, and the refusal is its one outcome.
+                    resolved.append((index, tool_result_entry(call, CANCEL_REFUSAL)))
                 elif decision is not None and decision["approved"]:
                     # WRITE-AHEAD (G-387 round 15): the started row first, in
                     # one write with the check that the call is still open. A
@@ -2513,7 +2607,14 @@ class AgentRuntime:
         stopped_because: str | None,
         stopped_code: str | None = None,
     ) -> AgentResponse:
-        session.complete_run(run_id, finish_reason, called)
+        ended_as, _ = session.end_run(
+            run_id, "completed", {"finish_reason": finish_reason, "tool_calls": list(called)}
+        )
+        # A cancel that landed during the last step still ends the run
+        # cancelled (G-285); its answer is kept in the thread. Raised, so the
+        # turn's failure path announces run.cancelled, once.
+        if ended_as == "cancelled":
+            raise HarnessError.run_cancelled()
         # G-360: when the run is over, the plan reads the thread it left.
         self._plans.after_turn(session)
         # A root run that holds part of a run tree's budget settles it, and
@@ -2660,6 +2761,28 @@ def _quietly(step: Callable[[], object]) -> None:
         logging.getLogger(__name__).warning(
             "A failed run's cleanup step failed: %s.", class_label(failure)
         )
+
+
+def _end_failed(
+    session: Session, run_id: str, run: RunContext, error: BaseException, failure: str
+) -> tuple[str, bool] | None:
+    """End a run that raised (G-285): ``cancelled`` when a cancel stopped it
+    (or its flag was set before it ended), ``failed`` otherwise. The status
+    written and whether this process announces ``run.cancelled``; None when
+    the write itself failed.
+
+    The error's code alone never ends a run cancelled: host code can raise a
+    ``run_cancelled`` error of its own. Only a cancel this run's tree read
+    (its ledger) or its durable flag does."""
+    try:
+        if harness_code(error) == "run_cancelled" and run.ledger.cancel_requested():
+            return "cancelled", session.cancel_run(run_id)
+        return session.end_run(run_id, "failed", {"failure": failure})
+    except Exception as problem:  # noqa: BLE001 - the run's failure is what propagates
+        logging.getLogger(__name__).warning(
+            "A failed run's cleanup step failed: %s.", class_label(problem)
+        )
+        return None
 
 
 def _nothing() -> None:
@@ -2835,6 +2958,10 @@ def _record_decision(
         )
         if approval_id not in pending_approval_ids(rows) and not revoking:
             raise HarnessError.approval_not_pending(approval_id)
+        # Settled-cancelled, never pending: a cancelled run never resumes, and
+        # its approvals are never decided (G-285).
+        if live.approval_run_cancelled(approval_id):
+            raise HarnessError.approval_cancelled(approval_id)
         # A decision the resuming turn could not act on at all is refused
         # here, with nothing written (G-387): a linked child with no saved
         # binding, or one too deep to run.

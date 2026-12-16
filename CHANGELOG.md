@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Added
+
+- A durable, cross-process cancel (G-285): `session.cancel(run_id)` and
+  `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
+  `not-running`, `no-turn`, `unsupported`, `refused`). The flag is written to
+  the session's durable store and read before every model step and
+  immediately before every tool call; a running call finishes, the next is
+  refused with "Not run: the run was cancelled.", and the run ends
+  `cancelled` with `run.cancelled` instead of `run.finished` or `run.failed`.
+  `run.cancel_requested` is emitted by the process that wrote the flag. A
+  cancel that lands during the last step still ends the run cancelled (the
+  run's end is written under a cancel lock). The run id must be this
+  session's current run or one of its last 20, matched exactly.
+- A run parked on a person, including one whose approval was decided but not
+  yet acted on, is settled at once: its approvals read `cancelled`
+  (`session.approval_status()`), deciding one raises `approval_not_pending`,
+  and an empty-prompt resume raises `run_cancelled` with no provider call.
+- Cancelling a run marks the run tree it began in: every run of that tree
+  (children, a subagent child parked on an approval, a root parked on its own
+  approval) stops, and no later turn continues it. A plan whose step turn was
+  cancelled, or whose step is held on approvals of a cancelled run, blocks
+  with `run_cancelled`.
+- `HarnessError` code `run_cancelled`.
+
 ### Changed
 
 - Each step's results are replayed directly after it, oldest first, past any
