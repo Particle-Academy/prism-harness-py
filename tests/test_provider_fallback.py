@@ -994,3 +994,18 @@ def test_f5_a_tool_dispatched_inside_a_failed_attempt_blocks_any_fallback() -> N
     assert wire.ran == 1
     assert wire.models() == ["claude-a"]
     assert not [event for event in seen if isinstance(event, RunFellBack)]
+
+
+def test_a_counted_tool_survives_a_client_that_copies_its_tools() -> None:
+    import copy
+
+    from prism_harness.fallback import CountedTool
+
+    wire = Wire()
+    counter = [0]
+    counted = CountedTool(Tick(wire), counter)
+
+    for clone in (copy.copy(counted), copy.deepcopy(counted)):
+        assert clone.name == "tick"
+    assert counted.handle({}) == "ticked"
+    assert counter == [1]
