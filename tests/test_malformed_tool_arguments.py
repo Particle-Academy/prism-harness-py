@@ -110,8 +110,12 @@ def test_reports_it_as_a_tool_error_without_running_the_tool(arguments: Any) -> 
         outcome["requests"][1].messages
     )
 
+    # Stored as core records unusable arguments (G-387 round 18, thr-0055):
+    # the marker, flagged; never the model's text, and never {}, which would
+    # read back as a call with no arguments.
     assistant = next(row for row in outcome["rows"] if row["type"] == "assistant")
-    assert assistant["tool_calls"][0]["arguments"] == {}
+    assert assistant["tool_calls"][0]["arguments"] == "]"
+    assert assistant["tool_calls"][0]["arguments_malformed"] is True
 
 
 def test_does_not_ask_a_person_to_approve_it() -> None:
@@ -200,8 +204,12 @@ def test_reports_an_unusable_value_without_running(arguments: Any, no_network: N
         outcome["requests"][1].messages
     )
 
+    # Stored as core records unusable arguments (G-387 round 18, thr-0055):
+    # the marker, flagged; never the model's text, and never {}, which would
+    # read back as a call with no arguments.
     assistant = next(row for row in outcome["rows"] if row["type"] == "assistant")
-    assert assistant["tool_calls"][0]["arguments"] == {}
+    assert assistant["tool_calls"][0]["arguments"] == "]"
+    assert assistant["tool_calls"][0]["arguments_malformed"] is True
 
 
 def test_keeps_a_control_character_and_a_long_digit_key(no_network: None) -> None:

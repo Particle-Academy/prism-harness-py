@@ -5,9 +5,9 @@ reference's fifth-edition shapes; harness-thread-rows thr-0055, thr-0056).
   outcome is left OPEN for a reader: nothing has answered it. Every request
   answers it: a resume sends "Tool call was interrupted, it may have run",
   and a new message supersedes the step, storing the replaced result first.
-- Arguments that cannot be used (not JSON, not a map) are carried VERBATIM,
-  as the row stores them, flagged ``arguments_malformed``, to a reader and to
-  the client alike: the harness never rewrites them to ``{}``, and the flag
+- Arguments that cannot be used (not JSON, not a map) are shown to a reader
+  and to the client alike as core records them: ``"]"`` with
+  ``arguments_malformed``. Never ``{}`` and never the model's text; the flag
   tells the client not to send the call as it is.
 """
 
@@ -39,7 +39,7 @@ def test_a_reader_leaves_the_tail_steps_open_call_open_and_shows_unusable_argume
 
     assert [row["type"] for row in rows] == ["user", "assistant"]
     call = rows[1]["tool_calls"][0]
-    assert call["arguments"] == "not json" and call["arguments_malformed"] is True
+    assert call["arguments"] == "]" and call["arguments_malformed"] is True
     assert list(call)[:4] == ["id", "name", "arguments", "arguments_malformed"]
 
 
@@ -95,8 +95,8 @@ def test_a_resume_request_answers_the_tail_call_interrupted_and_flags_unusable_a
 
     runtime.send(session, "")
 
-    # The flag reaches the client with the stored text; no "{}" stands in.
-    assert _sent(requests[-1]) == ([("not json", True)], [INTERRUPTED_RESULT])
+    # The flag reaches the client with the marker; no "{}" stands in.
+    assert _sent(requests[-1]) == ([("]", True)], [INTERRUPTED_RESULT])
     assert misplaced(list(requests[-1].messages)) == []
 
 
@@ -105,7 +105,7 @@ def test_a_new_message_stores_the_replaced_result_and_sends_it() -> None:
 
     runtime.send(session, "Something else.")
 
-    assert _sent(requests[-1]) == ([("not json", True)], [SUPERSEDED_RESULT])
+    assert _sent(requests[-1]) == ([("]", True)], [SUPERSEDED_RESULT])
     stored = [
         entry["result"]
         for row in session.thread().rows()
