@@ -481,16 +481,22 @@ block. The run used to complete as `stop` with an empty answer. Now that step is
   `harness_origin: "harness"` and `harness_reason: "blank_end_turn"`, written by the
   runtime, so it is never mistaken for the person's words. Only the runtime's own write
   can set these keys: on a row a host or a tool records, every reader sees them absent.
+  The continuation is written only while the blank turn is still the thread's last row.
+  When another writer recorded a row in between, nothing is written: harness text never
+  lands after someone else's row, and a step another writer parked is never superseded by
+  it. The run's normal gates then decide the next step.
 
 ```python
-modes = ModeRegistry({
-    "modes": {
-        "chat": {
-            "blank_continuations": 1,          # 0 (off) to 3; default 1
-            "continuation_text": "Please continue.",
+modes = ModeRegistry(
+    {
+        "modes": {
+            "chat": {
+                "blank_continuations": 1,  # 0 (off) to 3; default 1
+                "continuation_text": "Please continue.",
+            },
         },
-    },
-})
+    }
+)
 
 session.using_blank_continuations(0)  # a run may LOWER it; asking for more is refused
 ```

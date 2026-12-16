@@ -27,6 +27,9 @@
   schema.
 - The marks `harness_blank`, `harness_origin` and `harness_reason` are read
   as absent on any row the harness did not write itself.
+- The continuation is written in one guarded write, only while the blank
+  step is still the thread's last row: it never follows, or supersedes, a
+  row another writer recorded meanwhile.
 - A mode declaring a malformed `blank_continuations` or `continuation_text`
   is refused when it is resolved.
 - Each step's results are replayed directly after it, oldest first, past any
