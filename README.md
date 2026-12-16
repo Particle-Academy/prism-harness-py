@@ -457,6 +457,80 @@ The step, cost, and assistant response are recorded before the error is raised.
 Tools requested by that response are refused, with no pending approval authority,
 so approving or resuming later cannot execute them. A new turn can still be sent.
 
+## Blank end_turn: an answer with nothing in it
+
+A provider can end a step cleanly with nothing in it, most often straight after tool
+results. That means no text a person can see, no tool call, sometimes only a thinking
+block. The run used to complete as `stop` with an empty answer. Now that step is
+**blank**, and the run handles it in three ways:
+
+- **It asks again, a bounded number of times.** The harness records a continuation and
+  takes a new step through every normal gate: steps, time, cost and cancel. A cancel
+  always wins: the run then ends exactly as any cancelled run does, with no further
+  request. The continuation is `continuation_text` (default `Please continue.`), a
+  constant from config, never built from the turn.
+- **It ends `empty` when the continuations do not recover it.**
+  - `response.is_empty` is true, `response.outcome` is `empty`, `response.stop_reason`
+    is `end_turn` and `response.is_error` is false.
+  - The legacy finish reason never reads as a clean stop. `response.finish_reason`,
+    `RunFinished.finish_reason` and the run row read `empty`.
+  - **Read `is_empty` or `outcome`.** A host that reads neither shows the person an
+    empty answer.
+- **It keeps the record honest.** The blank turn is kept in the thread, flagged
+  `harness_blank: True`. The continuation is stored as a user row with
+  `harness_origin: "harness"` and `harness_reason: "blank_end_turn"`, written by the
+  runtime, so it is never mistaken for the person's words. Only the runtime's own write
+  can set these keys: on a row a host or a tool records, every reader sees them absent.
+
+```python
+modes = ModeRegistry({
+    "modes": {
+        "chat": {
+            "blank_continuations": 1,          # 0 (off) to 3; default 1
+            "continuation_text": "Please continue.",
+        },
+    },
+})
+
+session.using_blank_continuations(0)  # a run may LOWER it; asking for more is refused
+```
+
+`blank_continuations` must be a whole number from 0 to 3: a `bool`, a float and a
+numeric string are refused when the mode is resolved, never coerced. A session that
+asks for more than its mode allows is refused with a `ValueError` before the run begins
+and before any request.
+
+A step is blank when all of these hold:
+
+- it ended cleanly (`finish_reason == "stop"`, Anthropic's `end_turn`);
+- it called no tool, client or server (`provider_tool_calls` / `provider_tool_results`
+  in `additional_content` absent or empty);
+- the document, if one was asked for, is absent (`None` or empty);
+- its text holds only these codepoints: U+0009 to U+000D, U+0020, U+00A0, U+200B to
+  U+200D, U+2060 and U+FEFF (`prism_harness.blank_turns.INVISIBLE`).
+
+That set is the same one the PHP and TypeScript harnesses use, never Python's own
+`strip()` or `isspace()`. A lone surrogate is content. A length stop, a refusal and a
+pause are never blank.
+
+Every response and `RunFinished` also carry the following. `RunContinued`
+(`run.continued`: reason, attempt, max, and no text) fires before each continuation; a
+listener that raises is warned about and never stops the run.
+
+| field | values |
+|---|---|
+| `outcome` | `completed`, `empty`, `awaiting_approval`, `max_steps`, `max_tokens`, `refusal`, `failed` |
+| `stop_reason` | `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`; None otherwise |
+| `provider_stop_reason` | always None here: the client contract carries no raw provider response |
+| `blank_continuations` | continuations the run took |
+
+A run this port ends as `budget_exhausted` reads `max_steps` / `max_turn_requests`, and
+one parked on a person `awaiting_approval` / `end_turn`.
+
+A blank **structured** step is continued the same way. A run that ends empty returns
+`structured=None` with `outcome == "empty"`; the schema check is never run on the
+blank text.
+
 ## Approvals
 
 A mode names the tools a person must approve:

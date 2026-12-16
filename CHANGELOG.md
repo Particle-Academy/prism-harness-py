@@ -2,8 +2,33 @@
 
 ## Unreleased
 
+### Added
+
+- A blank end_turn (G-391.3): a step that ends cleanly with no visible text,
+  no tool call and no document is no longer a clean stop. The run records
+  the mode's `continuation_text` (default `Please continue.`) and asks again,
+  at most `blank_continuations` times (0 to 3, default 1; a session may
+  lower it with `using_blank_continuations()`, never raise it), within its
+  step budget and after a cancel check. Otherwise it ends `empty`.
+- `outcome`, `stop_reason`, `provider_stop_reason` and `blank_continuations`
+  on every response and on `RunFinished`; `is_empty` and `is_error` on the
+  response. `provider_stop_reason` is None in this port.
+- `RunContinued` (`run.continued`): reason, attempt and max, before each
+  continuation. It carries no text.
+- `prism_harness.blank_turns` (`INVISIBLE`, `visibly_empty`, `is_blank`)
+  and `prism_harness.run_outcome` (`provider_stop_reason` and the outcome
+  mapping).
+
 ### Changed
 
+- A run that ends on a blank end_turn reads `finish_reason == "empty"` on
+  the response, `RunFinished` and the run row, never `stop`. A structured
+  run that ends empty returns no document and is not checked against its
+  schema.
+- The marks `harness_blank`, `harness_origin` and `harness_reason` are read
+  as absent on any row the harness did not write itself.
+- A mode declaring a malformed `blank_continuations` or `continuation_text`
+  is refused when it is resolved.
 - Each step's results are replayed directly after it, oldest first, past any
   user, assistant text, system or other row written while its calls ran (a
   host's row, a tool's own nested send), then the results given to its calls
