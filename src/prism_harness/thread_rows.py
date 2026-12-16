@@ -287,51 +287,84 @@ def _assigned(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
 
 
 def without_copied_calls(rows: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[str, Any]]:
-    """The rows with every HOST call that is an exact copy removed (G-418,
-    G-387 round 18; the PHP reference's ``ProviderItems::withoutCopiedCalls()``,
-    applied before every reader and the replay).
+    """The rows with every HOST call its row SHOWS is a copy removed (G-418,
+    G-387 round 18, fourth edition; the PHP reference's
+    ``ProviderItems::withoutCopiedCalls()``, applied before every reader and
+    the replay).
 
-    A host assistant row's tool call is a COPY when its id is a non-empty
-    string and an assistant row the runtime wrote (anywhere in the thread),
-    or an EARLIER host row, carries a call with the same id, the same tool
-    name and the same canonical arguments. A copy is no call: it is removed
-    from the row's ``tool_calls`` (the row keeps the rest); every approval
-    request naming its id and no kept call goes too; and the row's
-    ``output_items`` and ``content_blocks`` go (no longer its own). A host
-    row left with no call is not a step. A call that reuses an id with
-    another tool or other arguments is a DIFFERENT call and stays (a provider
-    may give two calls one id: G-392). Harness rows are never changed.
-    Unchanged rows are the same objects."""
-    seen: set[tuple[str, str, str]] = set()
-    for row in rows:
-        if row.get("type") == "assistant" and row.get(HARNESS) is True:
-            for call in step_calls(row):
-                key = _copy_key(call)
-                if key is not None:
-                    seen.add(key)
+    A host assistant row's tool call whose key (a non-empty id, the tool name
+    and the canonical arguments) an EARLIER assistant row's call carries (the
+    runtime's or a host's; never a later row) is a COPY only when the row
+    shows it is one:
+
+    - that earlier call has no result yet (a model only asks again after it
+      was sent the answer). Walking the rows in stored order, each stored
+      result answers ONE open earlier call (:func:`_answer_one`); a replaced
+      denial answers nothing here (it is written because the later step
+      arrived; the model never saw it);
+    - or the row re-carries an approval id an earlier row asked for;
+    - or its provider content carries an item id an earlier row's carries.
+
+    Otherwise it is the model asking again under an id it reuses (Gemini
+    names a call by its function), and it stays a call with its own
+    requests. A call reusing an id with another tool or other arguments is
+    always another call (G-392); two identical calls in ONE row are both
+    calls (a row's keys count only after it).
+
+    A copy is removed from the row's ``tool_calls`` (the row keeps the
+    rest); every approval request naming its id and no kept call goes too;
+    and the row's ``output_items`` and ``content_blocks`` go (no longer its
+    own). A host row left with no call is not a step; its results belong to
+    the step before it, where the fold answers each call once. Harness rows
+    are never changed. Unchanged rows are the same objects."""
+    carried: dict[tuple[str, str, str], int] = {}
+    still_open: dict[tuple[str, str, str], int] = {}
+    asked_ids: set[str] = set()
+    item_ids: set[str] = set()
     out: list[Mapping[str, Any]] = []
     any_dropped = False
     for row in rows:
-        listed = row.get("tool_calls")
-        if (
-            row.get("type") != "assistant"
-            or row.get(HARNESS) is True
-            or not isinstance(listed, list)
-        ):
+        if row.get("type") == "tool_result":
+            if SUPERSEDED not in row and _REPLACED_026 not in row:
+                for result in _dicts(row.get("tool_results")):
+                    _answer_one(still_open, result)
             out.append(row)
             continue
+        listed = row.get("tool_calls")
+        if row.get("type") != "assistant" or not isinstance(listed, list):
+            out.append(row)
+            continue
+        extra = row.get("additional_content")
+        content = extra if isinstance(extra, dict) else {}
+        asked = [
+            _scalar(request.get("approval_id"))
+            for request in _dicts(row.get("tool_approval_requests"))
+            if _is_scalar(request.get("approval_id"))
+        ]
+        items = _content_ids(content)
+        copies_state = any(a in asked_ids for a in asked) or any(i in item_ids for i in items)
+        harness = row.get(HARNESS) is True
         kept: list[Any] = []
         dropped: list[str] = []
-        own: set[tuple[str, str, str]] = set()
+        own: dict[tuple[str, str, str], int] = {}
         for call in listed:
             key = _copy_key(call)
-            if key is not None and key in seen:
+            if (
+                not harness
+                and key is not None
+                and key in carried
+                and (copies_state or still_open.get(key, 0) > 0)
+            ):
                 dropped.append(key[0])
                 continue
             if key is not None:
-                own.add(key)
+                own[key] = own.get(key, 0) + 1
             kept.append(call)
-        seen |= own
+        for key, count in own.items():
+            carried[key] = carried.get(key, 0) + count
+            still_open[key] = still_open.get(key, 0) + count
+        asked_ids.update(asked)
+        item_ids.update(items)
         if not dropped:
             out.append(row)
             continue
@@ -349,7 +382,6 @@ def without_copied_calls(rows: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[
                     and _scalar(request.get("tool_call_id")) not in kept_ids
                 )
             ]
-        extra = row.get("additional_content")
         if isinstance(extra, dict):
             changed["additional_content"] = {
                 key: value
@@ -359,6 +391,31 @@ def without_copied_calls(rows: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[
         out.append(changed)
         any_dropped = True
     return out if any_dropped else rows
+
+
+#: The replaced-step mark the 0.26 line wrote (the PHP reference reads it as
+#: a replaced denial too): a row carrying it answers nothing in
+#: :func:`without_copied_calls`.
+_REPLACED_026 = "harness_replaced"
+
+
+def _answer_one(still_open: dict[tuple[str, str, str], int], result: Mapping[str, Any]) -> None:
+    """A stored result answers ONE earlier open call it names: the one with
+    its arguments when it carries them, else the first open one with its id
+    and tool (the PHP reference's ``ProviderItems::answerOne()``)."""
+    call_id = result.get("tool_call_id")
+    if not isinstance(call_id, str) or call_id == "":
+        return
+    name = result["tool_name"] if isinstance(result.get("tool_name"), str) else ""
+    if isinstance(result.get("args"), (dict, list)):
+        exact = _copy_key({"id": call_id, "name": name, "arguments": result["args"]})
+        if exact is not None and still_open.get(exact, 0) > 0:
+            still_open[exact] -= 1
+            return
+    for key, count in still_open.items():
+        if count > 0 and key[0] == call_id and key[1] == name:
+            still_open[key] -= 1
+            return
 
 
 def _copy_key(call: object) -> tuple[str, str, str] | None:
