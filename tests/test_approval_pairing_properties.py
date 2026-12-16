@@ -2152,12 +2152,12 @@ def test_invariant_9_catches_a_call_sent_more_often_than_the_model_issued_it() -
     """The checker itself (G-387 round 18, invariant 9): a request carrying
     one non-empty-id call twice when the model issued it once is reported;
     the empty id is never counted."""
-    step = {
+    step: dict[str, Any] = {
         "type": "assistant",
         "content": "",
         "tool_calls": [{"id": "a", "name": "t", "arguments": {}}],
     }
-    blank = {
+    blank: dict[str, Any] = {
         "type": "assistant",
         "content": "",
         "tool_calls": [{"id": "", "name": "t", "arguments": {}}],

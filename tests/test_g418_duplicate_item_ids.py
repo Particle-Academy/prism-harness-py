@@ -201,11 +201,12 @@ def host_turn(session: Session, *calls: dict[str, Any], answered: bool = True) -
     """A host turn: a user row, an assistant row with ``calls``, and (when
     ``answered``) one result row answering each call with its own
     arguments."""
+    rows: list[dict[str, Any]] = [
+        {"type": "user", "content": "Host turn."},
+        {"type": "assistant", "content": "", "tool_calls": list(calls)},
+    ]
     session.thread().record(
-        [
-            {"type": "user", "content": "Host turn."},
-            {"type": "assistant", "content": "", "tool_calls": list(calls)},
-        ]
+        rows
         + [
             {
                 "type": "tool_result",
