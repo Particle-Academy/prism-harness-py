@@ -87,7 +87,9 @@ def partial_text_of(failure: BaseException) -> str | None:
         text = getattr(failure, "partial_text", None)
     except Exception:  # noqa: BLE001 - a getter that raises reports no text
         return None
-    return text if isinstance(text, str) and text != "" else None
+    # type() is str, never isinstance(): a str subclass's own __ne__ or
+    # __bool__ could raise, or change its answer, wherever the text is read.
+    return text if type(text) is str and text != "" else None
 
 
 #: How far along ``__cause__`` a deadline failure is looked for.
@@ -109,7 +111,7 @@ def is_deadline_failure(failure: BaseException) -> bool:
             # type(), never isinstance(): a ``__class__`` property cannot lie to it.
             if issubclass(type(seen), TimeoutError):
                 return True
-            if isinstance(getattr(seen, "partial_text", None), str):
+            if type(getattr(seen, "partial_text", None)) is str:
                 return True
             seen = seen.__cause__
         except Exception:  # noqa: BLE001 - a getter that raises says nothing: not the deadline

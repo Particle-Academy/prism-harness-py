@@ -6,6 +6,7 @@ import functools
 import json
 import logging
 import math
+import threading
 import uuid
 import weakref
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -1117,7 +1118,7 @@ class AgentRuntime:
                 # Housekeeping: the start's writes are provisional.
                 self._undo_start(session, member, run_id, started)
             failure = _failure(error)
-            stopped_by = _deadline_failure(error)
+            stopped_by = _deadline_failure(error, run_id)
             _quietly(lambda: session.fail_run(run_id, failure, stopped_by))
             _quietly(lambda: self._plans.after_turn(session))
             # The holds released BEFORE RunFailed (G-387 round 12): a
@@ -1626,6 +1627,7 @@ class AgentRuntime:
                         HarnessError.step_deadline_exceeded(
                             deadline.seconds, partial_text_of(failure), stopped_by
                         ),
+                        run_id,
                         stopped_by,
                     ) from failure
                 return self._ran_out_of_time(
@@ -1636,7 +1638,7 @@ class AgentRuntime:
                 # is refused, never recorded or returned (as the TypeScript port
                 # drops a late answer). It was paid for, so it is charged.
                 run.ledger.record_steps(1)
-                run.ledger.record_cost(response.cost_usd, run.agent)
+                run.ledger.record_cost(_finite_cost(response), run.agent)
                 logging.getLogger(__name__).warning(
                     "A model step answered after its %s deadline; the answer was refused.",
                     deadline.bound,
@@ -1644,6 +1646,7 @@ class AgentRuntime:
                 if deadline.bound == "step":
                     raise _branded(
                         HarnessError.step_deadline_exceeded(deadline.seconds, None, "late answer"),
+                        run_id,
                         "late answer",
                     )
                 return self._ran_out_of_time(
@@ -2688,29 +2691,46 @@ def _nothing() -> None:
 
 
 #: The step deadline errors this runtime raised itself, by identity, with the
-#: label each one records (G-430). An error a client built (a forged
-#: ``step_deadline_exceeded``, say) is never in it, so the run row never takes
-#: a label from anywhere but the runtime.
-_DEADLINE_LABELS: dict[int, tuple[weakref.ref[BaseException], str]] = {}
+#: run that raised each and the label it records on that run's row (G-430).
+#: An error a client built (a forged ``step_deadline_exceeded``, say) is never
+#: in it, so the run row never takes a label from anywhere but the runtime;
+#: and one run's error re-raised by another run's client labels neither.
+_DEADLINE_LABELS: dict[int, tuple[weakref.ref[BaseException], str, str]] = {}
+_DEADLINE_LABELS_LOCK = threading.Lock()
 
 
-def _branded(error: HarnessError, label: str) -> HarnessError:
-    """Record ``error`` as one this runtime raised for a step deadline."""
-    for key, (ref, _label) in list(_DEADLINE_LABELS.items()):
-        if ref() is None:
-            _DEADLINE_LABELS.pop(key, None)
-    _DEADLINE_LABELS[id(error)] = (weakref.ref(error), label)
+def _branded(error: HarnessError, run_id: str, label: str) -> HarnessError:
+    """Record ``error`` as one this runtime raised for ``run_id``'s step deadline."""
+    with _DEADLINE_LABELS_LOCK:
+        for key, (ref, _run_id, _label) in list(_DEADLINE_LABELS.items()):
+            if ref() is None:
+                _DEADLINE_LABELS.pop(key, None)
+        _DEADLINE_LABELS[id(error)] = (weakref.ref(error), run_id, label)
     return error
 
 
-def _deadline_failure(error: BaseException) -> str | None:
-    """The label a step deadline recorded for ``error`` (G-430): only for an
-    error this runtime raised itself, matched by identity, never read from
-    the error."""
-    entry = _DEADLINE_LABELS.pop(id(error), None)
-    if entry is None or entry[0]() is not error:
+def _deadline_failure(error: BaseException, run_id: str) -> str | None:
+    """The label a step deadline recorded for ``error`` on ``run_id``'s own
+    row (G-430): only for an error this runtime raised itself for that run,
+    matched by identity, never read from the error, and read once."""
+    with _DEADLINE_LABELS_LOCK:
+        entry = _DEADLINE_LABELS.pop(id(error), None)
+    if entry is None or entry[0]() is not error or entry[1] != run_id:
         return None
-    return entry[1]
+    return entry[2]
+
+
+def _finite_cost(response: object) -> float | None:
+    """The cost a late answer reports, when it is a finite number; anything
+    else (NaN, infinite, not a number) is no cost at all: unmetered, never 0."""
+    try:
+        cost = getattr(response, "cost_usd", None)
+    except Exception:  # noqa: BLE001 - a getter that raises reports no cost
+        return None
+    if not isinstance(cost, (int, float)) or type(cost) not in (int, float):
+        return None
+    value = float(cost)
+    return value if math.isfinite(value) else None
 
 
 def _failure(error: BaseException) -> str:

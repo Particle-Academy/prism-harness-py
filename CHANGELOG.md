@@ -23,7 +23,9 @@
 - Only an error that says it was the deadline (a `TimeoutError`, one chained
   from it, or one carrying `partial_text`) is relabelled; a late 401 still
   fails the run. A relabelled error's class is logged and written on the run
-  row as `deadline_failure`, never its message.
+  row as `deadline_failure`, never its message, and only on the row of the run
+  that stopped. A `partial_text` that is a `str` subclass is not read, and a
+  late answer's non-finite cost is charged as unmetered.
 
 ### Changed
 

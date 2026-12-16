@@ -469,7 +469,9 @@ session.with_step_deadline(None)  # back to the mode's or the app's
 - **What your client receives.** `request.step_deadline` (seconds). The client is called
   synchronously, so it is the client that stops the call: with prism-ai-core, pass it on as
   `client_options={"timeout": request.step_deadline}`. The harness times the step, and a result
-  that comes back after the deadline is refused, never recorded or returned.
+  that comes back after the deadline is refused, never recorded or returned. A client that
+  ignores `step_deadline` therefore holds the run until it returns, past `max_seconds` if it
+  must: the harness refuses what it returns, but cannot interrupt the call.
 - **Bounds.** A number of seconds from 0.001 to 86400. Zero, negative, non-finite, non-number
   (`True` and `"840"` included) and larger values are refused before anything is sent: by
   `with_step_deadline()`, when the runtime is built, or when the mode is read (`mode_malformed`).
@@ -483,10 +485,12 @@ session.with_step_deadline(None)  # back to the mode's or the app's
   cost is unknown), so a cost cap fails closed on it.
 - **Only a deadline is relabelled.** A client error raised after the deadline is read as the
   deadline only when it says so: a `TimeoutError` (prism-ai-core's request timeout is one), one
-  chained from it with `raise ... from`, or an error carrying `partial_text`. Anything else, a
+  chained from it with `raise ... from`, or an error carrying a plain `str` `partial_text` (a
+  `str` subclass is not read). Anything else, a
   401 included, fails the run as it always did. When an error is relabelled, its class (never its
   message) is logged as a warning and written on the run row as `deadline_failure`; a refused late
-  answer is recorded as `late answer`.
+  answer is recorded as `late answer`, and charged the cost it reports when that is a finite
+  number (unmetered otherwise). Only the row of the run that stopped is labelled.
 
 ## Failed model steps
 

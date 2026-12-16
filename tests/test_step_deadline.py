@@ -520,7 +520,14 @@ def test_refuses_an_int_past_a_floats_range_as_malformed() -> None:
 def test_a_late_result_charges_its_reported_cost_and_one_without_is_unmetered(
     clock: FakeClock,
 ) -> None:
-    for cost, metered in ((0.25, True), (None, False)):
+    # A cost that is not a finite number is no cost at all: unmetered, never 0.
+    for cost, metered in (
+        (0.25, True),
+        (None, False),
+        (math.nan, False),
+        (math.inf, False),
+        (-math.inf, False),
+    ):
         context = RunContext.root("late", RunBudget(10, 5.0, 3600))
 
         def late(_request: LlmRequest, cost: float | None = cost) -> LlmResponse:
@@ -706,3 +713,92 @@ def test_a_forged_step_deadline_error_puts_no_label_on_the_run_row() -> None:
     assert run is not None and run["status"] == "failed"
     assert "deadline_failure" not in run
     assert "FORGED" not in str(run)
+
+
+# -- review round 5 -------------------------------------------------------------
+
+
+class EvilStr(str):
+    """A ``str`` whose own comparisons and truth test raise."""
+
+    __hash__ = str.__hash__
+
+    def __ne__(self, other: object) -> bool:
+        raise RuntimeError("Boom")
+
+    def __eq__(self, other: object) -> bool:
+        raise RuntimeError("Boom")
+
+    def __bool__(self) -> bool:
+        raise RuntimeError("Boom")
+
+
+class EvilStopped(AuthFailure):
+    def __init__(self) -> None:
+        super().__init__("stopped")
+        self.partial_text = EvilStr("partial")
+
+
+class EvilTimeout(TimeoutError):
+    def __init__(self) -> None:
+        super().__init__("timed out")
+        self.partial_text = EvilStr("partial")
+
+
+@pytest.mark.parametrize("requested", [840, 30], ids=["run-bound", "step-bound"])
+def test_a_str_subclass_partial_text_is_no_deadline_marker_and_never_raises(
+    clock: FakeClock, requested: float
+) -> None:
+    session = a_session().with_step_deadline(requested)
+    with pytest.raises(EvilStopped):
+        a_runtime(fails_late(clock, EvilStopped())).send(
+            session,
+            "go",
+            context=RunContext.root("evil-" + str(requested), RunBudget(10, None, 60)),
+        )
+    run = session.run()
+    assert run is not None and run["status"] == "failed"
+    assert "EvilStopped" in run["failure"]
+    assert "deadline_failure" not in run
+
+
+@pytest.mark.parametrize("requested", [840, 30], ids=["run-bound", "step-bound"])
+def test_a_timeout_carrying_a_str_subclass_is_the_deadline_with_no_partial_text(
+    clock: FakeClock, requested: float
+) -> None:
+    session = a_session().with_step_deadline(requested)
+    context = RunContext.root("evil-timeout-" + str(requested), RunBudget(10, None, 60))
+    runtime = a_runtime(fails_late(clock, EvilTimeout()))
+    if requested == 30:
+        with pytest.raises(HarnessError) as raised:
+            runtime.send(session, "go", context=context)
+        assert raised.value.code == "step_deadline_exceeded"
+        assert raised.value.partial_text is None
+    else:
+        response = runtime.send(session, "go", context=context)
+        assert response.finish_reason == "budget_exhausted"
+        assert getattr(response, "_partial_text", None) is None
+    run = session.run()
+    assert run is not None and run.get("deadline_failure") == "EvilTimeout"
+    assert assistant_rows(session) == []
+
+
+def test_labels_only_the_row_of_the_run_that_stopped(clock: FakeClock) -> None:
+    first = a_session().with_step_deadline(30)
+    with pytest.raises(HarnessError) as raised:
+        a_runtime(fails_late(clock, TimeoutError("timed out"))).send(first, "go")
+    stopped = raised.value
+    first_run = first.run()
+    assert first_run is not None and first_run.get("deadline_failure") == "TimeoutError"
+
+    # A second run, with no deadline at all, whose client re-raises that same error.
+    def rethrows(_request: LlmRequest) -> LlmResponse:
+        raise stopped
+
+    second = a_session()
+    with pytest.raises(HarnessError) as again:
+        a_runtime(rethrows).send(second, "go")
+    assert again.value is stopped
+    second_run = second.run()
+    assert second_run is not None and second_run["status"] == "failed"
+    assert "deadline_failure" not in second_run
