@@ -1,0 +1,755 @@
+"""G-391.6 A: tools that outlast their turn.
+
+Every row enters where a host enters: ``runtime.send`` / ``send_structured``,
+``decide`` / ``record_approval``, and the completion calls
+(``runtime.complete_tool`` / ``expire_pending_tools``). The provider is a
+scripted fake client; no live HTTP. Mirrors READY section A of the PHP
+reference (sandbox/g387/g391-6-READY.txt).
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import logging
+import os
+import re
+import tempfile
+import time
+import warnings
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+from prism_harness import (
+    AgentRuntime,
+    FileSessionStore,
+    HarnessError,
+    HarnessEvent,
+    HarnessEvents,
+    LlmRequest,
+    LlmResponse,
+    LlmToolCall,
+    MemorySessionStore,
+    ModeRegistry,
+    Participant,
+    PrismHarness,
+    Session,
+    StoreTaskSource,
+    TaskOutcome,
+    TaskState,
+    ToolRegistry,
+    record_approval,
+)
+from prism_harness.events import RunAwaitingTool, RunFinished, RunResumed, RunStarted
+from prism_harness.pending_tools import (
+    BAD_DEADLINE,
+    BAD_HANDLE,
+    EXPIRED_TEXT,
+    NOT_HERE,
+    NOT_STARTED,
+    CompleteOutcome,
+    PendingTool,
+    pending_tool,
+)
+
+DOC = "write_doc"
+
+
+class Clock:
+    def __init__(self, start: int | None = None) -> None:
+        self.now = int(time.time()) if start is None else start
+
+    def __call__(self) -> int:
+        return self.now
+
+
+class Writer:
+    """A 15-minute document writer: its job starts once, with the
+    capability, and finishes later through the host."""
+
+    def __init__(
+        self,
+        deadline: object = 3600,
+        handle: object = None,
+        explode: bool = False,
+        on_start: Callable[[str], None] | None = None,
+    ) -> None:
+        self.deadline = deadline
+        self.handle_value = handle
+        self.explode = explode
+        self.on_start = on_start
+        self.capabilities: list[str] = []
+        self.calls = 0
+
+    @property
+    def name(self) -> str:
+        return DOC
+
+    def start(self, capability: str) -> None:
+        self.capabilities.append(capability)
+        if self.explode:
+            raise RuntimeError(f"could not start job with {capability}")
+        if self.on_start is not None:
+            self.on_start(capability)
+
+    def handle(self, args: dict[str, Any]) -> Any:
+        self.calls += 1
+        return pending_tool(self.start, self.deadline, self.handle_value)  # type: ignore[arg-type]
+
+
+class Echo:
+    @property
+    def name(self) -> str:
+        return "echo"
+
+    def handle(self, args: dict[str, Any]) -> Any:
+        return f"echoed:{args.get('value', '')}"
+
+
+class Script:
+    def __init__(self, *responses: LlmResponse) -> None:
+        self.responses = list(responses)
+        self.sent: list[LlmRequest] = []
+
+    def __call__(self, request: LlmRequest) -> LlmResponse:
+        self.sent.append(request)
+        return self.responses[min(len(self.sent) - 1, len(self.responses) - 1)]
+
+
+def calls(*pairs: tuple[str, str]) -> LlmResponse:
+    return LlmResponse(
+        text="",
+        finish_reason="tool_calls",
+        cost_usd=0.0,
+        tool_calls=[LlmToolCall(call_id, name, {"value": call_id}) for call_id, name in pairs],
+    )
+
+
+def done(text: str = "finished") -> LlmResponse:
+    return LlmResponse(text=text, finish_reason="stop", cost_usd=0.0)
+
+
+MODES = ModeRegistry(
+    {
+        "default": "chat",
+        "modes": {
+            "chat": {"system_prompt": "", "tools": [DOC, "echo"], "max_steps": 6},
+            "guarded": {
+                "system_prompt": "",
+                "tools": [DOC, "echo"],
+                "max_steps": 6,
+                "requires_approval": ["echo"],
+            },
+        },
+    }
+)
+
+
+class World:
+    def __init__(self, mode: str = "chat") -> None:
+        self.directory = tempfile.mkdtemp(prefix="prism-harness-pending-")
+        self.memory = MemorySessionStore()
+        harness = PrismHarness(
+            drivers={
+                "memory": lambda: self.memory,
+                "files": lambda: FileSessionStore(self.directory),
+            },
+            stores={"ephemeral": "memory", "durable": "files"},
+        )
+        self.harness = harness
+        self.session = harness.for_(Participant("User", 1)).session("support")
+        self.session.using_mode(mode).using_provider("anthropic").using_model("claude-a")
+        self.events = HarnessEvents()
+        self.seen: list[HarnessEvent] = []
+        self.events.listen(self.seen.append)
+        self.clock = Clock()
+
+    def other_session(self) -> Session:
+        session = self.harness.for_(Participant("User", 2)).session("support")
+        session.using_mode("chat").using_provider("anthropic").using_model("claude-a")
+        return session
+
+    def runtime(self, client: Script, writer: Writer) -> AgentRuntime:
+        return AgentRuntime(
+            client=client,
+            modes=MODES,
+            tools=ToolRegistry().register(writer).register(Echo()),
+            events=self.events,
+            pending_clock=self.clock,
+        )
+
+    def stored_record(self) -> dict[str, Any] | None:
+        """The durable pending-tool record, read from the store itself."""
+        return FileSessionStore(self.directory).get(f"{self.session.key()}:pending-tools")
+
+    def of(self, kind: type[Any]) -> list[Any]:
+        return [event for event in self.seen if isinstance(event, kind)]
+
+    def results_for(self, call_id: str) -> list[str]:
+        return [
+            entry["result"]
+            for row in self.session.thread().rows()
+            if row.get("type") == "tool_result"
+            for entry in row.get("tool_results", [])
+            if entry.get("tool_call_id") == call_id
+        ]
+
+
+# -- the run that goes pending, and the one that resumes -------------------------
+
+
+def test_a_fifteen_minute_writer_completes_exactly_once() -> None:
+    world = World()
+    writer = Writer(deadline=1800, handle="job:doc-1")
+    client = Script(calls(("c1", DOC)), done("the doc is ready"))
+    runtime = world.runtime(client, writer)
+
+    response = runtime.send(world.session, "write the doc")
+
+    assert response.finish_reason == "awaiting_tool"
+    assert response.awaiting_tool == [
+        {
+            "tool_call_id": "c1",
+            "tool_name": DOC,
+            "deadline_at": world.clock.now + 1800,
+            "handle": "job:doc-1",
+        }
+    ]
+    assert writer.calls == 1 and len(writer.capabilities) == 1
+    assert re.fullmatch(r"phc_[0-9a-f]{64}", writer.capabilities[0])
+    run = world.session.run()
+    assert run is not None and run["status"] == "awaiting_tool"
+    assert run["id"] == response.run_id
+    # The held step's result is not in the thread yet; no further model step.
+    assert world.results_for("c1") == []
+    assert len(client.sent) == 1
+    awaiting = world.of(RunAwaitingTool)
+    assert len(awaiting) == 1
+    assert HarnessEvents.to_dict(awaiting[0])["type"] == "run.awaiting_tool"
+    assert awaiting[0].tool_call_ids == ("c1",)
+    assert awaiting[0].deadline_at == world.clock.now + 1800
+    assert not [e for e in world.of(RunFinished) if e.run_id == response.run_id]
+    assert runtime.pending_tools(world.session) == [
+        {
+            "tool_call_id": "c1",
+            "tool_name": DOC,
+            "deadline_at": world.clock.now + 1800,
+            "handle": "job:doc-1",
+            "status": "pending",
+        }
+    ]
+
+    world.clock.now += 900
+    outcome = runtime.complete_tool(world.session, writer.capabilities[0], "doc written")
+
+    assert outcome is CompleteOutcome.OK
+    assert outcome.value == "ok"
+    assert world.results_for("c1") == ["doc written"]
+    assert len(world.of(RunResumed)) == 1
+    resumed = world.of(RunResumed)[0]
+    assert resumed.run_id == response.run_id
+    assert len(client.sent) == 2
+    assert "doc written" in json.dumps(client.sent[1].messages)
+    run = world.session.run()
+    assert run is not None and run["status"] == "completed"
+    assert writer.calls == 1 and len(writer.capabilities) == 1
+    assert runtime.pending_tools(world.session) == []
+    # The result row is attributed to the run that went pending.
+    rows = world.session.thread().messages()
+    answer = [m for m in rows if m.message.get("type") == "tool_result" and m.message.get("tool_results")]
+    assert answer[-1].run_id == response.run_id
+    # Once settled, a repeat finds nothing to complete.
+    assert runtime.complete_tool(world.session, writer.capabilities[0], "again") is (
+        CompleteOutcome.UNKNOWN
+    )
+    assert world.results_for("c1") == ["doc written"]
+
+
+def test_a_duplicate_completion_is_already_done() -> None:
+    world = World()
+    writer = Writer()
+    client = Script(calls(("c1", DOC), ("c2", DOC)), done())
+    runtime = world.runtime(client, writer)
+
+    response = runtime.send(world.session, "two jobs")
+    assert [entry["tool_call_id"] for entry in response.awaiting_tool] == ["c1", "c2"]
+    first, second = writer.capabilities
+
+    assert runtime.complete_tool(world.session, first, "one") is CompleteOutcome.OK
+    assert runtime.complete_tool(world.session, first, "one again") is CompleteOutcome.ALREADY_DONE
+    # Nothing recorded and nothing resumed until every call is settled.
+    assert world.results_for("c1") == []
+    assert world.of(RunResumed) == []
+    assert [view["status"] for view in runtime.pending_tools(world.session)] == ["done", "pending"]
+
+    assert runtime.complete_tool(world.session, second, "two") is CompleteOutcome.OK
+    assert world.results_for("c1") == ["one"]
+    assert world.results_for("c2") == ["two"]
+    assert len(world.of(RunResumed)) == 1
+
+
+def test_a_forged_guessed_or_foreign_capability_is_unknown() -> None:
+    world = World()
+    writer = Writer()
+    runtime = world.runtime(Script(calls(("c1", DOC)), done()), writer)
+    runtime.send(world.session, "go")
+    real = writer.capabilities[0]
+    store_before = world.stored_record()
+
+    forged = [
+        "phc_" + "0" * 64,
+        "phc_" + "a" * 64,
+        real.upper(),
+        real + "\n",
+        " " + real,
+        real[:-1],
+        real + "0",
+        real.replace("phc_", "PHC_"),
+        real.replace("phc_", "phc-"),
+        "phc_" + real[4:].replace("a", "ａ"),
+        hashlib.sha256(real.encode()).hexdigest(),
+        "",
+        None,
+        12,
+        real.encode(),
+    ]
+    for capability in forged:
+        assert runtime.complete_tool(world.session, capability, "x") is CompleteOutcome.UNKNOWN  # type: ignore[arg-type]
+
+    # Another session's capability is unknown here, and the real one is unknown there.
+    other = world.other_session()
+    assert runtime.complete_tool(other, real, "x") is CompleteOutcome.UNKNOWN
+    assert world.stored_record() == store_before
+    assert world.results_for("c1") == []
+    assert runtime.complete_tool(world.session, real, "ok") is CompleteOutcome.OK
+
+
+def test_a_passed_deadline_records_the_error_and_the_turn_continues() -> None:
+    world = World()
+    writer = Writer(deadline=60)
+    client = Script(calls(("c1", DOC)), done("carried on"))
+    runtime = world.runtime(client, writer)
+    runtime.send(world.session, "go")
+
+    world.clock.now += 60
+    outcome = runtime.complete_tool(world.session, writer.capabilities[0], "too late")
+
+    assert outcome is CompleteOutcome.EXPIRED
+    assert world.results_for("c1") == [EXPIRED_TEXT]
+    assert EXPIRED_TEXT == "Error: the tool did not complete before its deadline."
+    assert len(world.of(RunResumed)) == 1
+    assert len(client.sent) == 2
+    assert "too late" not in json.dumps(client.sent[1].messages)
+
+
+def test_expire_pending_tools_settles_and_resumes() -> None:
+    world = World()
+    writer = Writer(deadline=60)
+    client = Script(calls(("c1", DOC), ("c2", DOC)), done("carried on"))
+    runtime = world.runtime(client, writer)
+    runtime.send(world.session, "go")
+
+    assert runtime.expire_pending_tools(world.session) == 0
+    assert world.of(RunResumed) == []
+    world.clock.now += 61
+    assert runtime.expire_pending_tools(world.session) == 2
+
+    assert world.results_for("c1") == [EXPIRED_TEXT]
+    assert world.results_for("c2") == [EXPIRED_TEXT]
+    assert len(world.of(RunResumed)) == 1
+    assert runtime.complete_tool(world.session, writer.capabilities[0], "late") is (
+        CompleteOutcome.UNKNOWN
+    )
+
+
+@pytest.mark.parametrize("deadline", [0, -1, 86401, 10**9, 1.5, True, "60", None])
+def test_a_deadline_outside_one_second_to_a_day_is_refused(deadline: object) -> None:
+    world = World()
+    writer = Writer(deadline=deadline)
+    client = Script(calls(("c1", DOC)), done("went on"))
+
+    response = world.runtime(client, writer).send(world.session, "go")
+
+    assert writer.capabilities == []
+    assert world.results_for("c1") == [BAD_DEADLINE]
+    assert BAD_DEADLINE == "Not run: a pending tool's deadline must be between 1 and 86400 seconds."
+    assert response.finish_reason == "stop"
+    assert world.session.pending_tools() == []
+
+
+@pytest.mark.parametrize("deadline", [1, 86400])
+def test_the_deadline_bounds_are_inclusive(deadline: int) -> None:
+    world = World()
+    writer = Writer(deadline=deadline)
+
+    response = world.runtime(Script(calls(("c1", DOC)), done()), writer).send(world.session, "go")
+
+    assert response.finish_reason == "awaiting_tool"
+    assert response.awaiting_tool[0]["deadline_at"] == world.clock.now + deadline
+
+
+@pytest.mark.parametrize(
+    "handle", ["", " job", "job\n", "jöb", "a" * 129, "job one", 7, ["job"]]
+)
+def test_a_malformed_handle_is_refused(handle: object) -> None:
+    world = World()
+    writer = Writer(handle=handle)
+
+    world.runtime(Script(calls(("c1", DOC)), done()), writer).send(world.session, "go")
+
+    assert writer.capabilities == []
+    assert world.results_for("c1") == [BAD_HANDLE]
+    assert BAD_HANDLE == "Not run: a pending tool's handle is malformed."
+
+
+def test_a_start_that_raises_is_not_run_and_its_text_is_never_echoed() -> None:
+    world = World()
+    writer = Writer(explode=True)
+    client = Script(calls(("c1", DOC)), done("went on"))
+
+    world.runtime(client, writer).send(world.session, "go")
+
+    assert len(writer.capabilities) == 1
+    assert world.results_for("c1") == [NOT_STARTED]
+    assert NOT_STARTED == "Not run: the tool could not start."
+    assert writer.capabilities[0] not in json.dumps(world.session.thread().rows())
+    assert world.session.pending_tools() == []
+
+
+def test_a_job_that_finishes_while_its_turn_runs_never_parks() -> None:
+    world = World()
+    holder: dict[str, AgentRuntime] = {}
+
+    def finish_now(capability: str) -> None:
+        assert holder["runtime"].complete_tool(world.session, capability, "instant") is (
+            CompleteOutcome.OK
+        )
+
+    writer = Writer(on_start=finish_now)
+    client = Script(calls(("c1", DOC)), done("all done"))
+    holder["runtime"] = world.runtime(client, writer)
+
+    response = holder["runtime"].send(world.session, "go")
+
+    assert response.finish_reason == "stop"
+    assert response.text == "all done"
+    assert world.results_for("c1") == ["instant"]
+    assert world.of(RunAwaitingTool) == []
+    assert world.session.pending_tools() == []
+
+
+# -- while pending ----------------------------------------------------------------
+
+
+def test_a_new_message_or_decision_while_pending_is_refused_before_any_run_row() -> None:
+    world = World()
+    writer = Writer()
+    client = Script(calls(("c1", DOC)), done())
+    runtime = world.runtime(client, writer)
+    held = runtime.send(world.session, "go")
+    starts = len(world.of(RunStarted))
+
+    for attempt in (
+        lambda: runtime.send(world.session, "are you there?"),
+        lambda: runtime.send(world.session, ""),
+        lambda: runtime.send_structured(world.session, "doc?", {"type": "object"}),
+        lambda: runtime.decide(world.session, "apr_x", True),
+        lambda: record_approval(world.session, "apr_x", True),
+    ):
+        with pytest.raises(HarnessError) as raised:
+            attempt()
+        assert raised.value.code == "awaiting_tool"
+        assert "awaiting_tool" in str(raised.value)
+
+    assert len(world.of(RunStarted)) == starts
+    run = world.session.run()
+    assert run is not None and run["id"] == held.run_id and run["status"] == "awaiting_tool"
+    assert len(client.sent) == 1
+
+
+def test_once_every_deadline_passed_a_new_message_settles_them_and_proceeds() -> None:
+    world = World()
+    writer = Writer(deadline=30)
+    client = Script(calls(("c1", DOC)), done("fresh"))
+    runtime = world.runtime(client, writer)
+    runtime.send(world.session, "go")
+
+    world.clock.now += 31
+    response = runtime.send(world.session, "new question")
+
+    assert response.text == "fresh"
+    assert world.results_for("c1") == [EXPIRED_TEXT]
+    assert world.session.pending_tools() == []
+
+
+def test_an_approved_call_resolved_on_resume_may_not_go_pending() -> None:
+    world = World("guarded")
+    writer = Writer()
+    modes = ModeRegistry(
+        {
+            "modes": {
+                "guarded": {
+                    "system_prompt": "",
+                    "tools": [DOC],
+                    "max_steps": 6,
+                    "requires_approval": [DOC],
+                }
+            }
+        }
+    )
+    client = Script(calls(("c1", DOC)), done("after"))
+    runtime = AgentRuntime(
+        client=client,
+        modes=modes,
+        tools=ToolRegistry().register(writer),
+        events=world.events,
+        pending_clock=world.clock,
+    )
+    parked = runtime.send(world.session, "go")
+    record_approval(world.session, parked.pending_approvals[0].id, True)
+
+    runtime.send(world.session, "")
+
+    assert writer.calls == 1
+    assert writer.capabilities == []
+    assert world.results_for("c1") == [NOT_HERE]
+    assert NOT_HERE == "Not run: this tool can go pending only inside a harness model step."
+
+
+def test_a_held_step_that_also_asks_a_person_does_not_resume() -> None:
+    world = World("guarded")
+    writer = Writer()
+    client = Script(calls(("c1", DOC), ("c2", "echo")), done("approved and done"))
+    runtime = world.runtime(client, writer)
+
+    response = runtime.send(world.session, "go")
+    assert response.finish_reason == "awaiting_tool"
+    assert [approval.tool for approval in response.pending_approvals] == ["echo"]
+
+    assert runtime.complete_tool(world.session, writer.capabilities[0], "doc") is CompleteOutcome.OK
+
+    assert world.results_for("c1") == ["doc"]
+    assert world.of(RunResumed) == []
+    assert len(client.sent) == 1
+    # The session now waits on the person, as usual.
+    runtime.decide(world.session, response.pending_approvals[0].id, True)
+    final = runtime.send(world.session, "")
+    assert final.text == "approved and done"
+    assert world.results_for("c2") == ["echoed:c2"]
+
+
+def test_the_other_calls_of_the_held_step_run_once_and_are_recorded_with_it() -> None:
+    world = World()
+    writer = Writer()
+    client = Script(calls(("c1", "echo"), ("c2", DOC), ("c3", "echo")), done())
+    runtime = world.runtime(client, writer)
+
+    runtime.send(world.session, "go")
+    assert world.results_for("c1") == []
+    runtime.complete_tool(world.session, writer.capabilities[0], "doc")
+
+    rows = [row for row in world.session.thread().rows() if row.get("tool_results")]
+    assert [[entry["tool_call_id"] for entry in row["tool_results"]] for row in rows] == [
+        ["c1", "c2", "c3"]
+    ]
+    assert world.results_for("c1") == ["echoed:c1"]
+
+
+# -- held tasks -----------------------------------------------------------------
+
+
+def test_a_held_task_is_never_reclaimed_and_returns_to_its_worker() -> None:
+    world = World()
+    tasks = world.session.tasks(lease_seconds=60)
+    tasks.add("write the doc", "t-1")
+    tasks.add("something else", "t-2")
+    claimed = tasks.claim("worker-a")
+    assert claimed is not None and claimed.id == "t-1"
+    writer = Writer(deadline=7200)
+    runtime = world.runtime(Script(calls(("c1", DOC)), done()), writer)
+    response = runtime.send(world.session, "go")
+
+    held = tasks.find("t-1")
+    assert held is not None and held.state is TaskState.HELD
+    assert held.state.value == "held"
+    assert held.held_run == response.run_id
+    assert held.held_call == "c1"
+    assert held.held_until == world.clock.now + 7200
+    assert held.claimed_by == "worker-a"
+    # Claim skips it; release and extension are refused.
+    second = tasks.claim("worker-b")
+    assert second is not None and second.id == "t-2"
+    assert tasks.claim("worker-c") is None
+    with pytest.raises(HarnessError) as refused:
+        tasks.release(held, "worker-a", TaskOutcome.DONE)
+    assert refused.value.code == "task_lease_not_held"
+
+    runtime.complete_tool(world.session, writer.capabilities[0], "doc")
+
+    back = tasks.find("t-1")
+    assert back is not None and back.state is TaskState.CLAIMED
+    assert back.claimed_by == "worker-a"
+    assert back.held_run is None
+    tasks.release(back, "worker-a", TaskOutcome.DONE)
+
+
+def test_lease_expiry_ignores_a_held_task_until_its_hold_ends() -> None:
+    store = FileSessionStore(tempfile.mkdtemp(prefix="prism-harness-held-"))
+    now = {"t": 1_000_000.0}
+    tasks = StoreTaskSource(store, "s:tasks", lease_seconds=60, clock=lambda: now["t"])
+    tasks.add("job", "t-1")
+    tasks.claim("worker-a")
+    assert tasks.hold_claimed("run-1", "c1", 1_005_000) == ["t-1"]
+
+    now["t"] = 1_000_061  # the claim's lease has lapsed: a held task ignores it
+    task = tasks.find("t-1")
+    assert task is not None and task.state is TaskState.HELD
+    assert tasks.pending() == 0
+    assert tasks.claim("worker-b") is None
+
+    # Past held_until it reads as claimed by the same worker, for one lease.
+    now["t"] = 1_005_000
+    task = tasks.find("t-1")
+    assert task is not None and task.state is TaskState.CLAIMED
+    assert task.claimed_by == "worker-a"
+    assert task.claimed_until == 1_005_060
+    now["t"] = 1_005_060
+    assert tasks.claim("worker-b") is not None
+    stored = store.get("s:tasks")
+    assert stored is not None
+    assert all("held_run" not in record for record in stored["tasks"])
+
+
+def test_a_held_task_records_its_fields_and_drops_them_when_released() -> None:
+    store = FileSessionStore(tempfile.mkdtemp(prefix="prism-harness-held-"))
+    tasks = StoreTaskSource(store, "s:tasks", lease_seconds=60, clock=lambda: 100.0)
+    tasks.add("job", "t-1")
+    tasks.claim("worker-a")
+    tasks.hold_claimed("run-1", "c1", 5000)
+
+    stored = store.get("s:tasks")
+    assert stored is not None
+    record = stored["tasks"][0]
+    assert record["state"] == "held"
+    assert (record["held_run"], record["held_call"], record["held_until"]) == ("run-1", "c1", 5000)
+    assert tasks.release_held("run-1") == ["t-1"]
+    stored = store.get("s:tasks")
+    assert stored is not None
+    assert stored["tasks"][0] == {
+        "claimed_by": "worker-a",
+        "claimed_until": 160,
+        "id": "t-1",
+        "instruction": "job",
+        "state": "claimed",
+    }
+
+
+# -- the capability never leaks ---------------------------------------------------
+
+
+def _encodings(capability: str) -> list[str]:
+    body = capability[4:]
+    raw = bytes.fromhex(body)
+    return [
+        capability,
+        body,
+        capability.encode().hex(),
+        base64.b64encode(capability.encode()).decode(),
+        base64.urlsafe_b64encode(capability.encode()).decode().rstrip("="),
+        base64.b64encode(raw).decode(),
+        base64.urlsafe_b64encode(raw).decode().rstrip("="),
+        raw.hex(),
+    ]
+
+
+def _everything_stored(world: World) -> str:
+    parts: list[str] = []
+    for root, _dirs, files in os.walk(world.directory):
+        for name in files:
+            with open(os.path.join(root, name), "rb") as handle:
+                parts.append(handle.read().decode("utf-8", errors="replace"))
+    parts.append(json.dumps(world.memory.__dict__, default=repr))
+    return "\n".join(parts)
+
+
+def test_the_capability_never_leaks_through_events_logs_store_or_thread() -> None:
+    world = World()
+    lines: list[str] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            lines.append(record.getMessage())
+            lines.append(repr(record.args))
+
+    capture = Capture(level=logging.DEBUG)
+    root = logging.getLogger()
+    previous = root.level
+    root.addHandler(capture)
+    root.setLevel(logging.DEBUG)
+    writer = Writer(deadline=1800)
+    snapshots: list[str] = []
+    client = Script(calls(("c1", DOC), ("c2", DOC)), done("resumed"))
+    runtime = world.runtime(client, writer)
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            held = runtime.send(world.session, "go")
+            snapshots.append(_everything_stored(world))
+            snapshots.append(repr(held))
+            snapshots.append(json.dumps(runtime.pending_tools(world.session)))
+            world.clock.now += 900
+            for capability in writer.capabilities:
+                snapshots.append(_everything_stored(world))
+                runtime.complete_tool(world.session, capability, "ok")
+            snapshots.append(_everything_stored(world))
+            # A refused call says nothing about any capability either.
+            try:
+                runtime.complete_tool(world.session, writer.capabilities[0], "again")
+            except HarnessError as error:  # pragma: no cover - never raised
+                snapshots.append(str(error))
+    finally:
+        root.removeHandler(capture)
+        root.setLevel(previous)
+
+    assert len(writer.capabilities) == 2
+    assert len(world.of(RunResumed)) == 1
+    haystack = "\n".join(
+        [
+            *snapshots,
+            *lines,
+            *(str(warning.message) for warning in caught),
+            *(json.dumps(HarnessEvents.to_dict(event), default=repr) for event in world.seen),
+            *(repr(event) for event in world.seen),
+            json.dumps(world.session.thread().rows()),
+            json.dumps([request.messages for request in client.sent]),
+        ]
+    )
+    for capability in writer.capabilities:
+        for form in _encodings(capability):
+            assert form not in haystack, f"capability leaked as {form[:12]}..."
+    # The store held only the hash while the calls were pending.
+    hashes = [hashlib.sha256(capability.encode()).hexdigest() for capability in writer.capabilities]
+    assert all(digest in snapshots[0] for digest in hashes)
+
+
+def test_pending_tools_never_shows_a_hash() -> None:
+    world = World()
+    writer = Writer()
+    runtime = world.runtime(Script(calls(("c1", DOC)), done()), writer)
+    runtime.send(world.session, "go")
+
+    view = world.session.pending_tools()
+
+    assert set(view[0]) == {"tool_call_id", "tool_name", "deadline_at", "handle", "status"}
+    digest = hashlib.sha256(writer.capabilities[0].encode()).hexdigest()
+    assert digest not in json.dumps(view)
+
+
+def test_pending_tool_is_a_value() -> None:
+    value = pending_tool(lambda _capability: None)
+    assert isinstance(value, PendingTool)
+    assert value.deadline_seconds == 3600
+    assert value.handle is None
