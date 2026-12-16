@@ -374,13 +374,16 @@ stores Prism's messages:
 | `assistant` | `content`, `tool_calls` (`id`, `name`, `arguments`, `result_id`, `reasoning_id`, `reasoning_summary`), `additional_content`, `tool_approval_requests` |
 | `tool_result` | `tool_results` (`tool_call_id`, `tool_name`, `args`, `result`, `tool_call_result_id`, `artifacts`), `tool_approval_responses` |
 
-A tool call whose stored `arguments` cannot be used (text that is not JSON, a
-number, a list of values) reaches the client exactly as it is stored, with
-`arguments_malformed: true` beside it; the harness never rewrites it to `{}`.
+A tool call whose arguments cannot be used (text that is not JSON, a number, a
+list of values) is stored as core records it: `arguments` is the marker `"]"`
+(`UNUSABLE_ARGUMENTS_RECORD`), with `arguments_malformed: true` beside it. The
+model's own text is never kept. The marker can never be read, so a marked call
+never runs, whatever is decided about it; a call flagged `arguments_malformed`
+is unusable whatever arguments it carries. It reaches the client the same way.
 **A client must not send such a call to a provider as it is.** Refuse the
 request, or send `{}` where the provider's API accepts that; never put the
-stored text on the wire. An empty string is no arguments, and reaches the
-client as `{}`.
+marker on the wire. An empty string is no arguments, and reaches the client as
+`{}`.
 
 A step at the end of the thread whose call has no result yet is answered in
 the request: "Tool call was interrupted, it may have run" on a resume, the

@@ -30,9 +30,11 @@
 
 ### Changed
 
-- A tool call whose stored arguments cannot be used reaches the model client
-  verbatim, with `arguments_malformed: true`, instead of as `{}`. A client
-  must not send such a call as it is (see "What your model client receives").
+- A tool call whose arguments cannot be used is stored, and reaches the model
+  client, as the marker `"]"` (`UNUSABLE_ARGUMENTS_RECORD`) with
+  `arguments_malformed: true`, instead of as `{}`. The model's text is never
+  kept, and a marked call never runs. A client must not send such a call as it
+  is (see "What your model client receives").
 
 - A host's assistant row is sent with only its own provider content:
   reasoning it cannot verify, and provider items or blocks that are not
