@@ -120,7 +120,12 @@ def test_a_decision_on_the_turns_own_step_keeps_it_awaiting_approval(decision: b
     world.during = during
     say(world, ("c1", "echo", {"n": 1}), ("c2", "lookup", {"n": 2}))
     response = world.runtime.send(world.root(), "Go")
+    # A20: still awaiting approval with nothing left to decide, and SAYS so
+    # (the reference's decidedAwaitingResume): a resume with an empty prompt
+    # acts on the decision.
     assert response.finish_reason == "awaiting_approval"
+    assert response.pending_approvals == []
+    assert response.decided_awaiting_resume is True
 
     world.text("Done.")
     world.fresh().runtime.send(world.root(), "")
@@ -234,3 +239,18 @@ def test_a_call_answered_while_an_earlier_call_of_its_batch_runs_never_runs() ->
     assert stored == ["FAKE"]
     for request in world.requests:
         assert misplaced(list(request.messages)) == []
+
+
+def test_a_parked_turn_with_undecided_approvals_is_not_decided_awaiting_resume() -> None:
+    """A20: an ordinary park lists its approvals and is not
+    ``decided_awaiting_resume``; a turn that did not park never is."""
+    world = Both()
+    say(world, ("c1", "echo", {"n": 1}))
+    parked = world.runtime.send(world.root(), "Go")
+    assert parked.finish_reason == "awaiting_approval"
+    assert [p.tool_call_id for p in parked.pending_approvals] == ["c1"]
+    assert parked.decided_awaiting_resume is False
+    record_approval(world.root(), parked.pending_approvals[0].id, True)
+    world.text("Done.")
+    done = world.fresh().runtime.send(world.root(), "")
+    assert done.decided_awaiting_resume is False
