@@ -409,3 +409,49 @@ def test_a_result_paired_by_id_alone_is_sent_with_its_calls_ids_and_tool_name() 
         if entry["tool_call_id"] == "h1"
     ]
     assert sent == [("h1", "shout", "ok")]
+
+
+# -- N1 (round 18, a PHP-main defect): a reasoning step's calls are a LIST ---------
+
+
+def test_a_non_streamed_reasoning_step_stores_its_calls_as_a_list_and_parks() -> None:
+    """PHP core keys an OpenAI step's calls from 1 when a reasoning or message
+    item precedes the call, and PHP's main stored that as an object, so the
+    gated call never became pending. This port builds the row from the
+    response's call sequence: proven absent at the seam."""
+    session = a_session("guarded")
+    session.using_provider("openai")
+    requests: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        if len(requests) == 1:
+            return LlmResponse(
+                text="Let me check.",
+                finish_reason="tool_calls",
+                tool_calls=[LlmToolCall("fc_1", "echo", {"value": "a"}, "call_1", "rs_1", [])],
+                additional_content={
+                    "output_items": [
+                        {"type": "reasoning", "id": "rs_1", "summary": []},
+                        {
+                            "type": "message",
+                            "id": "msg_1",
+                            "content": [{"type": "output_text", "text": "Let me check."}],
+                        },
+                        {
+                            "type": "function_call",
+                            "id": "fc_1",
+                            "call_id": "call_1",
+                            "name": "echo",
+                            "arguments": '{"value":"a"}',
+                        },
+                    ]
+                },
+            )
+        return LlmResponse(text="Done.", finish_reason="stop")
+
+    response = guarded_runtime(client, {}).send(session, "go")
+
+    assert [p.tool_call_id for p in response.pending_approvals] == ["fc_1"]
+    step = session.thread().messages()[1].message
+    assert isinstance(step["tool_calls"], list) and step["tool_calls"][0]["id"] == "fc_1"
