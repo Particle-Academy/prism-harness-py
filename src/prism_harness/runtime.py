@@ -91,6 +91,7 @@ from prism_harness.thread_rows import (
     unusable_stored_calls,
 )
 from prism_harness.tool_arguments import usable_arguments
+from prism_harness.tool_descriptors import LlmToolDescriptor, tool_descriptors
 from prism_harness.tool_policy import ToolPolicy, args_digest, tool_declaration
 from prism_harness.tools import HarnessTool, ToolAuthorizer, ToolRegistry
 
@@ -141,7 +142,11 @@ class LlmRequest:
     system_prompt: str
     #: The conversation so far, serialised -- oldest first.
     messages: list[dict[str, Any]]
-    tools: list[HarnessTool]
+    #: What each offered tool IS, for the client to describe to its provider:
+    #: plain data, never the tool. A client describes tools and never runs them;
+    #: it returns the calls the model asked for, and the harness runs each one
+    #: after its gates and approvals.
+    tools: tuple[LlmToolDescriptor, ...]
     provider: str
     model: str
     #: The mode's ``provider_options``, unchanged. A client passes them to its
@@ -1551,7 +1556,7 @@ class AgentRuntime:
             request = LlmRequest(
                 system_prompt=mode.system_prompt if system_prompt is None else system_prompt,
                 messages=placed_view(rows),
-                tools=offered,
+                tools=tool_descriptors(offered),
                 provider=provider,
                 model=model,
                 provider_options=mode.provider_options,

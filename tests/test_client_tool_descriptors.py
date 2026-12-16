@@ -157,7 +157,9 @@ def reachable(root: object, world: World) -> list[str]:
                 held.append((cell.cell_contents, f"{path}.<closure>"))
             except ValueError:
                 pass
-        held += [(default, f"{path}.<default>") for default in getattr(fn, "__defaults__", None) or ()]
+        held += [
+            (default, f"{path}.<default>") for default in getattr(fn, "__defaults__", None) or ()
+        ]
         held += [
             (default, f"{path}.<kwdefault>")
             for default in (getattr(fn, "__kwdefaults__", None) or {}).values()
@@ -193,7 +195,9 @@ def reachable(root: object, world: World) -> list[str]:
                     walk_function(member.__func__, at, strict=False)
                 elif isinstance(member, types.FunctionType):
                     walk_function(member, at, strict=False)
-                elif not isinstance(member, (types.MemberDescriptorType, types.GetSetDescriptorType)):
+                elif not isinstance(
+                    member, (types.MemberDescriptorType, types.GetSetDescriptorType)
+                ):
                     visit(member, at)
 
     def visit(value: object, path: str) -> None:
@@ -207,11 +211,7 @@ def reachable(root: object, world: World) -> list[str]:
         if id(value) in seen:
             return
         seen.add(id(value))
-        if (
-            callable(value)
-            or isinstance(value, functools.partial)
-            or hasattr(value, "__wrapped__")
-        ):
+        if callable(value) or isinstance(value, functools.partial) or hasattr(value, "__wrapped__"):
             found.append(f"{path}: callable")
             walk_function(value, path)
             # What the callable is bound to, not its module globals: those reach
@@ -247,7 +247,7 @@ def reachable(root: object, world: World) -> list[str]:
                 continue
             try:
                 attribute = getattr(value, name)
-            except Exception:  # noqa: BLE001 - a getter that refuses is not a route
+            except Exception:  # noqa: BLE001, S112 - a refusing getter is no route
                 continue
             # A method of the object's own class is the class's code, searched
             # above; anything else an attribute yields is data and is visited.
