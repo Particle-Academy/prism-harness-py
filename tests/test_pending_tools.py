@@ -47,13 +47,18 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
-from prism_harness.events import RunAwaitingTool, RunFinished, RunStarted
+from prism_harness.events import (
+    RunAwaitingTool,
+    RunCancelled,
+    RunCancelRequested,
+    RunFinished,
+    RunStarted,
+)
 from prism_harness.pending_tools import (
     BAD_DEADLINE,
     BAD_HANDLE,
     EXPIRED_TEXT,
     NOT_HERE,
-    NOT_STARTED,
     CompleteOutcome,
     PendingTool,
     pending_tool,
@@ -421,16 +426,20 @@ def test_a_malformed_handle_is_refused(handle: object) -> None:
     assert BAD_HANDLE == "Not run: a pending tool's handle is malformed."
 
 
-def test_a_start_that_raises_is_not_run_and_its_text_is_never_echoed() -> None:
+def test_a_start_that_dispatches_then_raises_reads_interrupted_and_is_never_echoed() -> None:
+    """F4 (round 3): start may have dispatched the job before it raised, so
+    the result is the interrupted text, never "Not run"."""
     world = World()
-    writer = Writer(explode=True)
+    writer = Writer(explode=True)  # records (dispatches), then raises
     client = Script(calls(("c1", DOC)), done("went on"))
 
     world.runtime(client, writer).send(world.session, "go")
 
     assert len(writer.capabilities) == 1
-    assert world.results_for("c1") == [NOT_STARTED]
-    assert NOT_STARTED == "Not run: the tool could not start."
+    assert world.results_for("c1") == ["Tool call was interrupted, it may have run"]
+    outputs = json.dumps(client.sent[1].messages)
+    assert "Tool call was interrupted, it may have run" in outputs
+    assert "Not run" not in outputs
     assert writer.capabilities[0] not in json.dumps(world.session.thread().rows())
     assert world.session.pending_tools() == []
 
@@ -1202,7 +1211,17 @@ def test_a_run_that_fails_after_its_step_was_held_can_be_cancelled(
         CompleteOutcome.ALREADY_DONE
     )
     after = world.session.run()
-    assert after is not None and after["status"] == "failed"
+    assert after is not None and after["status"] == "cancelled"
+    pair = [
+        HarnessEvents.to_dict(event)
+        for event in world.seen
+        if isinstance(event, (RunCancelRequested, RunCancelled))
+    ]
+    assert [(event["type"], event.get("state")) for event in pair] == [
+        ("run.cancel_requested", "ended_holding"),
+        ("run.cancelled", None),
+    ]
+    assert all(event["run_id"] == held_run for event in pair)
     assert len(client.sent) == 1
     assert world.resumes(held_run) == []
     assert world.session.pending_tools() == []
@@ -1235,13 +1254,11 @@ def test_a_stored_cost_left_only_narrows_what_the_resume_may_spend(
     assert len(client.sent) - 1 == calls_after
 
 
-def test_a_call_after_a_cancel_in_the_same_step_is_what_this_port_does_today() -> None:
-    """One step: a stopper that cancels the run (its ledger's cancel flag),
-    then write_report. This port has NO in-step cancel guard yet (PHP's
-    CancelGuardedTool is G-285's, not ported): write_report runs and its job
-    starts. Pinned so the gap is visible and changes on purpose; the run
-    then holds that call, and the session is unblocked by completing,
-    expiring or cancelling it."""
+def test_a_call_after_an_in_step_cancel_never_starts_its_job() -> None:
+    """F1 (round 3): one step, a stopper that cancels the run, then
+    write_report. The pending open re-checks the run's cancel flag: start is
+    never called, no record is kept, and the call reads "Not run: the run was
+    cancelled."."""
     from prism_harness.runtime import current_turn_run
 
     world = World()
@@ -1265,12 +1282,99 @@ def test_a_call_after_a_cancel_in_the_same_step_is_what_this_port_does_today() -
         pending_clock=world.clock,
     )
 
-    held = runtime.send(world.session, "go")
+    response = runtime.send(world.session, "go")
 
-    assert len(writer.capabilities) == 1  # started: no in-step guard (G-285)
-    assert held.finish_reason == "awaiting_tool"
-    assert runtime.cancel_awaiting_tool(world.session, held.run_id) is True
+    assert writer.capabilities == []
+    assert response.finish_reason != "awaiting_tool"
     assert world.results_for("s1") == ["stopped"]
-    assert world.results_for("c1") == ["Tool call was interrupted, it may have run"]
+    assert world.results_for("c1") == ["Not run: the run was cancelled."]
+    assert world.stored_record() is None
     assert world.session.pending_tools() == []
     assert len(client.sent) == 1
+
+
+def test_a_cancel_from_inside_the_pending_tools_own_handler_starts_nothing() -> None:
+    from prism_harness.runtime import current_turn_run
+
+    world = World()
+    started: list[str] = []
+
+    class CancelsThenPends:
+        name = DOC
+
+        def handle(self, args: dict[str, Any]) -> Any:
+            run = current_turn_run(world.session.key())
+            assert run is not None
+            run.ledger.cancel()
+            return pending_tool(started.append, 60)
+
+    client = Script(calls(("c1", DOC)), done("never"))
+    runtime = AgentRuntime(
+        client=client,
+        modes=MODES,
+        tools=ToolRegistry().register(CancelsThenPends()).register(Echo()),
+        events=world.events,
+        pending_clock=world.clock,
+    )
+
+    runtime.send(world.session, "go")
+
+    assert started == []
+    assert world.results_for("c1") == ["Not run: the run was cancelled."]
+    assert world.stored_record() is None
+    assert world.of(RunAwaitingTool) == []
+
+
+
+def _cancel_pair(world: World) -> list[tuple[str, object]]:
+    return [
+        (HarnessEvents.to_dict(event)["type"], HarnessEvents.to_dict(event).get("state"))
+        for event in world.seen
+        if isinstance(event, (RunCancelRequested, RunCancelled))
+    ]
+
+
+def test_cancelling_a_run_awaiting_its_tools_emits_the_pair() -> None:
+    world = World()
+    writer = Writer()
+    runtime = world.runtime(Script(calls(("c1", DOC)), done()), writer)
+    held = runtime.send(world.session, "go")
+
+    assert runtime.cancel_awaiting_tool(world.session, held.run_id) is True
+
+    assert _cancel_pair(world) == [
+        ("run.cancel_requested", "awaiting_tool"),
+        ("run.cancelled", None),
+    ]
+
+
+def test_a_run_that_completed_while_its_step_was_held_is_cancelled_as_ended_holding() -> None:
+    world = World()
+    writer = Writer()
+    runtime = world.runtime(Script(calls(("c1", DOC)), done()), writer)
+    held = runtime.send(world.session, "go")
+    world.session.complete_run(held.run_id, "stop")  # simulated: it ended while held
+
+    assert runtime.cancel_awaiting_tool(world.session, held.run_id) is True
+
+    assert _cancel_pair(world) == [
+        ("run.cancel_requested", "ended_holding"),
+        ("run.cancelled", None),
+    ]
+    run = world.session.run()
+    assert run is not None and run["status"] == "cancelled"
+    assert world.results_for("c1") == ["Tool call was interrupted, it may have run"]
+
+
+@pytest.mark.parametrize("status", ["reaped", "cancelled", "running"])
+def test_only_named_ended_statuses_are_cancelled_as_ended_holding(status: str) -> None:
+    world = World()
+    writer = Writer()
+    runtime = world.runtime(Script(calls(("c1", DOC)), done()), writer)
+    held = runtime.send(world.session, "go")
+    world.session._finish_run(held.run_id, status, {})
+
+    assert runtime.cancel_awaiting_tool(world.session, held.run_id) is False
+
+    assert _cancel_pair(world) == []
+    assert [view["status"] for view in world.session.pending_tools()] == ["pending"]

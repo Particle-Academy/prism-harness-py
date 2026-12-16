@@ -953,3 +953,45 @@ def test_r8_the_backoff_is_capped_at_five_seconds() -> None:
     a_runtime(wire, SECONDARY, waits=waits, fallback_backoff_ms=60_000).send(a_session(), "go")
 
     assert waits == [5000]
+
+
+
+class Dispatching:
+    """A host client that runs a tool itself inside the call (as a provider
+    SDK's own tool loop would), then fails with a provider-mapped 429."""
+
+    def __init__(self, wire: Wire) -> None:
+        self.wire = wire
+
+    def __call__(self, request: LlmRequest) -> LlmResponse:
+        self.wire.sent.append(request)
+        if request.model == "claude-a":
+            request.tools[0].handle({})
+            raise ProviderUnavailable(kind="rate_limited", status=429)
+        return text("from the secondary")
+
+
+def test_f5_a_tool_dispatched_inside_a_failed_attempt_blocks_any_fallback() -> None:
+    """The harness counts every dispatch of an offered tool during an
+    attempt: one that ran means no fallback, a provider-mapped 429 included.
+    The secondary has its own account, so the 429's window cannot hide the
+    rule."""
+    wire = Wire()
+    events = HarnessEvents()
+    seen = recorded(events)
+    runtime = AgentRuntime(
+        client=Dispatching(wire),
+        modes=modes([{"provider": "openai", "model": "gpt-a", "account": "own"}]),
+        tools=ToolRegistry().register(Tick(wire)),
+        events=events,
+        config={"pricing": PRICING},
+        limit_windows=LimitWindows(),
+        fallback_timer=lambda _ms: None,
+    )
+
+    with pytest.raises(ProviderUnavailable):
+        runtime.send(a_session(), "go")
+
+    assert wire.ran == 1
+    assert wire.models() == ["claude-a"]
+    assert not [event for event in seen if isinstance(event, RunFellBack)]
