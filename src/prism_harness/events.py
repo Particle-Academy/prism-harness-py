@@ -12,6 +12,7 @@ __all__ = [
     "HarnessEvents",
     "HarnessListener",
     "PlanUpdated",
+    "RunContinued",
     "RunFailed",
     "RunFinished",
     "RunStarted",
@@ -54,6 +55,37 @@ class RunFinished:
     #: The named agent this run spends as (G-321), or None in the legacy
     #: namespace -- where :meth:`HarnessEvents.to_dict` omits it, so a legacy
     #: event keeps its shape. Unrelated to agent-integrations' presence id.
+    harness_agent: str | None = None
+    #: How the run ended (G-391.3): ``completed``, ``empty``,
+    #: ``awaiting_approval``, ``max_steps``, ``max_tokens``, ``refusal`` or
+    #: ``failed``. See :mod:`prism_harness.run_outcome`. An ``empty`` run's
+    #: ``finish_reason`` reads ``empty``, never ``stop``.
+    outcome: str = "completed"
+    #: ``end_turn``, ``max_tokens``, ``max_turn_requests``, ``refusal`` or None.
+    stop_reason: str | None = None
+    #: The provider's own stop reason when it is a short token, else None.
+    provider_stop_reason: str | None = None
+    #: Continuations the run took after a blank end_turn.
+    blank_continuations: int = 0
+
+
+@dataclass(frozen=True)
+class RunContinued:
+    """A run asked the model again after a blank end_turn (G-391.3): one per
+    continuation, before it is sent. It carries NO text, the model's or the
+    continuation's; ``attempt`` of ``max`` says how far the bounded loop has
+    gone. Observation only: a listener that raises never stops the run."""
+
+    type: str = field(default="run.continued", init=False)
+    run_id: str = ""
+    session_key: str = ""
+    #: Always ``blank_end_turn``.
+    reason: str = ""
+    attempt: int = 0
+    max: int = 0
+    parent_run_id: str | None = None
+    root_run_id: str = ""
+    at: str = ""
     harness_agent: str | None = None
 
 
@@ -174,6 +206,7 @@ class PlanBudgetExhausted:
 HarnessEvent = (
     RunStarted
     | RunFinished
+    | RunContinued
     | RunFailed
     | ToolAutoAllowed
     | ToolApprovalAsked

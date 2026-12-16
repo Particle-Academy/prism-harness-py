@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
+from prism_harness import blank_turns
 from prism_harness.address import validate_agent
 from prism_harness.errors import HarnessError
 from prism_harness.registration import RegistrationCollision, registration_owner
@@ -40,6 +41,12 @@ class AgentMode:
     agents: list[str] = field(default_factory=list)
     #: Whether runs in this mode may keep an agent plan (G-360). Off unless set.
     plans: bool = False
+    #: How many times a run in this mode asks again after a blank end_turn
+    #: (G-391.3): 0 (off) to :data:`~prism_harness.blank_turns.MAX`. A run
+    #: may lower it, never raise it.
+    blank_continuations: int = blank_turns.DEFAULT_LIMIT
+    #: The continuation's text: a constant from config, never built from a turn.
+    continuation_text: str = blank_turns.DEFAULT_TEXT
 
     def needs_approval(self, tool: str) -> bool:
         """Whether a named tool needs a human before it runs IN THIS MODE.
@@ -180,6 +187,8 @@ class ModeRegistry:
                 f"Harness mode [{wanted}] declares a malformed plans flag: expected true or false."
             )
 
+        limit, continuation = _blank_continuations(wanted, mode)
+
         return AgentMode(
             name=wanted,
             system_prompt=prompt,
@@ -193,6 +202,8 @@ class ModeRegistry:
             model=model if isinstance(model, str) else None,
             agents=agents,
             plans=plans,
+            blank_continuations=limit,
+            continuation_text=continuation,
         )
 
     def _subagents_for(
@@ -282,6 +293,33 @@ class ModeRegistry:
                 f"Harness mode [{name}] declares subagent [{key}] for agent [{agent}], which "
                 "the mode does not list in its agents."
             )
+
+
+def _blank_continuations(name: str, mode: dict[str, Any]) -> tuple[int, str]:
+    """A mode's blank end_turn continuation (G-391.3): ``blank_continuations``,
+    a whole number from 0 to :data:`~prism_harness.blank_turns.MAX` (default
+    1), and ``continuation_text``, a string with visible text (default
+    "Please continue."). Absent or null reads as the default, as the
+    reference reads it. Anything else is refused, never coerced: a string
+    "3", a ``True`` or a 4 would otherwise lift the bound a model that always
+    answers blank is held to."""
+    limit = mode.get("blank_continuations")
+    if limit is None:
+        limit = blank_turns.DEFAULT_LIMIT
+    if not blank_turns.valid_limit(limit):
+        raise HarnessError.mode_declaration(
+            f"Harness mode [{name}] declares a malformed blank_continuations: "
+            f"expected a whole number from 0 to {blank_turns.MAX}."
+        )
+    text = mode.get("continuation_text")
+    if text is None:
+        text = blank_turns.DEFAULT_TEXT
+    if type(text) is not str or blank_turns.visibly_empty(text):
+        raise HarnessError.mode_declaration(
+            f"Harness mode [{name}] declares a malformed continuation_text: "
+            "expected a string with visible text."
+        )
+    return limit, text
 
 
 def _valid_agent(value: object) -> bool:

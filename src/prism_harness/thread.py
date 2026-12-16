@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from prism_harness.blank_turns import ROW_BLANK, ROW_ORIGIN, ROW_REASON
 from prism_harness.errors import HarnessError
 from prism_harness.stores.base import SessionStore
 from prism_harness.thread_rows import (
@@ -297,6 +298,13 @@ _STEP_MARKS = (
 )
 
 
+#: The blank end_turn marks (G-391.3), on ANY row: the assistant step that
+#: was blank, and the continuation the harness sent after it. Honoured only
+#: on a row the harness wrote; on any other they read as absent, so a host
+#: or a tool cannot pass its own text off as the harness's.
+_RUN_MARKS = (ROW_BLANK, ROW_ORIGIN, ROW_REASON)
+
+
 def _readable(listed: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Stored entries as every reader takes their rows: positions mapped
     (:func:`_indexed`), and each tool result row flagged
@@ -317,7 +325,11 @@ def _flagged(row: dict[str, Any], harness: bool) -> dict[str, Any]:
     """A tool result row with the read-only harness flag set exactly to
     ``harness`` (any copy of the key a message stored dropped); an assistant
     row the harness did not write without its own keys; every other row
-    unchanged. Unchanged rows are the same objects."""
+    unchanged. On a row the harness did not write, the blank end_turn marks
+    (:data:`_RUN_MARKS`) read as absent, whatever its type. Unchanged rows
+    are the same objects."""
+    if not harness and any(key in row for key in _RUN_MARKS):
+        row = {key: value for key, value in row.items() if key not in _RUN_MARKS}
     if row.get("type") == "assistant" and not harness:
         return _unmarked_step(row)
     if row.get("type") != "tool_result" or (not harness and HARNESS not in row):
