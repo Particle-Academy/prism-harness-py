@@ -356,3 +356,88 @@ def test_on_read_a_row_stored_earlier_reads_the_same_way_through_every_reader() 
     assert json.dumps(read) == json.dumps(STRUCTURAL_EXPECTED)
     row = next(row for row in session.thread().rows() if row.get("type") == "assistant")
     assert json.dumps(row["additional_content"]) == json.dumps(STRUCTURAL_EXPECTED)
+
+
+# A mark inside any replayed result is removed, whatever the result type is
+# called: the boundary is the position (a block's own content list), not the
+# type string. A tool call's input is still never touched.
+def odd_step() -> dict[str, Any]:
+    return {
+        "type": "assistant",
+        "content": "Noted.",
+        "tool_calls": [],
+        "tool_approval_requests": [],
+        "additional_content": {
+            "content_blocks": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "a",
+                    "content": [{"type": "text", "text": "r", "cache_control": MARK}],
+                },
+                {
+                    "type": "odd_result",
+                    "tool_use_id": "b",
+                    "cache_control": MARK,
+                    "content": [{"type": "text", "text": "o", "cache_control": MARK}],
+                },
+                {
+                    "type": "tool_use",
+                    "id": "tu",
+                    "name": "remember",
+                    "input": {"content": [{"cache_control": "kept"}]},
+                },
+            ],
+            "provider_tool_results": [
+                {"type": "odd", "content": [{"type": "document", "cache_control": MARK}]}
+            ],
+        },
+    }
+
+
+ODD_EXPECTED: dict[str, Any] = {
+    "content_blocks": [
+        {"type": "tool_result", "tool_use_id": "a", "content": [{"type": "text", "text": "r"}]},
+        {"type": "odd_result", "tool_use_id": "b", "content": [{"type": "text", "text": "o"}]},
+        {
+            "type": "tool_use",
+            "id": "tu",
+            "name": "remember",
+            "input": {"content": [{"cache_control": "kept"}]},
+        },
+    ],
+    "provider_tool_results": [{"type": "odd", "content": [{"type": "document"}]}],
+}
+
+
+def test_odd_result_stripped_on_write_and_on_read_the_input_kept() -> None:
+    rig = Rig(lambda _call: LlmResponse(text="Done.", finish_reason="stop"))
+    session = rig.session()
+    session.thread().record([{"type": "user", "content": "Hi"}, odd_step()])
+    raw = rig.durable.get(session.thread().key)
+    assert raw is not None
+    assert json.dumps(raw["messages"][1]["message"]["additional_content"]) == json.dumps(
+        ODD_EXPECTED
+    )
+
+    rig.durable.put(
+        session.thread().key,
+        {
+            "messages": [
+                {
+                    "position": 1,
+                    "message": {"type": "user", "content": "Hi"},
+                    "run_id": None,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "position": 2,
+                    "message": odd_step(),
+                    "run_id": None,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                },
+            ]
+        },
+    )
+    assert json.dumps(session.thread().messages()[1].message["additional_content"]) == json.dumps(
+        ODD_EXPECTED
+    )
