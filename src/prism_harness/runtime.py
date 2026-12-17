@@ -80,6 +80,7 @@ from prism_harness.thread_rows import (
     replaced_earlier_steps,
     replaced_step_row,
     requested_step,
+    standing_decision_at,
     standing_decisions,
     started_calls,
     started_row,
@@ -2067,14 +2068,23 @@ class AgentRuntime:
             # grant from the parent, and a refusal withdraws it (G-479).
             child = live.is_linked_child()
             revoked: HarnessError | None = None
-            # The runs this step's approvals were already decided into
-            # (G-500): a run that began resolving the step writes a started
-            # row, under its own run id, before any call of it runs. If one of
-            # them has since ended FAILED, the approvals it consumed never run
-            # in a later run, whether or not that run managed to write the
-            # step's answers: approval, then its run, then that run's status,
-            # read from the durable record.
-            consumed_by_failed_run = _consumed_by_failed_run(live, entries, position, run_id)
+            # The run each approval was already decided into (G-500): a run
+            # that resolves the step's decisions writes a started row for an
+            # approved call, under its own run id, before that call runs, so
+            # every decision standing in a row BEFORE that started row was
+            # read by that run. If the run has since ended FAILED, the
+            # approvals it consumed never run in a later run, whether or not
+            # it managed to write the step's answers: approval, then its run,
+            # then that run's status, read from the durable record. A decision
+            # recorded after it was never that run's.
+            failed_run_start = _failed_run_start(live, entries, position, run_id)
+
+            def consumed_by_failed_run(approval_id: str | None) -> bool:
+                if failed_run_start is None or approval_id is None:
+                    return False
+                at = standing_decision_at(stored, approval_id)
+                return at is not None and at < failed_run_start
+
             unusable = unusable_stored_calls(stored) | {
                 row["id"] for row in calls if not _digestible(row["arguments"])
             }
@@ -2129,7 +2139,11 @@ class AgentRuntime:
                     # run is answered here.
                     self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
                     resolved.append((index, tool_result_entry(call, CHILD_RUN_REVOKED)))
-                elif decision is not None and decision["approved"] and consumed_by_failed_run:
+                elif (
+                    decision is not None
+                    and decision["approved"]
+                    and consumed_by_failed_run(approval_id)
+                ):
                     self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
                     resolved.append((index, tool_result_entry(call, FAILED_RUN_APPROVAL)))
                 elif decision is not None and decision["approved"]:
@@ -2553,26 +2567,32 @@ CHILD_RUN_REVOKED = (
 FAILED_RUN_APPROVAL = "Not run: the run this approval was decided into ended failed."
 
 
-def _consumed_by_failed_run(
+def _failed_run_start(
     session: Session, entries: Sequence[ThreadMessage], position: int, run_id: str
-) -> bool:
-    """Whether an earlier run that began resolving the step at ``position``
-    (it wrote a started row for one of its calls) has since ended failed, by
-    the durable record (G-500). The current run's own rows never count."""
-    runs: list[str] = []
-    for entry in entries:
+) -> int | None:
+    """The row index of the LAST started row an earlier run wrote for an
+    APPROVED call of the step at ``position`` (one it resolved from the step's
+    decisions), among runs that have since ended failed by the durable record
+    (G-500); None when there is none. The current run's own rows, and a started
+    row for a call that needed no approval (written before any decision),
+    never count."""
+    starts: dict[str, int] = {}
+    for index, entry in enumerate(entries):
         answers = entry.message.get(ANSWERS_STEP)
+        started = entry.message.get(STARTED)
         if (
             entry.run_id is None
             or entry.run_id == run_id
-            or STARTED not in entry.message
+            or not isinstance(started, dict)
+            or not isinstance(started.get("approval_id"), str)
+            or not started.get("approval_id")
             or not isinstance(answers, dict)
             or answers.get("position") != position
         ):
             continue
-        if entry.run_id not in runs:
-            runs.append(entry.run_id)
-    return any(session.run_ended_failed(run) for run in runs)
+        starts[entry.run_id] = max(starts.get(entry.run_id, -1), index)
+    failed = [at for run, at in starts.items() if session.run_ended_failed(run)]
+    return max(failed) if failed else None
 
 
 def _never_started(

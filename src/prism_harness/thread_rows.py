@@ -277,6 +277,20 @@ def _folded(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 @_reading
 def standing_decisions(rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """See :func:`_standing`; the decisions only."""
+    return {approval: decision for approval, (decision, _) in _standing(rows).items()}
+
+
+@_reading
+def standing_decision_at(rows: Sequence[Mapping[str, Any]], approval_id: str) -> int | None:
+    """The index of the row holding the decision that STANDS for
+    ``approval_id`` (see :func:`standing_decisions`), or None when none stands
+    (G-500: which run an approval was decided into)."""
+    found = _standing(rows).get(approval_id)
+    return None if found is None else found[1]
+
+
+def _standing(rows: Sequence[Mapping[str, Any]]) -> dict[str, tuple[dict[str, Any], int]]:
     """The decision that STANDS for every approval id the thread holds one
     for (G-401, decided by the owner: denial wins): the first DENIAL when any decision
     recorded for it is one, else the first approval -- counting only the
@@ -293,7 +307,7 @@ def standing_decisions(rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str,
     ix = _index(rows)
     asked = _step_approvals(rows)
     owned: dict[int, set[int]] = {}
-    found: dict[str, dict[str, Any]] = {}
+    found: dict[str, tuple[dict[str, Any], int]] = {}
     for index, row in enumerate(rows):
         kind = row.get("type")
         if kind == "tool_result":
@@ -313,8 +327,8 @@ def standing_decisions(rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str,
                 if index not in owned[step]:
                     continue
             current = found.get(approval)
-            if current is None or (current["approved"] and response.get("approved") is not True):
-                found[approval] = _decision(response)
+            if current is None or (current[0]["approved"] and response.get("approved") is not True):
+                found[approval] = (_decision(response), index)
     return found
 
 
