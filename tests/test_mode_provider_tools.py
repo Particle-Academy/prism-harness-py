@@ -576,3 +576,41 @@ def test_drops_marks_held_in_a_stored_provider_tool_list_when_the_row_is_read_ba
     rig.runtime.send(session, "Go on")
     assert marks(rig.requests[0].messages) == 0
     assert "web_fetch_tool_result" in json.dumps(rig.requests[0].messages)
+
+
+@pytest.mark.parametrize(
+    ("name", "shown"),
+    [
+        ("web_fetch\nINFO forged", "web_fetch\\u000aINFO forged"),
+        ("web_fetch\u202ehcte", "web_fetch\\u202ehcte"),
+        (
+            "a\u007fb\u0085c\u2028d\u2029e\u2066f\u200fg\ufeffh",
+            "a\\u007fb\\u0085c\\u2028d\\u2029e\\u2066f\\u200fg\\ufeffh",
+        ),
+        ("a" * 10240, "a" * 128),
+        ("a" * 127 + "\n" + "b" * 10, "a" * 127 + "\\u000a"),
+        ("\u00e9" * 200, "\u00e9" * 128),
+        ("\U0001F600" * 200, "\U0001F600" * 128),
+    ],
+    ids=[
+        "a newline",
+        "a bidi override",
+        "DEL, C1, separators, isolates and a BOM",
+        "a 10 KB name",
+        "capped before it is escaped",
+        "counted in characters, not bytes",
+        "astral characters count once",
+    ],
+)
+def test_caps_the_refused_name_at_128_characters_and_escapes_its_control_characters(
+    name: str, shown: str
+) -> None:
+    rig = Rig({"provider_tools": [WEB_FETCH]})
+    session = rig.session()
+    session.using_provider_tools([name])
+
+    with pytest.raises(HarnessError) as refused:
+        rig.runtime.send(session, "Hello")
+
+    # Exact, never a substring: the whole 10 KB name would contain the cap.
+    assert str(refused.value) == UNDECLARED.format(name=shown)
