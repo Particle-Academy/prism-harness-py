@@ -4,8 +4,8 @@
   no worker can take the lease between them.
 - W2a: taking, renewing and dropping the lease write only the lease record:
   a model change another worker makes while a turn runs survives it.
-- E2: a host step's open call to a tool the mode does not offer is answered
-  "Tool call was not run because its tool is not offered", recorded, and
+- E2: a paused call to a tool the mode lists but nothing supplies is answered
+  "Tool call was not run because its tool is not offered", recorded once, and
   never runs, not even when a person approves a request for it.
 
 Entered at the real seams: ``AgentRuntime.send``, ``thread().record`` and
@@ -28,6 +28,7 @@ from prism_harness import (
     LlmResponse,
     LlmToolCall,
     MemorySessionStore,
+    ModeRegistry,
     Participant,
     PrismHarness,
     Session,
@@ -153,7 +154,13 @@ def test_w2a_a_model_change_made_while_the_turn_runs_survives_the_lease() -> Non
     assert open_session().model() == "m2"
 
 
-def test_e2_an_unregistered_tool_on_a_host_step_is_answered_not_offered_and_never_runs() -> None:
+def test_e2_a_listed_tool_nothing_supplies_is_answered_not_offered_and_never_runs() -> None:
+    """The mode lists every tool ("*"); a host step calls ``ghost``, which no
+    source supplies, once with no request and once with a request a person
+    approves. Both are answered "not offered" at the resume, their one
+    outcome, and neither runs. A tool the mode does not list at all (in a
+    mode with its own list) is no such case: its open call reads
+    interrupted, as any other."""
     session = a_session("guarded")
     counts: dict[str, int] = {}
     requests: list[LlmRequest] = []
@@ -162,7 +169,25 @@ def test_e2_an_unregistered_tool_on_a_host_step_is_answered_not_offered_and_neve
         requests.append(request)
         return LlmResponse(text="Done.", finish_reason="stop")
 
-    runtime = guarded_runtime(client, counts)
+    runtime = AgentRuntime(
+        client=client,
+        modes=ModeRegistry(
+            {
+                "default": "guarded",
+                "modes": {
+                    "guarded": {
+                        "system_prompt": "Careful.",
+                        "tools": ["*"],
+                        "max_steps": 8,
+                        "requires_approval": ["echo"],
+                    }
+                },
+            }
+        ),
+        tools=ToolRegistry()
+        .register(CountingTool("echo", counts))
+        .register(CountingTool("shout", counts)),
+    )
     runtime.send(session, "hi")
     session.thread().record(
         [
@@ -171,13 +196,11 @@ def test_e2_an_unregistered_tool_on_a_host_step_is_answered_not_offered_and_neve
                 "content": "",
                 "tool_calls": [
                     {"id": "h1", "name": "echo", "arguments": {"value": "x"}},
-                    {"id": "h2", "name": "nope", "arguments": {}},
-                    {"id": "h3", "name": "ghost", "arguments": {}},
+                    {"id": "h2", "name": "ghost", "arguments": {}},
+                    {"id": "h3", "name": "ghost", "arguments": {"n": 3}},
                 ],
                 "tool_approval_requests": [
                     {"approval_id": "apr_h", "tool_call_id": "h1", "arguments_format": 1},
-                    # A person may even approve a request for a tool nobody
-                    # registered: it still never runs.
                     {"approval_id": "apr_g", "tool_call_id": "h3", "arguments_format": 1},
                 ],
             }
@@ -188,16 +211,14 @@ def test_e2_an_unregistered_tool_on_a_host_step_is_answered_not_offered_and_neve
     response = runtime.send(session, "")
 
     assert counts == {"echo": 1}
-    assert "ghost" not in response.tool_calls and "nope" not in response.tool_calls
-    outcomes = {
-        entry["tool_call_id"]: entry["result"]
-        for row in session.thread().rows()
-        if row.get("type") == "tool_result"
-        for entry in row.get("tool_results", [])
-    }
-    assert outcomes["h2"] == NOT_OFFERED
-    assert outcomes["h3"] == "Not run: ghost is not available to this run."
-    # Recorded once, and sent as each call's one result.
+    assert "ghost" not in response.tool_calls
+    outcomes: dict[str, list[str]] = {}
+    for row in session.thread().rows():
+        if row.get("type") == "tool_result":
+            for entry in row.get("tool_results", []):
+                outcomes.setdefault(entry["tool_call_id"], []).append(entry["result"])
+    assert outcomes["h2"] == [NOT_OFFERED]
+    assert outcomes["h3"] == [NOT_OFFERED]
     sent = [
         entry["result"]
         for message in requests[-1].messages
@@ -205,4 +226,39 @@ def test_e2_an_unregistered_tool_on_a_host_step_is_answered_not_offered_and_neve
         for entry in message["tool_results"]
         if entry["tool_call_id"] in ("h2", "h3")
     ]
-    assert sorted(sent) == sorted([NOT_OFFERED, "Not run: ghost is not available to this run."])
+    assert sent == [NOT_OFFERED, NOT_OFFERED]
+
+
+def test_e2_a_tool_the_mode_does_not_list_reads_interrupted() -> None:
+    session = a_session("guarded")
+    counts: dict[str, int] = {}
+    runtime = guarded_runtime(
+        lambda request: LlmResponse(text="Done.", finish_reason="stop"), counts
+    )
+    runtime.send(session, "hi")
+    session.thread().record(
+        [
+            {
+                "type": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "h1", "name": "echo", "arguments": {"value": "x"}},
+                    {"id": "h2", "name": "nope", "arguments": {}},
+                ],
+                "tool_approval_requests": [
+                    {"approval_id": "apr_h", "tool_call_id": "h1", "arguments_format": 1}
+                ],
+            }
+        ]
+    )
+    record_approval(session, "apr_h", True)
+    runtime.send(session, "")
+
+    outcomes = {
+        entry["tool_call_id"]: entry["result"]
+        for row in session.thread().rows()
+        if row.get("type") == "tool_result"
+        for entry in row.get("tool_results", [])
+    }
+    assert counts == {"echo": 1}
+    assert outcomes["h2"] == "Tool call was interrupted, it may have run"
