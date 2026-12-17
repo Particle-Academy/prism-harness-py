@@ -853,3 +853,57 @@ def test_an_on_time_answer_with_a_finite_cost_is_charged_it() -> None:
 
     assert context.ledger.unmetered_runs == 0
     assert context.ledger.cost_usd == 0.25
+
+
+# -- the boundary itself, on exactly representable values ------------------------
+#
+# src (runtime.py _loop): a failure is the deadline when clock() - started >=
+# deadline.seconds, and a result is late on the same test; at exactly
+# now == deadline the step HAS passed its deadline. D = 0.5 and the fake
+# clock's 1000.0 are exact in binary, so these hit the boundary with no
+# rounding at all.
+
+
+@pytest.mark.parametrize(
+    ("spent", "relabelled"),
+    [(0.5, True), (0.25, False)],
+    ids=["exactly-at-the-deadline", "before-it"],
+)
+def test_a_stopped_step_at_exactly_its_deadline_is_the_deadline(
+    clock: FakeClock, spent: float, relabelled: bool
+) -> None:
+    def client(_request: LlmRequest) -> LlmResponse:
+        clock.now += spent
+        raise StreamStopped("partial")
+
+    session = a_session().with_step_deadline(0.5)
+    with pytest.raises((HarnessError, StreamStopped)) as raised:
+        a_runtime(client).send(session, "go")
+
+    if relabelled:
+        assert type(raised.value) is HarnessError
+        assert raised.value.code == "step_deadline_exceeded"
+    else:
+        assert type(raised.value) is StreamStopped
+
+
+@pytest.mark.parametrize(
+    ("spent", "refused"),
+    [(0.5, True), (0.25, False)],
+    ids=["exactly-at-the-deadline", "before-it"],
+)
+def test_a_result_at_exactly_its_deadline_is_late(
+    clock: FakeClock, spent: float, refused: bool
+) -> None:
+    def client(_request: LlmRequest) -> LlmResponse:
+        clock.now += spent
+        return DONE
+
+    session = a_session().with_step_deadline(0.5)
+    if refused:
+        with pytest.raises(HarnessError) as raised:
+            a_runtime(client).send(session, "go")
+        assert raised.value.code == "step_deadline_exceeded"
+        assert assistant_rows(session) == []
+    else:
+        assert a_runtime(client).send(session, "go").text == "done"
