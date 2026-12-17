@@ -24,11 +24,18 @@ BREAKING CHANGE: LlmRequest.tools carries read-only tool descriptors (name, desc
   `send_structured()` is called. A client that changes them changes neither the
   configuration nor the next run.
 - Every such copy holds plain dicts, lists and JSON scalars only, at most 64
-  levels deep and 1 MiB of JSON. A cycle, deeper nesting, a larger value, a
-  float that is not finite (NaN, Infinity), a key that is not a string, or any
-  other type is refused with the new code `json_value_refused`
-  (`mode_malformed` for a mode's `provider_options`). A `__proto__` key is
-  dropped, as in the TypeScript port.
+  levels deep and 1 MiB of compact UTF-8 JSON (exactly 1 MiB is accepted). A
+  cycle, deeper nesting, a larger value, a float that is not finite (NaN,
+  Infinity), an int too long to write, a lone surrogate in a string or key, a
+  key that is not a string, or any other type is refused with the new code
+  `json_value_refused` (`mode_malformed` for a mode's `provider_options`). A
+  `__proto__` key is dropped, as in the TypeScript port. Numbers are measured as
+  Python writes them, so the size limit is a bound, not the wire bytes.
+- A subclass of `str`, `int`, `float`, `dict`, `list` or `tuple` is copied as
+  its base value, read with the base type's own methods; none of its overrides
+  run during the copy.
+- `AgentMode` copies and checks its `provider_options` when it is built,
+  directly or from a mode registry, as the TypeScript port does.
 - Migration: a client that read `tool.handle`, or any other attribute of the
   tool object, reads the descriptor instead. A client built on an SDK that
   executes tool calls itself (for example `prism-ai-core` with more than one

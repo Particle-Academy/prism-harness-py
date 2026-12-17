@@ -150,7 +150,8 @@ class LlmRequest:
     tools: tuple[LlmToolDescriptor, ...]
     provider: str
     model: str
-    #: The mode's ``provider_options``, unchanged. A client passes them to its
+    #: A fresh JSON copy of the mode's ``provider_options`` for every request,
+    #: shared with no caller. A client passes them to its
     #: provider call; the harness does not interpret them.
     provider_options: dict[str, Any] = field(default_factory=dict)
     #: The JSON Schema a structured turn asks the answer to satisfy.

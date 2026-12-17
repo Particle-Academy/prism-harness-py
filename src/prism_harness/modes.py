@@ -31,7 +31,8 @@ class AgentMode:
     subagents: dict[str, Subagent] = field(default_factory=dict)
     #: Tools that must not run until a human says so.
     requires_approval: list[str] = field(default_factory=list)
-    #: Options handed to the provider on every run in this mode, unchanged.
+    #: Options handed to the provider on every run in this mode: a JSON copy
+    #: made when the mode is built, shared with no caller.
     provider_options: dict[str, Any] = field(default_factory=dict)
     #: The provider and model runs in this mode use, below a session override
     #: and above the agent default (G-321).
@@ -41,6 +42,14 @@ class AgentMode:
     agents: list[str] = field(default_factory=list)
     #: Whether runs in this mode may keep an agent plan (G-360). Off unless set.
     plans: bool = False
+
+    def __post_init__(self) -> None:
+        # Refused here, when the mode is built, as the TypeScript port does.
+        object.__setattr__(
+            self,
+            "provider_options",
+            plain_json_copy(self.provider_options, f"provider_options of mode [{self.name}]"),
+        )
 
     def needs_approval(self, tool: str) -> bool:
         """Whether a named tool needs a human before it runs IN THIS MODE.
