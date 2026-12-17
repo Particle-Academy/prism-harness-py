@@ -143,3 +143,29 @@ def test_an_agent_namespace_still_refuses_a_name_it_does_not_register() -> None:
 
     assert refused.value.code == "tool_not_available"
     assert requests == []
+
+
+def test_the_public_resolve_drops_a_name_no_source_supplies() -> None:
+    registry = ToolRegistry().register(CountingTool("free", {}))
+
+    assert list(registry.resolve(["free", "ghost"])) == ["free"]
+    assert list(registry.resolve_detailed(["ghost"])) == []
+
+
+def test_the_public_resolve_refuses_an_unsupplied_name_only_when_asked_to_be_strict() -> None:
+    registry = ToolRegistry().register(CountingTool("free", {}))
+
+    with pytest.raises(HarnessError) as refused:
+        registry.resolve(["free", "ghost"], strict=True)
+
+    assert refused.value.code == "tool_not_available"
+
+
+def test_the_public_resolve_in_an_agent_namespace_still_refuses_an_unregistered_name() -> None:
+    registry = ToolRegistry()
+    registry.for_agent("helper").register(CountingTool("free", {}), owner="test")
+
+    with pytest.raises(HarnessError) as refused:
+        registry.for_agent("helper").resolve(["free", "ghost"])
+
+    assert refused.value.code == "tool_not_available"
