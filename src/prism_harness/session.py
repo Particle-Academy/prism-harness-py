@@ -941,6 +941,8 @@ class Session:
         if provisional:
             member[_PROVISIONAL] = run_id
             marks = {_PROVISIONAL: run_id, _PREVIOUS: deepcopy(self.run())}
+        else:
+            self._forget_held_cancel(run_id)
         self._remember_run_tree(run_id, member)
         return self._write(
             "run",
@@ -1087,16 +1089,41 @@ class Session:
 
     def mark_held_cancelled(self, run_id: str) -> Session:
         """Internal, under the session lock: the held tools of run ``run_id``,
-        which had already ended, were cancelled (G-391.6 F3 ruling). In its
-        OWN durable key, keyed by run id; the run row is never rewritten, so
-        a run begun meanwhile is never overwritten (r4). :meth:`run` reads it
-        as ``held_cancelled``."""
+        which had already ended, were cancelled (G-391.6 F3 ruling). Kept
+        outside the run row, so a run begun meanwhile is never overwritten
+        (r4): one durable key per run (``<session>:held-cancel:<run_id>``)
+        and the session's index of them (``<session>:held-cancel``), bounded
+        to the last :data:`HELD_CANCEL_RUNS` runs as the reference bounds it
+        to its run history; a mark that falls out is removed. The index is
+        only ever written here, under the lock. :meth:`run` reads the mark as
+        ``held_cancelled``."""
         self._assert_writable()
+        runs = [known for known in self._held_cancel_index() if known != run_id]
+        runs.append(run_id)
+        for dropped in runs[:-HELD_CANCEL_RUNS]:
+            self._durable.forget(self._held_cancel_key(dropped))
+        kept = runs[-HELD_CANCEL_RUNS:]
         self._durable.put(self._held_cancel_key(run_id), {"run_id": run_id, "held_cancelled": True})
+        self._durable.put(self._held_cancel_index_key(), {"runs": kept})
         return self
 
+    def _forget_held_cancel(self, run_id: str) -> None:
+        """A run id begun again never inherits the mark of an earlier run. One
+        delete of that run's own key, never a read-modify-write of the index,
+        so it needs no lock and can lose no other run's mark; a stale index
+        entry is harmless (pruning it forgets a key already gone)."""
+        self._durable.forget(self._held_cancel_key(run_id))
+
     def _held_cancel_key(self, run_id: str) -> str:
-        return f"{self.key()}:held-cancelled:{run_id}"
+        return f"{self.key()}:held-cancel:{run_id}"
+
+    def _held_cancel_index_key(self) -> str:
+        return f"{self.key()}:held-cancel"
+
+    def _held_cancel_index(self) -> list[str]:
+        stored = self._durable.get(self._held_cancel_index_key())
+        runs = stored.get("runs") if isinstance(stored, dict) else None
+        return [run for run in runs if isinstance(run, str)] if isinstance(runs, list) else []
 
     def _with_held_cancel(self, run: dict[str, Any]) -> dict[str, Any]:
         """The run as read, with ``held_cancelled`` from its own key. Read only
@@ -1105,7 +1132,11 @@ class Session:
         if run.get("status") not in ("failed", "completed") or not isinstance(run_id, str):
             return run
         mark = self._durable.get(self._held_cancel_key(run_id))
-        if isinstance(mark, dict) and mark.get("held_cancelled") is True:
+        if (
+            isinstance(mark, dict)
+            and mark.get("run_id") == run_id
+            and mark.get("held_cancelled") is True
+        ):
             return {**run, "held_cancelled": True}
         return run
 
@@ -1281,6 +1312,10 @@ _MAX_SAFE_INTEGER = 2**53 - 1
 #: The mark a runner start puts on everything it writes before its task row
 #: (G-387 round 9): the start's run id. Absent to every reader until that run's
 #: task row is in the thread.
+#: The held-cancel marks kept per session (the reference bounds them to its
+#: RUN_HISTORY, 20).
+HELD_CANCEL_RUNS = 20
+
 _PROVISIONAL = "provisional"
 
 #: Beside a provisional run state: the run it replaced, read meanwhile.

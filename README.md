@@ -481,10 +481,13 @@ runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
   same way. Then it is the HELD TOOLS that are cancelled, not the run: it keeps
   the status it ended with and gains `held_cancelled: True`, and
   `run.cancel_requested` (state `ended_holding`) is followed by
-  `run.held_tools_cancelled {tool_call_ids}`, never `run.cancelled`. The mark
-  lives in its own durable key (`<session>:held-cancelled:<run_id>`), never in
-  the run row, and is written, then `run.cancel_requested` emitted, then the
-  calls settled, all under the session lock. The cancel decides on what it
+  `run.held_tools_cancelled {tool_call_ids}`, never `run.cancelled`. The calls
+  are settled under the session lock and, only once that returned, the mark is
+  written to its own durable key (`<session>:held-cancel:<run_id>`, indexed
+  under `<session>:held-cancel` and bounded to the last 20 runs), never the
+  run row; the two events follow. A settle that raises
+  leaves no mark and emits nothing, and a run id begun again never inherits
+  an earlier run's mark. The cancel decides on what it
   re-reads inside that lock: if a completion or a new turn landed first it
   returns False, writes nothing and emits nothing. Cancelling an ended run's
   held tools takes the session lock: while another request holds it, it raises

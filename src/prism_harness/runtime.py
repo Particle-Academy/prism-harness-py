@@ -3017,10 +3017,12 @@ class AgentRuntime:
           then ``run.cancelled``.
         - A run that already ENDED (``failed`` or ``completed``) while its
           step was held: its HELD TOOLS are cancelled, not the run, which
-          keeps its status. The ``held_cancelled`` mark is written to its own
-          durable key, ``run.cancel_requested`` (``ended_holding``) is
-          emitted, the calls are settled in the same lock, then
-          ``run.held_tools_cancelled``. Never ``run.cancelled``.
+          keeps its status. The calls are settled and, only once that
+          returned, the ``held_cancelled`` mark is written to the session's
+          own held-cancel key (bounded to the last 20 runs), all in the lock;
+          then ``run.cancel_requested`` (``ended_holding``) and
+          ``run.held_tools_cancelled``. Never ``run.cancelled``. A settle
+          that raises leaves no mark and emits nothing.
 
         Cancelling an ended run's held tools takes the session lock: while
         another request holds it, it raises ``HarnessError`` (code
@@ -3061,21 +3063,6 @@ class AgentRuntime:
                 return None
             parent_id, root_id = ids(live)
             identity.update(parent=parent_id, root=root_id)
-            if state == "ended_holding":
-                # The mark first, in its own key (never the run row), then
-                # the request, then the settle, all in this lock.
-                live.mark_held_cancelled(run_id)
-                self._emit(
-                    RunCancelRequested(
-                        run_id=run_id,
-                        session_key=live.key(),
-                        parent_run_id=parent_id,
-                        root_run_id=root_id,
-                        harness_agent=live.agent,
-                        state=state,
-                        at=_now(),
-                    )
-                )
             assert record is not None
             still: list[str] = []
             for call in calls_of(record):
@@ -3099,6 +3086,10 @@ class AgentRuntime:
             )
             if state == "awaiting_tool":
                 live.cancel_awaiting_run(run_id)
+            else:
+                # Only once the settle has returned: a settle that raised
+                # leaves no mark, and no event is emitted.
+                live.mark_held_cancelled(run_id)
             return state, still
 
         settled = session.lock(change, *self._locks(session, self._completion_wait(session)))
@@ -3108,6 +3099,17 @@ class AgentRuntime:
         parent_id, root_id = identity.get("parent"), identity.get("root")
         if state == "ended_holding":
             # Never run.cancelled: this run's end was already announced.
+            self._emit(
+                RunCancelRequested(
+                    run_id=run_id,
+                    session_key=session.key(),
+                    parent_run_id=parent_id,
+                    root_run_id=root_id,
+                    harness_agent=session.agent,
+                    state=state,
+                    at=_now(),
+                )
+            )
             self._emit(
                 HeldToolsCancelled(
                     session_key=session.key(),

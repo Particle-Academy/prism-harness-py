@@ -1396,11 +1396,20 @@ def test_only_named_ended_statuses_are_cancelled_as_ended_holding(status: str) -
 
 
 def _held_cancel_runs(world: World) -> dict[str, Any]:
-    """The held-cancel marks, read straight from the store: one key per
-    session, ``{"runs": {run_id: True}}``, bounded to the last 20 runs."""
-    stored = FileSessionStore(world.directory).get(f"{world.session.key()}:held-cancel")
-    runs = stored.get("runs") if isinstance(stored, dict) else None
-    return dict(runs) if isinstance(runs, dict) else {}
+    """The held-cancel marks, read straight from the store: the session's
+    index (``<session>:held-cancel``, the last 20 runs) and each run's own
+    key (``<session>:held-cancel:<run_id>``); a run counts only when both
+    hold it. Every run's key outside the index is asserted gone."""
+    store = FileSessionStore(world.directory)
+    key = world.session.key()
+    index = store.get(f"{key}:held-cancel")
+    listed = index.get("runs") if isinstance(index, dict) else None
+    marks: dict[str, Any] = {}
+    for run_id in listed if isinstance(listed, list) else []:
+        mark = store.get(f"{key}:held-cancel:{run_id}")
+        if mark == {"run_id": run_id, "held_cancelled": True}:
+            marks[run_id] = True
+    return marks
 
 
 def _ended_holding(
@@ -1581,6 +1590,9 @@ def test_r5_held_cancel_marks_are_bounded_to_the_last_twenty_runs(
         cancelled.append(held_run)
 
     assert list(_held_cancel_runs(world)) == cancelled[3:]
+    store = FileSessionStore(world.directory)
+    for dropped in cancelled[:3]:
+        assert store.get(f"{world.session.key()}:held-cancel:{dropped}") is None
     run = world.session.run()
     assert run is not None and run["id"] == cancelled[-1] and run["held_cancelled"] is True
 
@@ -1593,7 +1605,7 @@ def test_r5_a_failed_settle_writes_no_mark_and_emits_nothing(
     world = World()
     runtime, _writer, held_run = _ended_holding(world, monkeypatch)
     before = len(world.seen)
-    original = runtime_module._record_in_run
+    original = runtime_module.__dict__["_record_in_run"]
     failed = [False]
 
     def fails_once(*args: Any, **kwargs: Any) -> Any:

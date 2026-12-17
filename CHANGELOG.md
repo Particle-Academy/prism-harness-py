@@ -17,9 +17,10 @@
   `cancel_awaiting_tool()`, `pending_tools()`, the `awaiting_tool` run status
   and refusal, the `run.awaiting_tool` event, `run.cancel_requested` /
   `run.cancelled` for a cancelled waiting run, `run.held_tools_cancelled` for
-  the held tools of a run that had already ended (marked in its own durable
-  key, decided under the session lock so a completion or new turn that lands
-  first wins), `AgentResponse.awaiting_tool`,
+  the held tools of a run that had already ended (decided under the session
+  lock so a completion or new turn that lands first wins; marked only after
+  the settle, in a key of its own, bounded to the last 20 runs),
+  `AgentResponse.awaiting_tool`,
   and the `held` task state. Capabilities are stored only as SHA-256 and
   compared in constant time.
 
