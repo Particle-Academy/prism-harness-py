@@ -158,3 +158,41 @@ def test_a_result_json_holds_exactly_is_recorded(
 
     assert counts == {"a": 1, "b": 1}
     assert outcomes(session) == [{"c1": "a-result", "c2": text}]
+
+
+class _ClassReadRaisesInt(int):
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:
+        raise RuntimeError(MARK)
+
+
+class _ClassReadRaisesStr(str):
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:
+        raise RuntimeError(MARK)
+
+
+INCONSISTENT = (
+    "The tool result passed to the harness does not match its own serialised form, "
+    "so it was refused."
+)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        lambda: {"k": [_ClassReadRaisesInt(3)]},
+        lambda: {_ClassReadRaisesStr("k"): 1},
+    ],
+    ids=["item", "key"],
+)
+@pytest.mark.parametrize("order", ["a-first", "b-first"])
+@pytest.mark.parametrize("gated", [True, False], ids=["approved", "ungated"])
+def test_a_result_whose_class_read_raises_fails_only_its_own_call(
+    value: Callable[[], Any], gated: bool, order: str
+) -> None:
+    session, counts = drive(value, gated, order)
+
+    assert counts == {"a": 1, "b": 1}
+    assert outcomes(session) == [{"c1": "a-result", "c2": INCONSISTENT}]
+    assert MARK not in json.dumps([m.message for m in session.thread().messages()])

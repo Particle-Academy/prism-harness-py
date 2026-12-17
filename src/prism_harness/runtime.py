@@ -2836,13 +2836,14 @@ def _string_keyed(value: Any) -> bool:
     pending: list[Any] = [value]
     while pending:
         item = pending.pop()
-        if isinstance(item, dict):
-            if any(not isinstance(key, str) for key in dict.keys(item)):
+        kind = type(item)  # never the value's own __class__, which can raise
+        if issubclass(kind, dict):
+            if any(not issubclass(type(key), str) for key in dict.keys(item)):
                 return False
             pending.extend(dict.values(item))
-        elif isinstance(item, list):
+        elif issubclass(kind, list):
             pending.extend(list.__iter__(item))
-        elif isinstance(item, tuple):
+        elif issubclass(kind, tuple):
             pending.extend(tuple.__iter__(item))
     return True
 
