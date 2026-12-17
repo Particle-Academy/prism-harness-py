@@ -1510,6 +1510,7 @@ def test_r4_the_held_cancel_mark_lives_in_its_own_key(monkeypatch: pytest.Monkey
     assert isinstance(raw, dict) and "held_cancelled" not in raw
     assert _held_cancel_runs(world) == {held_run: True}
     run = world.session.run()
+    print("DBG", run, world.session.state().get("run"))
     assert run is not None and run["held_cancelled"] is True and run["status"] == "failed"
 
 
@@ -1681,6 +1682,69 @@ def test_r5_a_reused_run_id_never_inherits_a_held_cancel_mark(
     )
 
     assert held_run not in _held_cancel_runs(world)
+    run = world.session.run()
+    assert run is not None and run["id"] == held_run and run["status"] == "failed"
+    assert "held_cancelled" not in run
+
+
+def _marked_ended_run(world: World, monkeypatch: pytest.MonkeyPatch) -> str:
+    """A run whose held tools were cancelled after it ended, its cancelled
+    record dropped so the session is free for another run."""
+    runtime, _writer, held_run = _ended_holding(world, monkeypatch)
+    assert runtime.cancel_awaiting_tool(world.session, held_run) is True
+    world.session.put_pending_tool_record(None)
+    return held_run
+
+
+def test_r6_a_read_only_view_cannot_begin_a_run_or_clear_a_mark(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = World()
+    held_run = _marked_ended_run(world, monkeypatch)
+
+    def begin(view: Session) -> None:
+        view.begin_run(held_run, "chat", "anthropic", "claude-a")
+
+    with pytest.raises(ValueError, match="read-only"):
+        world.session.resolve_read_only("chat", begin)
+
+    assert _held_cancel_runs(world) == {held_run: True}
+    run = world.session.run()
+    assert run is not None and run["id"] == held_run and run["held_cancelled"] is True
+
+
+def test_r6_a_provisional_start_of_a_marked_id_clears_it_only_once_confirmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = World()
+    held_run = _marked_ended_run(world, monkeypatch)
+
+    world.session.begin_run(held_run, "chat", "anthropic", "claude-a", provisional=True)
+    # A provisional start writes nothing beyond its own marked records: the
+    # held-cancel mark stays until the start is confirmed.
+    assert _held_cancel_runs(world) == {held_run: True}
+
+    world.session.thread().record([{"type": "user", "content": "the task"}], held_run)
+    world.session.confirm_child_start(held_run)
+
+    assert _held_cancel_runs(world) == {}
+    world.session.fail_run(held_run, "again")
+    run = world.session.run()
+    assert run is not None and run["id"] == held_run and "held_cancelled" not in run
+
+
+def test_r6_a_confirmed_start_whose_housekeeping_never_ran_inherits_no_mark(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Confirmation is READ from the thread; the housekeeping write is best
+    effort. A start confirmed by its task row alone still reads no mark."""
+    world = World()
+    held_run = _marked_ended_run(world, monkeypatch)
+
+    world.session.begin_run(held_run, "chat", "anthropic", "claude-a", provisional=True)
+    world.session.thread().record([{"type": "user", "content": "the task"}], held_run)
+    world.session.fail_run(held_run, "again")
+
     run = world.session.run()
     assert run is not None and run["id"] == held_run and run["status"] == "failed"
     assert "held_cancelled" not in run
