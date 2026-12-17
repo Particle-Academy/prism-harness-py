@@ -846,10 +846,13 @@ class TokenTool:
         return f"{self._name}:{token}"
 
 
-def a_session(directory: str) -> Session:
+def a_session(directory: str, runtime: AgentRuntime) -> Session:
+    """``runtime``: the one serving the session, registered with the harness
+    (a step a host parks records what it supplies, G-493)."""
     harness = PrismHarness(
         drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
         stores={"ephemeral": "memory", "durable": "files"},
+        runtime=runtime,
     )
     session = harness.for_(Participant("User", 1)).session("support")
     session.using_mode("guarded").using_provider("anthropic").using_model("claude-sonnet-5-5")
@@ -1250,7 +1253,7 @@ def check(case: Case) -> list[str]:
     with tempfile.TemporaryDirectory(
         prefix="prism-harness-pairing-", ignore_cleanup_errors=True
     ) as directory:
-        session = a_session(directory)
+        session = a_session(directory, runtime)
         if case.ungated_concurrent is not None:
             row = inserted_row(replace(case, insert=Insert(case.ungated_concurrent, "during", 0)))
 

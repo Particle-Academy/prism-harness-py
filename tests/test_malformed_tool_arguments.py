@@ -225,10 +225,42 @@ def test_keeps_a_control_character_and_a_long_digit_key(no_network: None) -> Non
 
 
 def _resume_stored(stored: Any) -> dict[str, Any]:
+    received: list[Any] = []
+    requests: list[LlmRequest] = []
+
+    class Lookup:
+        name = "lookup"
+
+        def handle(self, args: dict[str, Any]) -> str:
+            received.append(args)
+            return "ran"
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        return LlmResponse(text="done", finish_reason="stop")
+
+    tools = ToolRegistry()
+    tools.register(Lookup())
+    runtime = AgentRuntime(
+        client=client,
+        tools=tools,
+        modes=ModeRegistry(
+            {
+                "default": "chat",
+                "modes": {
+                    "chat": {"tools": ["lookup"], "max_steps": 4, "requires_approval": ["lookup"]}
+                },
+            }
+        ),
+    )
+
     directory = tempfile.mkdtemp(prefix="prism-stored-")
+    # The runtime serving the session is registered: the host's parked step
+    # records what it supplies (G-493).
     harness = PrismHarness(
         drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
         stores={"ephemeral": "memory", "durable": "files"},
+        runtime=runtime,
     )
     session = (
         harness.for_(Participant("User", 1))
@@ -264,35 +296,6 @@ def _resume_stored(stored: Any) -> dict[str, Any]:
                 ],
             },
         ]
-    )
-
-    received: list[Any] = []
-    requests: list[LlmRequest] = []
-
-    class Lookup:
-        name = "lookup"
-
-        def handle(self, args: dict[str, Any]) -> str:
-            received.append(args)
-            return "ran"
-
-    def client(request: LlmRequest) -> LlmResponse:
-        requests.append(request)
-        return LlmResponse(text="done", finish_reason="stop")
-
-    tools = ToolRegistry()
-    tools.register(Lookup())
-    runtime = AgentRuntime(
-        client=client,
-        tools=tools,
-        modes=ModeRegistry(
-            {
-                "default": "chat",
-                "modes": {
-                    "chat": {"tools": ["lookup"], "max_steps": 4, "requires_approval": ["lookup"]}
-                },
-            }
-        ),
     )
 
     record_approval(session, "apr-1", True)

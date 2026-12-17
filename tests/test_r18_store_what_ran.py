@@ -245,7 +245,10 @@ def _strings(*roots: str) -> list[str]:
 
 
 def _step(session: Any) -> dict[str, Any]:
-    return next(e.message for e in session.thread().messages() if e.message.get("tool_calls"))
+    step: dict[str, Any] = next(
+        e.message for e in session.thread().messages() if e.message.get("tool_calls")
+    )
+    return step
 
 
 def _items(content: dict[str, Any], shape: str) -> list[dict[str, Any]]:

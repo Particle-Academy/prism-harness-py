@@ -349,7 +349,6 @@ def test_a_host_step_asking_the_same_call_again_after_its_answer_is_a_copy_never
     """The host asks the same call again under the same id, after the first
     was answered: a copy (its id would be sent twice), never a step. Its own
     request goes with it, nothing waits on a person, and it never runs."""
-    session = a_session("guarded")
     counts: dict[str, int] = {}
 
     def client(request: LlmRequest) -> LlmResponse:
@@ -371,6 +370,7 @@ def test_a_host_step_asking_the_same_call_again_after_its_answer_is_a_copy_never
             "tool_approval_requests": [{"approval_id": approval, "tool_call_id": "echo"}],
         }
 
+    session = a_session("guarded", runtime)
     thread = session.thread()
     thread.record([{"type": "user", "content": "Weather in Paris?"}, ask("apr_g1")])
     record_approval(session, "apr_g1", True)

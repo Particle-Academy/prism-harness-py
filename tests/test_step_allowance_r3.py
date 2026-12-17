@@ -70,6 +70,7 @@ class ArmedWorld(World):
         return PrismHarness(
             drivers={"files": lambda: ArmedStore(self.directory)},
             stores={"ephemeral": "files", "durable": "files"},
+            runtime=self.runtime,
         )
 
 

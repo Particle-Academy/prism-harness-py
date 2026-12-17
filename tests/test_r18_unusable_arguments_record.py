@@ -54,11 +54,14 @@ class Lookup:
         return "ran"
 
 
-def _session() -> Session:
+def _session(runtime: AgentRuntime | None = None) -> Session:
+    """``runtime``: the one serving the session, registered with the harness
+    (a step a host parks records what it supplies, G-493)."""
     directory = tempfile.mkdtemp(prefix="prism-unusable-")
     harness = PrismHarness(
         drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
         stores={"ephemeral": "memory", "durable": "files"},
+        runtime=runtime,
     )
     return (
         harness.for_(Participant("User", 1))
@@ -156,7 +159,15 @@ def test_a_model_call_with_unusable_arguments_is_stored_as_the_marker(arguments:
 def test_a_stored_marked_record_never_becomes_a_call_that_runs(
     arguments: Any, flagged: bool
 ) -> None:
-    session = _session()
+    lookup = Lookup()
+    requests: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        return LlmResponse(text="done", finish_reason="stop")
+
+    runtime = _runtime(lookup, client, ["lookup"])
+    session = _session(runtime)
     call: dict[str, Any] = {"id": "call-1", "name": "lookup", "arguments": arguments}
     if flagged:
         call["arguments_malformed"] = True
@@ -173,14 +184,6 @@ def test_a_stored_marked_record_never_becomes_a_call_that_runs(
             },
         ]
     )
-    lookup = Lookup()
-    requests: list[LlmRequest] = []
-
-    def client(request: LlmRequest) -> LlmResponse:
-        requests.append(request)
-        return LlmResponse(text="done", finish_reason="stop")
-
-    runtime = _runtime(lookup, client, ["lookup"])
     record_approval(session, "apr-1", True)
     runtime.send(session, "")
     runtime.send(session, "")

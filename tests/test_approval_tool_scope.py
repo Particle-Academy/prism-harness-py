@@ -44,9 +44,12 @@ def exercise(
     directory = tempfile.mkdtemp(prefix="prism-approval-scope-")
 
     def open_session() -> Session:
+        # The runtime serving the session, as it stands when opened, is
+        # registered (a step written parked records what it supplies, G-493).
         harness = PrismHarness(
             drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
             stores={"ephemeral": "memory", "durable": "files"},
+            runtime=runtime(),
         )
         return (
             harness.for_(Participant("User", 1))

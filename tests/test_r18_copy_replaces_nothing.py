@@ -63,13 +63,14 @@ def _parked() -> tuple[Any, AgentRuntime, dict[str, int], str]:
 
 
 def _step(session: Any) -> dict[str, Any]:
-    return copy.deepcopy(
+    step: dict[str, Any] = copy.deepcopy(
         next(
             m.message
             for m in session.thread().messages()
             if m.message.get("type") == "assistant" and m.message.get("tool_calls")
         )
     )
+    return step
 
 
 def _denials(session: Any) -> list[str]:

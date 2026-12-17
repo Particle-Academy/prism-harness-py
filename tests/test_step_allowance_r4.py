@@ -63,6 +63,7 @@ class PutFailingWorld(World):
         return PrismHarness(
             drivers={"files": lambda: PutFailingStore(self.directory)},
             stores={"ephemeral": "files", "durable": "files"},
+            runtime=self.runtime,
         )
 
 

@@ -48,8 +48,6 @@ def ask(approval: str) -> dict[str, Any]:
 def test_an_answered_call_asked_again_under_its_id_is_never_sent_again_and_the_session_keeps_working(
     provider: str,
 ) -> None:
-    session = a_session("guarded")
-    session.using_provider(provider)
     counts: dict[str, int] = {}
     requests: list[LlmRequest] = []
 
@@ -67,6 +65,8 @@ def test_an_answered_call_asked_again_under_its_id_is_never_sent_again_and_the_s
         .register(CountingTool("echo", counts))
         .register(CountingTool("shout", counts)),
     )
+    session = a_session("guarded", runtime)
+    session.using_provider(provider)
     thread = session.thread()
     thread.record([{"type": "user", "content": "Weather in Paris?"}, ask("apr_g1")])
     record_approval(session, "apr_g1", True)
@@ -103,7 +103,6 @@ def test_an_answered_call_asked_again_under_its_id_is_never_sent_again_and_the_s
 
 
 def test_a_call_reusing_an_answered_id_with_other_arguments_is_still_another_call() -> None:
-    session = a_session("guarded")
     counts: dict[str, int] = {}
 
     def client(request: LlmRequest) -> LlmResponse:
@@ -116,6 +115,7 @@ def test_a_call_reusing_an_answered_id_with_other_arguments_is_still_another_cal
         .register(CountingTool("echo", counts))
         .register(CountingTool("shout", counts)),
     )
+    session = a_session("guarded", runtime)
     thread = session.thread()
     thread.record([{"type": "user", "content": "Weather in Paris?"}, ask("apr_g1")])
     record_approval(session, "apr_g1", True)

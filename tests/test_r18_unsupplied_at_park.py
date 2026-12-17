@@ -53,6 +53,7 @@ MODES = ModeRegistry(
 class _World:
     def __init__(self) -> None:
         directory = tempfile.mkdtemp(prefix="prism-g493-")
+        self.directory = directory
         self.harness = PrismHarness(
             drivers={"files": lambda: FileSessionStore(directory)},
             stores={"ephemeral": "files", "durable": "files"},
@@ -61,6 +62,16 @@ class _World:
 
     def session(self) -> Any:
         return self.harness.for_(Participant("User", 1)).session("g493")
+
+    def served(self, *names: str) -> Any:
+        """The session as a host holds it through a harness that registers
+        the runtime serving it (a parking write needs it, round 18)."""
+        harness = PrismHarness(
+            drivers={"files": lambda: FileSessionStore(self.directory)},
+            stores={"ephemeral": "files", "durable": "files"},
+            runtime=self.runtime(*names),
+        )
+        return harness.for_(Participant("User", 1)).session("g493")
 
     def runtime(self, *names: str, parks: bool = False) -> AgentRuntime:
         """``parks``: the model's first answer calls ``lookup``."""
@@ -123,7 +134,7 @@ def test_a_host_row_claiming_the_tool_was_supplied_does_not_make_the_call_runnab
         e.message for e in world.session().thread().messages() if e.message.get("tool_calls")
     )
     # A host copies the parked step, claiming an offer that includes lookup.
-    world.session().thread().record(
+    world.served("echo", "lookup").thread().record(
         [{**json.loads(json.dumps(parked)), "harness_tool_names": ["echo", "lookup"]}]
     )
     record_approval(world.session(), approval, True)
@@ -171,13 +182,15 @@ def test_a_lapsed_parker_writes_no_step_and_so_no_offer() -> None:
 
 
 def _without_offer(world: _World) -> None:
-    """The parked step as an older worker wrote it: no stored offer."""
+    """The parked step as an older worker wrote it: no stored offer and no
+    unsupplied record."""
     session = world.session()
     store = session.thread()._store
     key = session.thread()._key
     document = store.get(key)
     for entry in document["messages"]:
         entry["message"].pop("harness_tool_names", None)
+        entry["message"].pop("harness_unsupplied", None)
     store.put(key, document)
 
 

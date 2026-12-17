@@ -158,11 +158,14 @@ def test_failed_model_step_reason_is_bounded_for_dynamic_callers() -> None:
         factory("model_step_failed", "bounded", finish_reason="owned-not-a-reason")
 
 
-def a_session(mode: str = "chat") -> Session:
+def a_session(mode: str = "chat", runtime: AgentRuntime | None = None) -> Session:
+    """``runtime``: the one serving the session, registered with the harness
+    (a step a host parks on the session records what it supplies, G-493)."""
     directory = tempfile.mkdtemp(prefix="prism-harness-runtime-")
     harness = PrismHarness(
         drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
         stores={"ephemeral": "memory", "durable": "files"},
+        runtime=runtime,
     )
     session = harness.for_(Participant("User", 1)).session("support")
     session.using_mode(mode).using_provider("anthropic").using_model("claude-sonnet-5-5")
