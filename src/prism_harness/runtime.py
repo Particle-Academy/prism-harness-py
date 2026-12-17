@@ -63,6 +63,7 @@ from prism_harness.thread_rows import (
     answering_step,
     approval_run_steps,
     approval_tool_scope,
+    as_ran,
     as_stored_call,
     assistant_row,
     binds,
@@ -1673,12 +1674,22 @@ class AgentRuntime:
             # So are arguments whose digest cannot be computed: every decision
             # about a call is recorded with that digest, and one that could not
             # be would fail the call's approval on every later send().
+            calls = [_call_input(call) for call in response.tool_calls]
+            # The step sealed ONCE, as it will be stored (as_ran): every
+            # decision below is made on this row and this row is what is
+            # written, so a call it records as unusable (its own arguments,
+            # or a provider item carrying ones that cannot be used) never
+            # runs. What was checked is what is stored.
+            sealed = _sealed_step(response, calls)
             unusable = {
                 call.id
                 for call in response.tool_calls
                 if not _digestible(usable_arguments(call.arguments))
+            } | {
+                stored["id"]
+                for stored in sealed["tool_calls"]
+                if isinstance(stored, dict) and stored.get("arguments_malformed") is True
             }
-            calls = [_call_input(call) for call in response.tool_calls]
             failed_finish = finish_reason in ("error", "unknown")
             # The host policy is read per call, never cached for the run, so a
             # replacement applies from the next call (G-326).
@@ -1724,21 +1735,15 @@ class AgentRuntime:
             # the turn's provider state, and the approvals it is waiting on (G-58).
             answering = schema is not None and not calls
             metadata = (
-                {**response.additional_content, "structured": response.structured}
+                {**sealed["additional_content"], "structured": response.structured}
                 if answering
-                else response.additional_content
+                else sealed["additional_content"]
             )
 
             row = assistant_row(response.text, calls, metadata, requests)
-            # Unusable arguments are STORED as the marker, flagged (G-387
-            # round 18, thr-0055; core's record): the model's text is never
-            # kept, and the record never reads back as a call that can run.
-            row["tool_calls"] = [
-                as_stored_call(stored) if usable_arguments(call.arguments) is None else stored
-                for stored, call in zip(row["tool_calls"], response.tool_calls, strict=True)
-            ]
-            # Nor anywhere in the row's provider-native items: the thread
-            # stores every row's tool-call items as what ran (as_ran).
+            # The calls and items exactly as sealed above, the ones every
+            # check read (the thread's own seal of this row is a no-op).
+            row["tool_calls"] = sealed["tool_calls"]
             if requests:
                 row["harness_tool_names"] = [tool.name for tool in offered]
                 # The steps this run has used, children included, and what
@@ -2701,6 +2706,19 @@ def _plain_response(response: LlmResponse) -> LlmResponse:
             )
         )
     return replace(response, tool_calls=calls)
+
+
+def _sealed_step(response: LlmResponse, calls: Sequence[ToolCallInput]) -> dict[str, Any]:
+    """The model's step as it is stored, sealed once: unusable arguments
+    STORED as the marker, flagged (thr-0055; core's record), so the model's
+    text is never kept and the record never reads back as a call that can
+    run; and every row's tool-call items as what ran (:func:`as_ran`)."""
+    row = assistant_row(response.text, calls, response.additional_content)
+    row["tool_calls"] = [
+        as_stored_call(stored) if usable_arguments(call.arguments) is None else stored
+        for stored, call in zip(row["tool_calls"], response.tool_calls, strict=True)
+    ]
+    return as_ran(row)
 
 
 def _plain_text(value: Any) -> Any:

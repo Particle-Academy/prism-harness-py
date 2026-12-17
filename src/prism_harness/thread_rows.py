@@ -488,6 +488,11 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
     ``call_id`` names such a call, whatever its type, has every such field
     sealed to the marker. Every other item and value, a free-text custom tool
     input naming no call or an unrelated ``{}`` included, is kept exactly.
+    The refused calls are closed over the items, fail closed: an item of any
+    type whose ``id`` or ``call_id`` names a refused call, or that carries a
+    deciding field that cannot be used (the marker included), refuses every
+    call it names, until nothing changes. So sealing a sealed row changes
+    nothing, and the order of items or calls never does.
     Any other row unchanged."""
     if row.get("type") != "assistant":
         return row
@@ -504,8 +509,10 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
     # Every other item of the lists: sealed only if it names a call that
     # turns out malformed (identity beats the type label, round 18).
     others: list[tuple[str, int, dict[str, Any]]] = []
-    refused: set[int] = set()
     claimed: set[int] = set()
+    # Every item of the lists, and whether it carries a deciding field that
+    # cannot be used.
+    naming: list[tuple[dict[str, Any], bool]] = []
     for name in _ITEM_LISTS:
         items = content.get(name)
         if not isinstance(items, list):
@@ -516,6 +523,7 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
                 continue
             if not isinstance(kind, str) or kind not in _CALL_ITEMS:
                 others.append((name, at, item))
+                naming.append((item, False))
                 continue
             owner = _owner(item, kind, calls, claimed)
             # Every argument-carrying field of a tool-call item is sealed;
@@ -532,17 +540,41 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
                 fields.append(
                     (("function", "arguments"), function["arguments"], kind == "function")
                 )
+            bad = False
             for path, value, decides in fields:
+                # A deciding field that cannot be used (the seal's own marker
+                # included) refuses every call the item names (below).
                 if decides and usable_arguments(value) is None:
-                    if owner is not None:
-                        refused.add(owner)
-                    for identity in _identities(item):
-                        refused.update(
-                            k
-                            for k, call in enumerate(calls)
-                            if identity in (call.get("id"), call.get("result_id"))
-                        )
+                    bad = True
                 slots.append((name, at, path, owner, value))
+            naming.append((item, bad))
+
+    # The refused calls, closed over the items (fail closed): a call whose
+    # own arguments cannot be used, then, until nothing changes, every call
+    # named by an item that names a refused call or carries a deciding field
+    # that cannot be used. An item naming a usable call and a refused one
+    # refuses both, so a sealed row seals to itself and the outcome never
+    # depends on the order of items or calls.
+    refused = {k for k, call in enumerate(calls) if _unusable_in_itself(call)}
+    names = [
+        (
+            {
+                k
+                for identity in _identities(item)
+                for k, call in enumerate(calls)
+                if identity in (call.get("id"), call.get("result_id"))
+            },
+            bad,
+        )
+        for item, bad in naming
+    ]
+    grown = True
+    while grown:
+        grown = False
+        for named, bad in names:
+            if (bad or named & refused) and not named <= refused:
+                refused |= named
+                grown = True
 
     stored: list[Any] = []
     ran: list[Any] = []
@@ -551,11 +583,7 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
             stored.append(given)
             ran.append(None)
             continue
-        usable = (
-            None
-            if call.get("arguments_malformed") is True or k in refused
-            else usable_arguments(call.get("arguments"))
-        )
+        usable = None if k in refused else usable_arguments(call.get("arguments"))
         if usable is None:
             stored.append(as_stored_call(call))
         else:
@@ -653,6 +681,14 @@ def _owner(
         if first is not None:
             return first
     return None
+
+
+def _unusable_in_itself(call: Mapping[str, Any]) -> bool:
+    """Whether a call's own arguments (or its own flag) say it cannot run,
+    whatever any provider item carries."""
+    return (
+        call.get("arguments_malformed") is True or usable_arguments(call.get("arguments")) is None
+    )
 
 
 def _identities(item: Mapping[str, Any]) -> list[str]:

@@ -63,6 +63,12 @@
   kept, and a marked call never runs. A client must not send such a call as it
   is (see "What your model client receives").
 
+- When a provider response item's identifiers name both a usable and a
+  refused call, both calls are refused. A model step is sealed once, before
+  anything about it is decided: the calls that run, with exactly the
+  arguments that run, are the ones the stored step records as usable, and
+  sealing a stored step again changes nothing.
+
 - A host's assistant row is sent with only its own provider content:
   reasoning it cannot verify, and provider items or blocks that are not
   exactly its own text and calls, are dropped, whatever keys the row stores.
