@@ -761,6 +761,22 @@ def unsupplied_at_park(
     return entries
 
 
+def park_record_contradicts(rows: Sequence[Mapping[str, Any]], names: Collection[str]) -> bool:
+    """Whether the paused step's record of unsupplied calls leaves out a call
+    whose tool is outside ``names``, the tool names its own row recorded it
+    offered: the writer records every such call, so a record that does not
+    was not written by it."""
+    at = requested_step(rows)
+    parked = unsupplied_at_park(rows)
+    if at is None or not isinstance(parked, list):
+        return False
+    recorded = {call_id for call_id, _ in parked}
+    return any(
+        call.get("name") not in names and call.get("id") not in recorded
+        for call in step_calls(rows[at])
+    )
+
+
 def is_only_a_copy(rows: Sequence[Mapping[str, Any]], row: Mapping[str, Any]) -> bool:
     """Whether ``row``, stored now after ``rows`` (both as read), would be read
     as NO row: a host assistant row whose every call is a copy

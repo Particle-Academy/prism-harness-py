@@ -170,7 +170,15 @@
   the resume answers it "Tool call was not run because its tool is not
   offered" (it read "Not run: <tool> is not available to this run."). A new
   message still supersedes it. A step stored by an earlier version, without
-  that record, is judged by what is supplied at the resume.
+  that record, is resumed within the tool names its own row recorded; the
+  resuming runtime's offer only ever narrows what a step recorded.
+- **BREAKING CHANGE:** a resume whose step cannot be judged by what it
+  recorded when it parked (no record on a host's step or on a step with no
+  recorded tool names, a record that cannot be read, or one that contradicts
+  the step's recorded names) is refused with `HarnessError` coded
+  `offer_probe_required`; nothing is written and nothing runs. A new message
+  still supersedes the step. Before, such a step was judged by what the
+  resuming runtime supplied.
 - Behaviour change: a call in a parked step whose tool the mode does not list
   at all, and that needed no approval, is now answered "Tool call was not run
   because its tool is not offered" when the step resumes. It read "Tool call

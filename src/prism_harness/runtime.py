@@ -83,6 +83,7 @@ from prism_harness.thread_rows import (
     new_results,
     owned_rows,
     paired_requests,
+    park_record_contradicts,
     paused_approval_row,
     pending_approval_ids,
     placed_view,
@@ -895,6 +896,23 @@ class AgentRuntime:
                 offered = self._offer(session, mode, tool_names)[0]
             stored = thread.rows()
             scope = approval_tool_scope(stored)
+            if prompt == "" and scope is not None:
+                # A resume is judged ONLY by what its step recorded when it
+                # parked (G-387 round 18, G-493): the record of the calls no
+                # source supplied and, on the harness's own row, the tool
+                # names it offered. The resuming runtime's offer only ever
+                # narrows that. A step that cannot be judged so (no record on
+                # a host row or a row with no recorded names, a record that
+                # cannot be read, or one that contradicts the row's names) is
+                # refused, with nothing written and nothing run; a new
+                # message still supersedes it.
+                parked_record = unsupplied_at_park(stored)
+                if (
+                    parked_record == EVERY_CALL_UNSUPPLIED
+                    or (parked_record is None and scope[1])
+                    or (not scope[1] and park_record_contradicts(stored, scope[0]))
+                ):
+                    raise HarnessError.offer_probe_required()
             # The run's step allowance (G-387), from facts the harness wrote
             # itself: what the parked run this turn resumes had used (its own
             # row's count, children included), a child's saved ceiling, the
@@ -2541,11 +2559,6 @@ class AgentRuntime:
         try:
             renew_turn_leases()  # before each tool (A10)
             result = tool.handle(dict(call.arguments))
-            # Written down inside the same guard: a result that cannot be
-            # recorded is the tool's failure too. Escaping here would leave
-            # every call resolved before it unrecorded, to run again on the
-            # next resume.
-            text = _result_text(result)
         except HarnessError as error:
             # A refused call propagates. A refusal fed back to the model reads
             # as a retryable failure, which is the opposite of a guard.
@@ -2558,6 +2571,14 @@ class AgentRuntime:
             # recover, and losing the whole turn to one bad call is worse.
             return tool_result_entry(call, f"The tool failed: {_text_of(error)}")
 
+        # A result that cannot be recorded is the tool's failure too, written
+        # down as exactly the refusal (the value never kept). Escaping here
+        # would leave every call resolved before it unrecorded, to run again
+        # on the next resume.
+        try:
+            text = _result_text(result)
+        except _ResultRefused as refused:
+            return tool_result_entry(call, refused.text)
         return tool_result_entry(call, text)
 
     @staticmethod
@@ -2748,15 +2769,24 @@ UNSERIALISABLE_RESULT = "The tool's result could not be serialised, so it was no
 def _result_text(result: Any) -> str:
     """A tool's result as it is recorded: its stored form, a string as it
     is and anything else as its JSON text. A result JSON cannot hold, or
-    whose own reads disagree with its stored form, raises, and the call is
-    recorded as the tool failing; the value is never kept."""
+    whose own reads disagree with its stored form, raises
+    :class:`_ResultRefused`, and the call's outcome is exactly that refusal;
+    the value is never kept."""
     try:
         stored = stored_form(result)
     except (TypeError, ValueError, RecursionError):
-        raise ValueError(UNSERIALISABLE_RESULT) from None
+        raise _ResultRefused(UNSERIALISABLE_RESULT) from None
     if not agrees(result, stored):
-        raise HarnessError.inconsistent_host_value(TOOL_RESULT)
+        raise _ResultRefused(str(HarnessError.inconsistent_host_value(TOOL_RESULT)))
     return stored if isinstance(stored, str) else json.dumps(stored)
+
+
+class _ResultRefused(Exception):
+    """A tool's result that is not recorded: ``text`` is its outcome."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.text = text
 
 
 #: Whether a paused call (its tool's name, its id, its approval id) is NOT

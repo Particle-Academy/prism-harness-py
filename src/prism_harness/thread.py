@@ -191,6 +191,12 @@ def _with_offer(
     if offered is None:
         raise HarnessError.offer_probe_required()
     held = offered()
+    # The tool names the row records it offered (the runtime's own park):
+    # a call outside them is unsupplied too, so the record never contradicts
+    # them (a resume refuses a record that does).
+    names = row.get("harness_tool_names")
+    if isinstance(names, list):
+        held = held & frozenset(name for name in names if isinstance(name, str))
     asked: dict[int, str] = {
         index: request["approval_id"]
         for request, index in paired_requests(read)

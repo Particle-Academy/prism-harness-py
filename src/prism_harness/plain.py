@@ -58,16 +58,18 @@ def checked_form(value: Any, kind: str) -> Any:
 def host_row(row: Any) -> Any:
     """A host row's stored form, once each value object it carries (its
     tool calls, approval requests and tool results, as JSON reads them) is
-    shown to agree with its own (:func:`checked_form`). The row's other
-    fields follow the copy alone: they are what is stored."""
-    if isinstance(row, dict):
-        fields = dict(row) if type(row) is dict else dict(row.items())
-        for field, kind in _ROW_VALUES:
-            listed = fields.get(field)
-            if isinstance(listed, list | tuple):
-                for value in _as_json_reads(listed):
-                    checked_form(value, kind)
-    return stored_form(row)
+    shown to agree with its own (:func:`checked_form`). The row is read ONCE
+    (a ``dict`` subclass through ``items()``, as JSON reads it) and each of
+    those values is stored as the very copy that was checked. The row's
+    other fields follow the copy alone: they are what is stored."""
+    if not isinstance(row, dict):
+        return stored_form(row)
+    fields = dict(row) if type(row) is dict else dict(row.items())
+    for field, kind in _ROW_VALUES:
+        listed = fields.get(field)
+        if isinstance(listed, list | tuple):
+            fields[field] = [checked_form(value, kind) for value in _as_json_reads(listed)]
+    return stored_form(fields)
 
 
 def _as_json_reads(listed: list[Any] | tuple[Any, ...]) -> list[Any]:
@@ -90,37 +92,47 @@ def agrees(value: Any, stored: Any) -> bool:
 
 
 def _walk(value: Any, stored: Any) -> bool:
-    kind = type(value)
-    if value is None or kind is bool:
-        return value is stored
-    if isinstance(value, dict):
-        if not isinstance(stored, dict):
+    """The walk, iterative (any depth JSON accepts, no recursion limit)."""
+    pending: list[tuple[Any, Any]] = [(value, stored)]
+    while pending:
+        value, stored = pending.pop()
+        kind = type(value)
+        if value is None or kind is bool:
+            if value is not stored:
+                return False
+        elif isinstance(value, dict):
+            if not isinstance(stored, dict):
+                return False
+            keys = list(iter(value))
+            written = [_key(key) for key in keys]
+            if len(set(written)) != len(written) or set(written) != set(stored):
+                return False
+            pending.extend((value[key], stored[at]) for key, at in zip(keys, written, strict=True))
+        elif isinstance(value, list | tuple):
+            if not isinstance(stored, list):
+                return False
+            items = list(iter(value))
+            if len(items) != len(stored) or len(value) != len(stored):
+                return False
+            if kind not in (*_EXACT, tuple) and any(
+                value[at] is not item for at, item in enumerate(items)
+            ):
+                return False
+            pending.extend(zip(items, stored, strict=True))
+        elif isinstance(value, str | int | float):
+            if kind is str or kind is int:
+                if type(stored) is not kind or value != stored:
+                    return False
+            elif kind is float:
+                if type(stored) is not float or not (
+                    value == stored or (math.isnan(float(value)) and math.isnan(stored))
+                ):
+                    return False
+            elif not _scalar(value, stored):
+                return False
+        else:
             return False
-        keys = list(iter(value))
-        written = [_key(key) for key in keys]
-        if len(set(written)) != len(written) or set(written) != set(stored):
-            return False
-        return all(_walk(value[key], stored[at]) for key, at in zip(keys, written, strict=True))
-    if isinstance(value, list | tuple):
-        if not isinstance(stored, list):
-            return False
-        items = list(iter(value))
-        if len(items) != len(stored) or len(value) != len(stored):
-            return False
-        if kind not in (*_EXACT, tuple) and any(
-            value[at] is not item for at, item in enumerate(items)
-        ):
-            return False
-        return all(_walk(item, at) for item, at in zip(items, stored, strict=True))
-    if isinstance(value, str | int | float):
-        if kind is str or kind is int:
-            return type(stored) is kind and value == stored
-        if kind is float:
-            return type(stored) is float and (
-                value == stored or (math.isnan(float(value)) and math.isnan(stored))
-            )
-        return _scalar(value, stored)
-    return False
+    return True
 
 
 def _key(key: Any) -> str:

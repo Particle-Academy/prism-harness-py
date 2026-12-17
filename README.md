@@ -592,9 +592,23 @@ asked. The offer is read under the same lock as the write that stores it, and
 only the calls of the step as every reader takes it are recorded: an exact
 copy of an earlier call is not one of them.
 
+The session store is trusted storage. The harness judges a step by what the
+store holds, so anyone who can write the store directly can forge a recorded
+offer, a recorded approval or any other row, and the harness does not defend
+against that. Protect the store as you protect the application's own data.
+
+A resume is judged only by what its step recorded when it parked: the calls
+no source supplied then and, on the harness's own row, the tool names it
+offered. The resuming runtime's offer can only narrow that. A resume whose
+step has no such record (a host's step, or one with no recorded names), a
+record that cannot be read, or a record that contradicts the row's recorded
+names is refused with `HarnessError` coded `offer_probe_required`, with
+nothing written and nothing run; a new message still supersedes the step.
+
 A step that asks for approval and is recorded with neither is refused with
 `HarnessError` coded `offer_probe_required`, and nothing is written. A step
-stored before this rule existed is judged by what is supplied at the resume.
+stored before this rule existed is resumed within the tool names its own row
+recorded; one with none is refused as above.
 
 Rows passed to `thread().record`, and the decision passed to
 `record_approval` (`approved` a `bool`, `reason` a string or None), are
