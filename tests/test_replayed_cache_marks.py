@@ -694,3 +694,94 @@ def test_provider_tool_calls_a_marked_web_fetch_answer_reaches_no_later_request_
     stored = rig.durable.get(session.thread().key)
     assert marks(stored) == 1
     assert "ephemeral" not in json.dumps(stored)
+
+
+# The whole provider_tool_calls entry is the provider's, its ``data`` and
+# every other field alike: only a ``*_use`` block's ``input`` is kept as the
+# call ran.
+def deep_calls_step() -> dict[str, Any]:
+    return {
+        "type": "assistant",
+        "content": "Read it.",
+        "tool_calls": [],
+        "tool_approval_requests": [],
+        "additional_content": {
+            "provider_tool_calls": [
+                {
+                    "id": "srv_1",
+                    "type": "server_tool_use",
+                    "status": "in_progress",
+                    "meta": {"x": {"cache_control": MARK}},
+                    "data": {
+                        "type": "server_tool_use",
+                        "id": "srv_1",
+                        "name": "web_fetch",
+                        "input": {"cache_control": "kept"},
+                        "meta": {"x": {"CACHE_CONTROL": MARK}},
+                    },
+                },
+                {
+                    "id": "srv_1",
+                    "type": "web_fetch_tool_result",
+                    "status": "result_received",
+                    "data": {"Cache_Control": MARK},
+                },
+            ]
+        },
+    }
+
+
+DEEP_CALLS_EXPECTED: dict[str, Any] = {
+    "provider_tool_calls": [
+        {
+            "id": "srv_1",
+            "type": "server_tool_use",
+            "status": "in_progress",
+            "meta": {"x": {}},
+            "data": {
+                "type": "server_tool_use",
+                "id": "srv_1",
+                "name": "web_fetch",
+                "input": {"cache_control": "kept"},
+                "meta": {"x": {}},
+            },
+        },
+        {"id": "srv_1", "type": "web_fetch_tool_result", "status": "result_received", "data": {}},
+    ]
+}
+
+
+def test_provider_tool_calls_at_any_depth_stripped_on_write_and_on_read_the_use_input_kept() -> (
+    None
+):
+    rig = Rig(lambda _call: LlmResponse(text="Done.", finish_reason="stop"))
+    session = rig.session()
+    session.thread().record([{"type": "user", "content": "Hi"}, deep_calls_step()])
+    raw = rig.durable.get(session.thread().key)
+    assert raw is not None
+    assert json.dumps(raw["messages"][1]["message"]["additional_content"]) == json.dumps(
+        DEEP_CALLS_EXPECTED
+    )
+
+    rig.durable.put(
+        session.thread().key,
+        {
+            "messages": [
+                {
+                    "position": 1,
+                    "message": {"type": "user", "content": "Hi"},
+                    "run_id": None,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "position": 2,
+                    "message": deep_calls_step(),
+                    "run_id": None,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                },
+            ]
+        },
+    )
+    assert json.dumps(session.thread().messages()[1].message["additional_content"]) == json.dumps(
+        DEEP_CALLS_EXPECTED
+    )
