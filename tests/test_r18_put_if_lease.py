@@ -41,7 +41,13 @@ def _take_over_inside(store: Any, session: Session, method_names: tuple[str, ...
 
         def hooked(*args: Any, _real: Any = real, _name: str = name, **kwargs: Any) -> Any:
             key = args[0] if args else kwargs.get("key")
-            if isinstance(key, str) and key.startswith(session.key()) and not seen:
+            # Not the lease key itself: that is the lease being taken.
+            if (
+                isinstance(key, str)
+                and key.startswith(session.key())
+                and key != lease_key
+                and not seen
+            ):
                 seen.append(_name)
                 locks.put(lease_key, {"token": "other-worker"})
             return _real(*args, **kwargs)
