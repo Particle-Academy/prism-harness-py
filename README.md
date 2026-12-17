@@ -604,6 +604,11 @@ step has no such record (a host's step, or one with no recorded names), a
 record that cannot be read, or a record that contradicts the row's recorded
 names is refused with `HarnessError` coded `offer_probe_required`, with
 nothing written and nothing run; a new message still supersedes the step.
+Such a step can only be denied: once a person denies at least one of its
+calls, the resume closes every open call with a not-run outcome in one
+write (an approved call's handler never runs), emits `ToolDenied` only,
+and moves on within the run's step allowance. With no denial recorded
+(approvals only, or no decision) it is still refused.
 
 A step that asks for approval and is recorded with neither is refused with
 `HarnessError` coded `offer_probe_required`, and nothing is written. A step

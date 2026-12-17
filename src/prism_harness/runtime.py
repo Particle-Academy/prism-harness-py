@@ -897,6 +897,7 @@ class AgentRuntime:
                 offered = self._offer(session, mode, tool_names)[0]
             stored = thread.rows()
             scope = approval_tool_scope(stored)
+            deny_only = False
             if prompt == "" and scope is not None:
                 # A resume is judged ONLY by what its step recorded when it
                 # parked (G-387 round 18, G-493): the record of the calls no
@@ -907,13 +908,21 @@ class AgentRuntime:
                 # cannot be read, or one that contradicts the row's names) is
                 # refused, with nothing written and nothing run; a new
                 # message still supersedes it.
+                # Such a step can only be DENIED (G-387 round 18): with at
+                # least one of its open calls denied, the resolution closes
+                # every open call with a not-run outcome in one fenced write
+                # (an approved call included: its handler never runs) and
+                # the run moves on. Approving it, or deciding nothing, is
+                # refused as above.
                 parked_record = unsupplied_at_park(stored)
                 if (
                     parked_record == EVERY_CALL_UNSUPPLIED
                     or (parked_record is None and scope[1])
                     or (not scope[1] and park_record_contradicts(stored, scope[0]))
                 ):
-                    raise HarnessError.offer_unverifiable()
+                    if not _denies(self._unresolved(session, mode, stored)):
+                        raise HarnessError.offer_unverifiable()
+                    deny_only = True
             # The run's step allowance (G-387), from facts the harness wrote
             # itself: what the parked run this turn resumes had used (its own
             # row's count, children included), a child's saved ceiling, the
@@ -1135,6 +1144,7 @@ class AgentRuntime:
                     scope is not None and scope[1],
                     stored if prompt == "" else None,
                     unsupplied,
+                    deny_only,
                 )
 
             ended: list[ToolCallInput] = []
@@ -2152,6 +2162,7 @@ class AgentRuntime:
         legacy_diagnostic_emitted: bool,
         history: list[dict[str, Any]] | None = None,
         unsupplied: Unsupplied | None = None,
+        deny_only: bool = False,
     ) -> list[HarnessTool]:
         """Act on the decisions recorded for the last turn that stopped for a person.
 
@@ -2219,6 +2230,10 @@ class AgentRuntime:
         ) -> list[HarnessTool]:
 
             calls, results, decisions, approval_ids, scope, ambiguous, repeated, indexes = work
+            if deny_only and not _denies(work):
+                # Read again under the lock: a step that can only be denied
+                # and holds no denial now is refused, with nothing written.
+                raise HarnessError.offer_unverifiable()
             # A step a row in the thread already superseded, never answered
             # for it (a thread the 0.5.x line wrote): each call with no
             # result gets its one replaced-step denial (G-387 round 13).
@@ -2268,6 +2283,11 @@ class AgentRuntime:
                     # one outcome, whatever was decided; it never runs.
                     self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
                     resolved.append((index, tool_result_entry(call, NOT_OFFERED_RESULT)))
+                elif deny_only and decision is not None and decision["approved"]:
+                    # A step with no offer record the harness can verify can
+                    # only be denied: an approval on it never runs its call.
+                    self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
+                    resolved.append((index, tool_result_entry(call, UNVERIFIABLE_RESULT)))
                 elif decision is not None and decision["approved"] and call.id in unusable:
                     resolved.append(
                         (
@@ -2705,6 +2725,26 @@ def _at_position(
 #: lists but nothing supplies (G-387 round 18, G-472 E2; the reference's
 #: text): it could never have run, and it never will.
 NOT_OFFERED_RESULT = "Tool call was not run because its tool is not offered"
+
+#: The one outcome of an approved call on a step parked with no offer record
+#: the harness can verify, closed by a denial of another of its calls.
+UNVERIFIABLE_RESULT = (
+    "Tool call was not run because its step has no offer record the harness can verify"
+)
+
+
+def _denies(work: _Unresolved | None) -> bool:
+    """Whether a decision recorded for one of the step's open calls is a
+    denial: what lets a step that can only be denied be closed."""
+    if work is None:
+        return False
+    decisions, approval_ids = work[2], work[3]
+    return any(
+        approval is not None
+        and isinstance(decisions.get(approval), Mapping)
+        and decisions[approval].get("approved") is False
+        for approval in approval_ids
+    )
 
 
 def _plain_response(response: LlmResponse) -> LlmResponse:
