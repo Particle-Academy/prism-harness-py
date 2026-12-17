@@ -604,6 +604,78 @@ def test_refuses_a_marked_step_that_lost_its_stamp_as_tampered_never_as_legacy()
     raise AssertionError("pending the park stamp")
 
 
+# No public method writes a park record from values a caller passes: the mark
+# and the offer digest come only from the write that parked.
+
+
+def _caller_remembers(session: Session, run_id: str, mark: str, offer: str) -> None:
+    """A caller passing its own values to the park-record method."""
+    remember: Callable[..., None] = session.remember_park_mark
+    try:
+        remember(run_id, mark, offer)
+    except TypeError:
+        pass
+
+
+def test_d9_never_lets_a_caller_rewrite_the_offer_digest_of_a_run_it_continues() -> None:
+    rig = _rig(revoked=None)
+    step = _step_row(rig.session())
+    asked = step.run_id
+    assert asked is not None
+    edited = {**step.message, "harness_tool_names": ["alpha"]}
+    _edit_step(rig, lambda message: dict(edited))
+
+    session = rig.session()
+    session.begin_run(asked, "work", "anthropic", "m", "none", 0)
+    _caller_remembers(session, asked, str(step.message[PARK_MARK]), offer_digest(edited))
+    session.complete_run(asked, "tool_calls")
+
+    assert rig.records()[asked].get("park_offer") != offer_digest(edited)
+    assert rig.records()[asked].get("park_offer") == offer_digest(step.message)
+
+
+def test_s7_never_lets_a_caller_restore_a_lost_park_record_with_the_rows_own_mark_and_digest() -> (
+    None
+):
+    rig = _rig(revoked=None)
+    step = _step_row(rig.session())
+    asked = step.run_id
+    assert asked is not None
+
+    def drop(stored: dict[str, Any]) -> dict[str, Any]:
+        _runs(stored).pop(asked, None)
+        return stored
+
+    _edit_record(rig, drop)
+    session = rig.session()
+    session.begin_run(asked, "work", "anthropic", "m", "none", 0)
+    _caller_remembers(session, asked, str(step.message[PARK_MARK]), offer_digest(step.message))
+    session.complete_run(asked, "tool_calls")
+    rig.approve_all()
+    rig.resume()
+
+    assert rig.handlers == {"alpha": 0, "bravo": 0, "charlie": 0}
+    assert rig.records()[asked].get("park_mark") is None
+
+
+def test_never_lets_a_host_driven_begin_of_a_parked_run_change_its_park_record() -> None:
+    rig = _rig(revoked=None)
+    asked = _step_row(rig.session()).run_id
+    assert asked is not None
+    before = rig.records()[asked]
+    _edit_step(rig, lambda message: {**message, "harness_tool_names": ["alpha"]})
+
+    session = rig.session()
+    session.begin_run(asked, "work", "anthropic", "m", "none", 0)
+    session.complete_run(asked, "tool_calls")
+    after = rig.records()[asked]
+
+    assert [after.get("park_mark"), after.get("park_offer")] == [
+        before.get("park_mark"),
+        before.get("park_offer"),
+    ]
+
+
 def _top_rig(calls: Callable[[int], list[str]]) -> tuple[AgentRuntime, FileSessionStore, Session]:
     """A top-level session in mode ``top`` (alpha and bravo gated); request n asks ``calls(n)``."""
     count = {"n": 0}
