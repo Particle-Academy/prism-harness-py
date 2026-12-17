@@ -398,8 +398,9 @@ def without_replayed_cache_marks(message: dict[str, Any]) -> dict[str, Any]:
     sensitive mode's conversation before a cache mark. Applied when a row is
     written and whenever one is read, so rows stored earlier are cleaned too.
 
-    Only marks are removed: a block's own ``cache_control``, and that of each
-    block in its ``content`` list (a result's blocks: a provider-tool result,
+    Only marks are removed: a block's own ``cache_control`` (in any ASCII
+    case, since a decoder that ignores case reads ``Cache_Control`` as the
+    mark), and that of each block in its ``content`` list (a result's blocks: a provider-tool result,
     a ``tool_result``, any entry of ``provider_tool_results``, whatever its
     type is called; the position decides, not the type). Nothing inside a
     block's other fields is touched: a tool call's ``input`` is what the model
@@ -420,6 +421,22 @@ def without_replayed_cache_marks(message: dict[str, Any]) -> dict[str, Any]:
     return message if changed is None else {**message, "additional_content": changed}
 
 
+def _is_mark_key(key: object) -> bool:
+    """Whether ``key`` is the mark key in any ASCII case (``Cache_Control``
+    too): a decoder that matches keys without regard to case reads any of
+    them as the mark, so each is removed where the mark is, as the core
+    removes it. A-Z alone is lowered (``str.lower`` would also fold other
+    letters); a key holding anything else is data."""
+    if not isinstance(key, str) or len(key) != 13:
+        return False
+    lowered = "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in key)
+    return lowered == "cache_control"
+
+
+def _has_own_mark(block: dict[str, Any]) -> bool:
+    return any(_is_mark_key(key) for key in block)
+
+
 def _is_tool_result_block(block: dict[str, Any]) -> bool:
     """A block whose ``content`` is a list of blocks: a result of any type. A
     tool call keeps its arguments in ``input``, which is never read here."""
@@ -429,20 +446,20 @@ def _is_tool_result_block(block: dict[str, Any]) -> bool:
 def _marked_block(value: Any) -> bool:
     if not isinstance(value, dict):
         return False
-    if "cache_control" in value:
+    if _has_own_mark(value):
         return True
     inner = value.get("content")
     return (
         _is_tool_result_block(value)
         and isinstance(inner, list)
-        and any(isinstance(block, dict) and "cache_control" in block for block in inner)
+        and any(isinstance(block, dict) and _has_own_mark(block) for block in inner)
     )
 
 
 def _without_own_mark(block: dict[str, Any]) -> dict[str, Any]:
-    if "cache_control" not in block:
+    if not _has_own_mark(block):
         return block
-    return {key: value for key, value in block.items() if key != "cache_control"}
+    return {key: value for key, value in block.items() if not _is_mark_key(key)}
 
 
 def _unmarked_block(value: Any) -> Any:
