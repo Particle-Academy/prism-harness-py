@@ -385,6 +385,19 @@ request, or send `{}` where the provider's API accepts that; never put the
 marker on the wire. An empty string is no arguments, and reaches the client as
 `{}`.
 
+Every call is stored as what ran. An accepted call's `arguments` is the decoded
+object; text with extra spacing is not kept as it came. Its provider-native
+items in `additional_content` carry the same value, in the form the provider
+carries it:
+
+- an OpenAI `function_call`'s `arguments`, or a `function.arguments`, is the
+  canonical JSON string;
+- a `tool_use` input is the object;
+- a malformed call's fields are the marker.
+
+Other items are matched to nothing and reach the client exactly as they were
+returned, a free-text custom tool input included.
+
 A step at the end of the thread whose call has no result yet is answered in
 the request: "Tool call was interrupted, it may have run" on a resume, the
 replaced result once a new message has replaced the step. `placed_rows()`, the
@@ -550,7 +563,10 @@ never "not run". The one exception is a call to a tool the mode lists (by
 name or under "*") that no source supplies or the authorizer refuses, which
 could never have run: a resume
 answers it "Tool call was not run because its tool is not offered", and it
-never runs, whatever a person decides about it.
+never runs, whatever a person decides about it. The same holds for a call
+the runtime parked while nothing supplied its tool, even if the tool is
+supplied by the time of the resume. An approval binds to the tool that was
+offered when its step parked.
 In what the model is sent, every call of a step that is no longer waiting on
 a person has a result: the one recorded, or (none recorded) "Tool call was
 interrupted, it may have run", so no provider request carries a tool call

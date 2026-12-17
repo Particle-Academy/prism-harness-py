@@ -987,7 +987,16 @@ class AgentRuntime:
             listed = frozenset(mode.tools)
             frozen = None if supplied is None else frozenset(supplied)
 
+            # What was supplied when the step PARKED (G-387 round 18, G-493):
+            # the offer the runtime stored on its own step, in the same leased
+            # write as the step, and read only on a step the harness wrote. A
+            # call whose tool it did not hold never runs, even once supplied.
+            # A step with no stored offer is judged by what is supplied now.
+            at_park = frozenset(scope[0]) if scope is not None and not scope[1] else None
+
             def unsupplied(name: str) -> bool:
+                if at_park is not None and name not in at_park:
+                    return True
                 return (
                     frozen is not None and ("*" in listed or name in listed) and name not in frozen
                 )

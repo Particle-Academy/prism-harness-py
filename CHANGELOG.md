@@ -107,8 +107,22 @@
 - Arguments that are a bare string, a list of strings or a list of pairs are
   never turned into a map: the call is stored as the marker, answered not
   run, and never runs.
-- A malformed call's raw argument text is not kept anywhere, including in the
-  provider-native items a row keeps for its replay.
+- A call is stored as what ran, when the row is written (the runtime's rows
+  and a host's alike): an accepted call's arguments as the decoded object
+  (`""`, `null`, `[]`, `{}` and `0` as `{}`), a malformed call's as the
+  marker, flagged. Its provider-native items take the same value in the form
+  the provider carries it: a JSON string where the item held a string (an
+  OpenAI `function_call`'s `arguments`, a `function.arguments`), the object
+  where it held an object (a `tool_use` input), the marker when malformed.
+  No raw argument text is kept. Items are matched to calls by type and id
+  only: any other item, a free-text custom tool input or an empty object
+  elsewhere in the content included, is stored and sent exactly as it came.
+- A call the runtime parked for approval while nothing supplied its tool
+  never runs, even when a person approves it and the tool is supplied later:
+  the resume answers it "Tool call was not run because its tool is not
+  offered" (it read "Not run: <tool> is not available to this run."). A new
+  message still supersedes it. A step with no stored offer (an older
+  worker's, or a host's) is judged by what is supplied at the resume.
 
 - Each step's results are replayed directly after it, oldest first, past any
   user, assistant text, system or other row written while its calls ran (a
