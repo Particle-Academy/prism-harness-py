@@ -888,7 +888,7 @@ def test_refuses_an_empty_prompt_resume_of_a_run_cancelled_while_running_beginni
 
 @pytest.mark.parametrize("host", [False, True])
 def test_a_cancel_of_the_resumed_run_landing_as_the_resume_begins_stops_it_at_its_first_step(
-    worlds: Callable[..., World], host: bool
+    worlds: Callable[..., World], host: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Ruling 1, second half: the run an empty-prompt turn resumes is watched
     # beside the new run's own id. The cancel lands after the resume's own
@@ -902,7 +902,16 @@ def test_a_cancel_of_the_resumed_run_landing_as_the_resume_begins_stops_it_at_it
     parked = world.run_id()
     world.worker_runtime.decide(world.worker(), pending.id, True)
     outcome: list[str] = []
-    world.before_begin = lambda: outcome.append(world.cancel(parked))
+    # Right as the resumed run begins: the run's state is written under its
+    # session's state lock, so the cancel lands just before that write.
+    real_begin = Session.begin_run
+
+    def begin_run(self: Session, *args: Any, **kwargs: Any) -> Session:
+        if not outcome:
+            outcome.append(world.cancel(parked))
+        return real_begin(self, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "begin_run", begin_run)
     requests = world.requests
     world.text("Never asked for.")
 

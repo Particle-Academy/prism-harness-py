@@ -90,7 +90,9 @@ def test_z2_a_host_row_carrying_the_ended_mark_never_skips_the_replaced_denial()
 
 
 def test_z3_a_thread_with_no_session_takes_a_superseding_row_with_its_denial() -> None:
-    thread = Thread(MemorySessionStore(), "shared:admin-review:thread")
+    # The thread asks an offer that holds echo (a step it parks records what
+    # was supplied, G-493; with none to ask, the park is refused).
+    thread = Thread(MemorySessionStore(), "shared:admin-review:thread", lambda: frozenset({"echo"}))
     thread.record(
         [
             {"type": "user", "content": "Go"},
@@ -137,6 +139,8 @@ def test_a_parked_structured_response_carries_no_raw_steps() -> None:
         "pending_approvals",
         "stopped_because",
         "stopped_code",
+        # G-387 round 18 (A20): a flag, the reference's decidedAwaitingResume.
+        "decided_awaiting_resume",
         "structured",
         # A count of the person's undelivered injected messages; never their text.
         "injections_carried",

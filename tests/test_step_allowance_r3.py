@@ -70,6 +70,7 @@ class ArmedWorld(World):
         return PrismHarness(
             drivers={"files": lambda: ArmedStore(self.directory)},
             stores={"ephemeral": "files", "durable": "files"},
+            runtime=self.runtime,
         )
 
 
@@ -202,19 +203,56 @@ def released_world() -> World:
     return world.fresh()
 
 
-def test_a_child_parked_by_released_v0_5_3_takes_no_model_step_on_main() -> None:
+def test_a_child_parked_by_released_v0_5_3_is_refused_on_an_approving_resume_and_runs_nothing() -> (
+    None
+):
+    """v0.5.3 recorded no offer the harness can verify (its stored entries
+    carry no harness flag, so its row reads as a host's): a resume that
+    approves is refused ``offer_probe_required``, with no model step and no
+    tool run, and nothing is written."""
     world = released_world()
     child = world.child("worker")
     waiting = world.pending(child)
     assert len(waiting) == 1
     assert child.child_ceiling_state() == ("absent", None)
+    record_approval(world.child("worker"), waiting[0], True)
+    before = [entry.message for entry in world.child("worker").thread().messages()]
 
-    approve_and_resume(world, lambda: world.child("worker"), 6)
+    with pytest.raises(HarnessError) as refused:
+        world.fresh().runtime.send(world.child("worker"), "")
 
-    # Declared 2 and one used under v0.5.3: main fails closed, acts on the
-    # approval and takes no model step.
+    assert refused.value.code == "offer_probe_required"
     assert world.requests == []
-    assert world.ran == ["echo"]
+    assert world.ran == []
+    assert [entry.message for entry in world.child("worker").thread().messages()] == before
+
+
+def test_a_child_parked_by_released_v0_5_3_whose_allowance_is_spent_can_be_denied_which_unblocks_it() -> (
+    None
+):
+    """Such a step can only be denied: the denial is recorded as the call's
+    one outcome, no tool runs, and with the child's allowance spent the run
+    stops there, with no model step. The step is closed, so it no longer
+    waits on a person."""
+    world = released_world()
+    waiting = world.pending(world.child("worker"))
+    assert len(waiting) == 1
+    record_approval(world.child("worker"), waiting[0], False, "no")
+    before = len(world.child("worker").thread().messages())
+
+    world.fresh().runtime.send(world.child("worker"), "")
+
+    assert world.requests == []  # no provider call: the allowance is spent
+    assert world.ran == []
+    assert world.pending(world.fresh().child("worker")) == []
+    added = [entry.message for entry in world.child("worker").thread().messages()][before:]
+    outcomes = [
+        entry["result"]
+        for row in added
+        if row.get("type") == "tool_result"
+        for entry in row.get("tool_results", [])
+    ]
+    assert outcomes == ["no"]
 
 
 def test_a_new_message_to_a_released_v0_5_3_child_is_refused_before_recording() -> None:
