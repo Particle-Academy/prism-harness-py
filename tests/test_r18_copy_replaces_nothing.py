@@ -117,3 +117,22 @@ def test_a_host_row_with_a_call_of_its_own_still_replaces_the_step() -> None:
     assert _denials(session) == [SUPERSEDED_RESULT]
     assert approval not in pending_approval_ids(session.thread().rows())
     assert counts == {}
+
+
+def test_the_public_rows_view_drops_a_row_that_is_only_a_copy() -> None:
+    """``Thread.rows()`` drops a host row that is nothing but a copy, as the
+    reference's view does; ``Thread.messages()`` (the stored history, the
+    reference's ``storedMessages()``) keeps it as stored."""
+    from prism_harness.thread_rows import COPIED_ROW
+
+    session, _, _, approval = _parked()
+    step = _step(session)
+    stored_before = len(session.thread().messages())
+    session.thread().record([step])
+
+    rows = session.thread().rows()
+    assert all(row.get("type") != COPIED_ROW for row in rows)
+    assert len(rows) == stored_before
+    assert len(session.thread().messages()) == stored_before + 1
+    assert session.thread().messages()[-1].message["tool_calls"] == step["tool_calls"]
+    assert pending_approval_ids(rows) == [approval]
