@@ -24,7 +24,7 @@ def stored_form(value: Any) -> Any:
     ``int``, ``float``, ``dict`` or ``list`` subclass becomes its plain
     type, read once. A value JSON cannot hold (an object, a set, a ``to_dict``
     or an iterator a host passes) raises ``TypeError``."""
-    return json.loads(json.dumps(value))
+    return json.loads(json.dumps(value, allow_nan=False))
 
 
 #: The host value kinds a disagreeing value is refused in, by name.
@@ -49,7 +49,7 @@ def checked_form(value: Any, kind: str) -> Any:
     ``str``, ``int`` or ``float`` subclass that reads otherwise raises
     ``inconsistent_host_value`` naming ``kind``, never a value; an honest
     subclass (extra attributes, nothing overridden) passes."""
-    stored = stored_form(value)
+    stored = entry_form(value)
     if not agrees(value, stored):
         raise HarnessError.inconsistent_host_value(kind)
     return stored
@@ -63,13 +63,26 @@ def host_row(row: Any) -> Any:
     those values is stored as the very copy that was checked. The row's
     other fields follow the copy alone: they are what is stored."""
     if not isinstance(row, dict):
-        return stored_form(row)
-    fields = dict(row) if type(row) is dict else dict(row.items())
+        return entry_form(row)
+    try:
+        fields = dict(row) if type(row) is dict else dict(row.items())
+    except (TypeError, ValueError):
+        raise HarnessError.unserialisable_value() from None
     for field, kind in _ROW_VALUES:
         listed = fields.get(field)
         if isinstance(listed, list | tuple):
             fields[field] = [checked_form(value, kind) for value in _as_json_reads(listed)]
-    return stored_form(fields)
+    return entry_form(fields)
+
+
+def entry_form(value: Any) -> Any:
+    """:func:`stored_form`, where a host value enters: a value strict JSON
+    cannot store (an object, a set, bytes, a cycle, NaN or Infinity) raises
+    ``unserialisable_value`` (also a ``TypeError``), with nothing written."""
+    try:
+        return stored_form(value)
+    except (TypeError, ValueError, RecursionError):
+        raise HarnessError.unserialisable_value() from None
 
 
 def _as_json_reads(listed: list[Any] | tuple[Any, ...]) -> list[Any]:

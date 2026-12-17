@@ -32,6 +32,9 @@ class ErrorCode(str, Enum):
     #: decision) whose own reads disagree with what it serialises to: refused
     #: before anything is recorded, run or announced.
     INCONSISTENT_HOST_VALUE = "inconsistent_host_value"
+    #: A value a host passes that strict JSON cannot store (an object, a set,
+    #: bytes, a cycle, NaN or Infinity): refused, with nothing written.
+    UNSERIALISABLE_VALUE = "unserialisable_value"
     #: A store that reports itself volatile was configured for durable state.
     UNSAFE_STATE_CONFIGURATION = "unsafe_state_configuration"
     #: A store slot names a driver nothing is registered under.
@@ -161,6 +164,16 @@ class HarnessError(Exception):
             "offer_probe_required: recording a step that asks for approval needs the "
             "runtime that serves the session, to record which of its tools are supplied. "
             "Register it: PrismHarness(runtime=runtime).",
+        )
+
+    @classmethod
+    def unserialisable_value(cls) -> HarnessError:
+        """A value a host passes that strict JSON cannot store: refused, with
+        nothing written. Also a ``TypeError`` (:class:`UnserialisableValue`).
+        One fixed sentence: it names no value."""
+        return UnserialisableValue(
+            ErrorCode.UNSERIALISABLE_VALUE,
+            "A value in this message cannot be stored as JSON, so the message was not recorded.",
         )
 
     @classmethod
@@ -553,3 +566,8 @@ class HarnessError(Exception):
             document=document,
             problems=problems,
         )
+
+
+class UnserialisableValue(HarnessError, TypeError):
+    """``unserialisable_value``: a ``HarnessError`` that is also the
+    ``TypeError`` a value that is not JSON data always raised here."""

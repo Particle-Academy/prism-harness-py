@@ -613,8 +613,9 @@ recorded; one with none is refused as above.
 Rows passed to `thread().record`, and the decision passed to
 `record_approval` (`approved` a `bool`, `reason` a string or None), are
 copied once to plain JSON data where they enter; every check and the write
-use only that copy. A value that is not JSON data raises `TypeError`, and
-nothing is written. A tool call, approval request, tool result or decision
+use only that copy. A value strict JSON cannot store (an object, a set,
+bytes, a cycle, NaN or Infinity) raises `HarnessError` coded
+`unserialisable_value`, which is also a `TypeError`, and nothing is written. A tool call, approval request, tool result or decision
 whose own reads disagree with that copy (a `dict`, `list`, `str`, `int` or
 `float` subclass that reads otherwise) raises `HarnessError` coded
 `inconsistent_host_value` before anything is recorded, run or announced; the

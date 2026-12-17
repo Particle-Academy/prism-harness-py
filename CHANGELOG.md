@@ -46,10 +46,15 @@
 - **BREAKING CHANGE:** what a host hands the harness is copied once, where it
   enters, to the plain JSON data a store keeps, and every check and the write
   use only that copy. A row passed to `thread().record` must be JSON data
-  (tuples are taken as lists); anything else raises `TypeError` and nothing
-  is written. `record_approval` takes `approved` as a `bool` and `reason` as
-  a string or None, and raises `TypeError` otherwise. A model client's tool
-  call arguments that are not JSON data are stored as unusable.
+  (tuples are taken as lists); a value strict JSON cannot store (an object,
+  a set, bytes, a cycle, NaN or Infinity) raises `HarnessError` coded
+  `unserialisable_value`, which is also a `TypeError`, with "A value in this
+  message cannot be stored as JSON, so the message was not recorded.", and
+  nothing is written. The same holds for a model client's tool-call fields
+  and `record_approval`'s `approval_id` and `reason`. `record_approval` takes
+  `approved` as a `bool` and `reason` as a string or None, and raises
+  `TypeError` otherwise. A model client's tool call arguments that strict
+  JSON cannot store (NaN and Infinity included) are stored as unusable.
 
 - **BREAKING CHANGE:** `HarnessError` coded `inconsistent_host_value`. A tool
   call, approval request, tool result or decision a host passes (in a row, from

@@ -36,6 +36,7 @@ from prism_harness.plain import (
     TOOL_RESULT,
     agrees,
     checked_form,
+    entry_form,
     stored_form,
 )
 from prism_harness.plans import budget as plan_budget
@@ -2721,13 +2722,9 @@ def _plain_response(response: LlmResponse) -> LlmResponse:
         else:
             if not agrees(call.arguments, arguments):
                 raise HarnessError.inconsistent_host_value(TOOL_CALL)
-        try:
-            summary = stored_form(call.reasoning_summary)
-        except (TypeError, ValueError, RecursionError):
-            summary = None
-        else:
-            if not agrees(call.reasoning_summary, summary):
-                raise HarnessError.inconsistent_host_value(TOOL_CALL)
+        summary = entry_form(call.reasoning_summary)
+        if not agrees(call.reasoning_summary, summary):
+            raise HarnessError.inconsistent_host_value(TOOL_CALL)
         calls.append(
             replace(
                 call,
@@ -2759,7 +2756,10 @@ def _plain_text(value: Any) -> Any:
     """A string read once as a plain ``str`` (one whose reads disagree with
     it refused, ``inconsistent_host_value``); any other value as given (the
     readers already refuse what is not a string)."""
-    return checked_form(value, TOOL_CALL) if isinstance(value, str) else value
+    if isinstance(value, str):
+        return checked_form(value, TOOL_CALL)
+    entry_form(value)  # refused when strict JSON cannot store it
+    return value
 
 
 #: A tool's result that JSON cannot hold: the call fails, nothing of it kept.
