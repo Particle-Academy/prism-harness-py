@@ -4,8 +4,8 @@ it (the PHP reference's review R1 fix).
 
 - Undoing a failed child start keeps a mode another worker set after the
   start: the undo checks the slot is still its own inside the write.
-- A start's provisional mode keeps, as its prior, the mode stored at the
-  start's write.
+- A start's provisional mode is written from the state stored at the
+  start's write: a mode another worker sets meanwhile is never lost.
 
 The other worker's write is forced between the start's (or undo's) read of
 the session state and its write, through a hook on the state store.
@@ -75,5 +75,9 @@ def test_a_provisional_mode_takes_its_prior_from_the_state_it_changes() -> None:
     _start(first, "run-1")
     assert fired, "the interleaving never fired"
     state = open_session().state()
-    assert state.get(_MODE_PROVISIONAL) == "run-1"
-    assert state.get(_MODE_PRIOR) == "chat"
+    # The other worker's mode is never lost: under the state lock it lands
+    # after the start's provisional write (a host's mode write confirms, so
+    # the provisional marks go with it); from a stale read the start would
+    # have written its mode, and a prior, over it.
+    assert state.get("mode") == "chat"
+    assert _MODE_PROVISIONAL not in state and _MODE_PRIOR not in state
