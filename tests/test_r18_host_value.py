@@ -367,7 +367,7 @@ def test_a_handler_return_that_disagrees_fails_the_call_and_is_never_stored(valu
         if row.get("type") == "tool_result"
         for entry in row["tool_results"]
     ]
-    assert outcomes == ["The tool failed: " + _message("tool result")]
+    assert outcomes == [_message("tool result")]
     assert "SECRET-STORED" not in json.dumps(rows)
     assert "DIFFERENT" not in json.dumps(rows)
 
@@ -548,6 +548,6 @@ def test_a_handler_return_that_cannot_be_serialised_fails_the_call(value: Any) -
         for entry in row["tool_results"]
     ]
     assert outcomes == [
-        "The tool failed: The tool's result could not be serialised, so it was not recorded."
+        "The tool's result could not be serialised, so it was not recorded."
     ]
     assert "SECRET-STORED" not in json.dumps(rows)
