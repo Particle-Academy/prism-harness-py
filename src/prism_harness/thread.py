@@ -17,9 +17,11 @@ from prism_harness.thread_rows import (
     COPIED_ROW,
     HARNESS,
     REPLACED_STEP,
+    UNSUPPLIED_AT_PARK,
     as_ran,
     bound_step,
     is_only_a_copy,
+    paired_requests,
     superseding_denials,
     without_copied_calls,
 )
@@ -161,6 +163,40 @@ class ThreadMessage:
     written_by_harness: bool = False
 
 
+def _parks(row: Mapping[str, Any]) -> bool:
+    """Whether ``row`` is a step that asks a person about a call."""
+    requests = row.get("tool_approval_requests")
+    return (
+        row.get("type") == "assistant"
+        and isinstance(requests, list)
+        and len(requests) > 0
+        and isinstance(row.get("tool_calls"), list)
+    )
+
+
+def _with_offer(row: dict[str, Any], offered: frozenset[str] | None) -> dict[str, Any]:
+    """``row`` as stored: a step that parks carries the calls whose tool
+    ``offered`` does not hold (refused ``offer_probe_required`` when there is
+    no offer to ask); any other row carries no such key."""
+    if not _parks(row):
+        if UNSUPPLIED_AT_PARK in row:
+            return {key: value for key, value in row.items() if key != UNSUPPLIED_AT_PARK}
+        return row
+    if offered is None:
+        raise HarnessError.offer_probe_required()
+    asked: dict[int, str] = {
+        index: request["approval_id"]
+        for request, index in paired_requests(row)
+        if index is not None and isinstance(request.get("approval_id"), str)
+    }
+    unsupplied = [
+        {"tool_call_id": call.get("id"), "approval_id": asked.get(index)}
+        for index, call in enumerate(row["tool_calls"])
+        if isinstance(call, dict) and call.get("name") not in offered
+    ]
+    return {**row, UNSUPPLIED_AT_PARK: unsupplied}
+
+
 class Thread:
     """DURABLE by construction: it lives in the durable slot, so it is the one
     thing here a flushed cache cannot take away. The PHP reference keeps it as
@@ -174,9 +210,18 @@ class Thread:
     not a retry afterwards.
     """
 
-    def __init__(self, store: SessionStore, key: str) -> None:
+    def __init__(
+        self,
+        store: SessionStore,
+        key: str,
+        offer_probe: Callable[[], frozenset[str]] | None = None,
+    ) -> None:
         self._store = store
         self._key = key
+        # What the session's offer holds now (G-387 round 18, G-493): asked
+        # by a write that parks a step. Set by the session that hands the
+        # thread out, when a runtime serves it.
+        self._offer_probe = offer_probe
 
     @property
     def key(self) -> str:
@@ -278,6 +323,14 @@ class Thread:
     ) -> list[ThreadMessage]:
         if not messages and guard is None:
             return []
+        # The session's offer, read BEFORE the write's lock, for a write that
+        # may park a step (G-493): what is stored with the step below.
+        offered = (
+            self._offer_probe()
+            if self._offer_probe is not None
+            and (guard is not None or any(_parks(row) for row in messages))
+            else None
+        )
 
         def append() -> list[ThreadMessage]:
             stored = self._store.get(self._key) or {}
@@ -300,7 +353,7 @@ class Thread:
             # given.
             # And each call stored as what ran, in the row and its tool-call
             # items (thr-0056, G-494): normalised here, at write time.
-            batch_in = [bound_step(as_ran(row)) for row in given]
+            batch_in = [_with_offer(bound_step(as_ran(row)), offered) for row in given]
             if not batch_in:
                 return []
             as_read = [_flagged(row, inside is not None) for row in _indexed(batch_in, positions)]

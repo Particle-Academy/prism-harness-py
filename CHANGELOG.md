@@ -35,6 +35,13 @@
   call, and is warned about once (`RuntimeWarning`). See "Custom session
   stores" in the README.
 
+- **BREAKING CHANGE:** recording a step that asks for approval now requires
+  the runtime that serves the session, to record which of the step's calls no
+  source supplies. A host that records approval steps on a harness without a
+  runtime gets `HarnessError` coded `offer_probe_required`, and nothing is
+  written. Register the runtime with `PrismHarness(runtime=runtime)`. A
+  session the runtime has served carries it too.
+
 - `placed_rows()`: the thread as a reader takes it. It is `placed_view()`
   except that a call of the step at the end of the thread that has no result
   is left open; every request still answers it.
@@ -117,12 +124,30 @@
   No raw argument text is kept. Items are matched to calls by type and id
   only: any other item, a free-text custom tool input or an empty object
   elsewhere in the content included, is stored and sent exactly as it came.
-- A call the runtime parked for approval while nothing supplied its tool
-  never runs, even when a person approves it and the tool is supplied later:
+- `additional_content` beyond `output_items`, `content_blocks` and
+  `tool_calls` is persisted exactly as supplied. Do not put raw provider
+  responses there; they can carry the unvalidated text of refused tool calls.
+  An item of those three lists that names a malformed call is sealed whatever
+  its type, in every field that can carry arguments.
+- A provider field that carries arguments as text is stored as the
+  reference core writes it: no spaces, `/` and non-ASCII escaped, and
+  numbers in PHP's form.
+- A stored call is judged a copy by what it runs with: a host `{}` copy of a
+  call an earlier version stored with the text `"0"` or `"null"` is a copy.
+- A call parked for approval, by the runtime or a host, while nothing
+  supplied its tool never runs, even when a person approves it and the tool
+  is supplied later:
   the resume answers it "Tool call was not run because its tool is not
   offered" (it read "Not run: <tool> is not available to this run."). A new
-  message still supersedes it. A step with no stored offer (an older
-  worker's, or a host's) is judged by what is supplied at the resume.
+  message still supersedes it. A step stored by an earlier version, without
+  that record, is judged by what is supplied at the resume.
+- Behaviour change: a call in a parked step whose tool the mode does not list
+  at all, and that needed no approval, is now answered "Tool call was not run
+  because its tool is not offered" when the step resumes. It read "Tool call
+  was interrupted, it may have run" before. This matches the reference
+  implementation.
+- The DEL character (U+007F) in canonical argument text is left raw, as the
+  reference core writes it.
 
 - Each step's results are replayed directly after it, oldest first, past any
   user, assistant text, system or other row written while its calls ran (a

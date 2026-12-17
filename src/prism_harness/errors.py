@@ -27,6 +27,7 @@ class ErrorCode(str, Enum):
     #: Another run on the session is still live: it holds an unexpired run
     #: lease (G-387 round 18, A10). Nothing was written.
     RUN_LIVE = "run_live"
+    OFFER_PROBE_REQUIRED = "offer_probe_required"
     #: A store that reports itself volatile was configured for durable state.
     UNSAFE_STATE_CONFIGURATION = "unsafe_state_configuration"
     #: A store slot names a driver nothing is registered under.
@@ -143,6 +144,19 @@ class HarnessError(Exception):
         return cls(
             ErrorCode.SESSION_LOCK_LOST,
             "session_lock_lost: the harness run no longer owns the session lock.",
+        )
+
+    @classmethod
+    def offer_probe_required(cls) -> HarnessError:
+        """A write that parks a step (asks a person about a call) with no
+        runtime to say which of its tools are supplied: refused, having
+        written nothing (G-387 round 18). A step parked without that record
+        could never be judged, so it is never parked."""
+        return cls(
+            ErrorCode.OFFER_PROBE_REQUIRED,
+            "offer_probe_required: recording a step that asks for approval needs the "
+            "runtime that serves the session, to record which of its tools are supplied. "
+            "Register it: PrismHarness(runtime=runtime).",
         )
 
     @classmethod

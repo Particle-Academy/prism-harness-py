@@ -398,6 +398,17 @@ carries it:
 Other items are matched to nothing and reach the client exactly as they were
 returned, a free-text custom tool input included.
 
+An item in those lists that names a malformed call by `id` or `call_id` is
+sealed whatever its `type` says. Every field of it that can carry arguments
+(`arguments`, `input`, `partial_json`, `function.arguments`) becomes the
+marker.
+
+`additional_content` beyond `output_items`, `content_blocks` and `tool_calls`
+is persisted exactly as supplied. Do not put raw provider responses there;
+they can carry the unvalidated text of refused tool calls. Your model client
+builds the runtime's rows, so this applies to what it returns in
+`LlmResponse.additional_content`, as well as to what a host records.
+
 A step at the end of the thread whose call has no result yet is answered in
 the request: "Tool call was interrupted, it may have run" on a resume, the
 replaced result once a new message has replaced the step. `placed_rows()`, the
@@ -567,6 +578,18 @@ never runs, whatever a person decides about it. The same holds for a call
 the runtime parked while nothing supplied its tool, even if the tool is
 supplied by the time of the resume. An approval binds to the tool that was
 offered when its step parked.
+
+Whoever records a step that asks for approval, the runtime or a host through
+`thread().record`, the harness records with that write which of the step's
+calls no source supplies. It keys them by call id and approval id, and
+replaces any value the writer passed.
+
+**To do that it needs the runtime.** Register it on the harness with
+`PrismHarness(runtime=runtime)`. A session the runtime has served also has it.
+
+A step that asks for approval and is recorded with neither is refused with
+`HarnessError` coded `offer_probe_required`, and nothing is written. A step
+stored before this rule existed is judged by what is supplied at the resume.
 In what the model is sent, every call of a step that is no longer waiting on
 a person has a result: the one recorded, or (none recorded) "Tool call was
 interrupted, it may have run", so no provider request carries a tool call

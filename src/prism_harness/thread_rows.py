@@ -664,6 +664,83 @@ def _identities(item: Mapping[str, Any]) -> list[str]:
     ]
 
 
+#: The key on a parked step's row listing the calls whose tool no source
+#: supplied when the step parked (G-387 round 18, G-493): ``{"tool_call_id",
+#: "approval_id"}`` entries, keyed by identity and never by position, so a
+#: copy dropped from the step's reading never shifts one onto another call.
+#: Written only by the harness, with the park row; a host's value is replaced.
+UNSUPPLIED_AT_PARK = "harness_unsupplied"
+
+#: What :func:`unsupplied_at_park` reads a flag that is not a list of entries
+#: as: every call unsupplied (fail closed).
+EVERY_CALL_UNSUPPLIED = "every_call"
+
+
+def unsupplied_at_park(
+    rows: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, str | None]] | str | None:
+    """The calls of the paused step whose tool no source supplied when it
+    parked, as ``(call id, approval id or None)``: None for a step stored
+    without the record (an earlier build: judged by the offer at the resume),
+    :data:`EVERY_CALL_UNSUPPLIED` for a record that cannot be read."""
+    view = thread_view(rows)
+    at = requested_step(view)
+    if at is None:
+        return None
+    requests = view[at].get("tool_approval_requests", [])
+    if not requests:
+        return None
+    ids = {request.get("approval_id") for request in requests if isinstance(request, dict)}
+    stored = next(
+        (
+            candidate
+            for candidate in reversed(rows)
+            if candidate.get("type") == "assistant"
+            and isinstance(candidate.get("tool_approval_requests"), list)
+            and len(candidate["tool_approval_requests"]) == len(requests)
+            and all(
+                isinstance(request, dict) and request.get("approval_id") in ids
+                for request in candidate["tool_approval_requests"]
+            )
+        ),
+        None,
+    )
+    if stored is None or UNSUPPLIED_AT_PARK not in stored:
+        return None
+    flag = stored[UNSUPPLIED_AT_PARK]
+    if not isinstance(flag, list):
+        return EVERY_CALL_UNSUPPLIED
+    # As the PHP reference reads it (``UnsuppliedAtPark::named``): an entry
+    # must name a call of the step as read, and its approval, when not null,
+    # must be one asked for that call; any entry that does not fails closed.
+    calls = {
+        call.get("id")
+        for call in view[at].get("tool_calls", [])
+        if isinstance(call, dict) and isinstance(call.get("id"), str)
+    }
+    asked: dict[str, set[str]] = {}
+    for request in requests:
+        if (
+            isinstance(request, dict)
+            and isinstance(request.get("approval_id"), str)
+            and isinstance(request.get("tool_call_id"), str)
+        ):
+            asked.setdefault(request["approval_id"], set()).add(request["tool_call_id"])
+    entries: list[tuple[str, str | None]] = []
+    for entry in flag:
+        if not isinstance(entry, dict) or "approval_id" not in entry:
+            return EVERY_CALL_UNSUPPLIED
+        call, approval = entry.get("tool_call_id"), entry["approval_id"]
+        if not isinstance(call, str) or call not in calls:
+            return EVERY_CALL_UNSUPPLIED
+        if approval is not None and (
+            not isinstance(approval, str) or call not in asked.get(approval, set())
+        ):
+            return EVERY_CALL_UNSUPPLIED
+        entries.append((call, approval))
+    return entries
+
+
 def is_only_a_copy(rows: Sequence[Mapping[str, Any]], row: Mapping[str, Any]) -> bool:
     """Whether ``row``, stored now after ``rows`` (both as read), would be read
     as NO row: a host assistant row whose every call is a copy

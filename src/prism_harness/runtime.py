@@ -48,6 +48,7 @@ from prism_harness.subagents import (
 from prism_harness.thread import Thread, ThreadMessage, _record_in_run
 from prism_harness.thread_rows import (
     ARGUMENTS_AS_SENT,
+    EVERY_CALL_UNSUPPLIED,
     INTERRUPTED_RESULT,
     NOT_STARTED_RESULT,
     NOT_THE_APPROVED_CALL,
@@ -89,6 +90,7 @@ from prism_harness.thread_rows import (
     thread_view,
     tool_result_entry,
     tool_result_row,
+    unsupplied_at_park,
     unusable_stored_calls,
 )
 from prism_harness.tool_arguments import usable_arguments
@@ -682,8 +684,27 @@ class AgentRuntime:
         # is written: another run on the session still live refuses it
         # ``run_live``, and every row this turn writes as its own is fenced by
         # it (G-414).
+        # The session this runtime serves asks it which tools a step it parks
+        # is supplied (G-387 round 18, G-493).
+        session._served_by(self)
         with outside_any_start(), session.run_lease(self.lock_ttl(session), prompt != ""):
             return self._run_turn(session, prompt, tool_names, context, additional_content, schema)
+
+    def offers_now(self, session: Session) -> frozenset[str]:
+        """The names of the tools ``session``'s offer holds now, as a turn
+        would offer them (the mode's list as sources supply it and the
+        authorizer allows it, and the harness's own plan tools): what a write
+        that parks a step records against (G-387 round 18, G-493). An offer
+        that cannot be resolved holds nothing (fail closed).
+
+        Internal: asked by the thread the session hands out."""
+        try:
+            mode = self._modes.for_agent(session.agent).resolve(session.mode())
+            offered = self._offer(session, mode)[0]
+            offered, _ = self._with_plan_tools(session, mode, offered, None)
+        except HarnessError:
+            return frozenset()
+        return frozenset(tool.name for tool in offered)
 
     def _run_turn(
         self,
@@ -993,8 +1014,19 @@ class AgentRuntime:
             # call whose tool it did not hold never runs, even once supplied.
             # A step with no stored offer is judged by what is supplied now.
             at_park = frozenset(scope[0]) if scope is not None and not scope[1] else None
+            # And whoever parked the step (a host too): the calls the park
+            # write recorded unsupplied, by call id and approval id.
+            parked = unsupplied_at_park(stored)
 
-            def unsupplied(name: str) -> bool:
+            def unsupplied(name: str, call_id: str | None, approval_id: str | None) -> bool:
+                if parked == EVERY_CALL_UNSUPPLIED:
+                    return True
+                # Every call under a named id: a repeated id names them all
+                # (the entries were checked against the step as read).
+                if isinstance(parked, list) and any(
+                    call_id == entry_call for entry_call, _ in parked
+                ):
+                    return True
                 if at_park is not None and name not in at_park:
                     return True
                 return (
@@ -2077,7 +2109,7 @@ class AgentRuntime:
         called: list[str],
         legacy_diagnostic_emitted: bool,
         history: list[dict[str, Any]] | None = None,
-        unsupplied: Callable[[str], bool] | None = None,
+        unsupplied: Unsupplied | None = None,
     ) -> list[HarnessTool]:
         """Act on the decisions recorded for the last turn that stopped for a person.
 
@@ -2189,7 +2221,7 @@ class AgentRuntime:
                     # call, so none of the step's gated calls runs (G-392).
                     self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
                     resolved.append((index, tool_result_entry(call, REPEATED_CALL_ID)))
-                elif unsupplied is not None and unsupplied(call.name):
+                elif unsupplied is not None and unsupplied(call.name, call.id, approval_id):
                     # Listed by the mode, supplied by nothing (G-472 E2): its
                     # one outcome, whatever was decided; it never runs.
                     self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
@@ -2629,12 +2661,16 @@ def _at_position(
 #: text): it could never have run, and it never will.
 NOT_OFFERED_RESULT = "Tool call was not run because its tool is not offered"
 
+#: Whether a paused call (its tool's name, its id, its approval id) is NOT
+#: OFFERED: its tool unsupplied when its step parked, or now (G-472 E2, G-493).
+Unsupplied = Callable[[str, "str | None", "str | None"], bool]
+
 
 def _never_started(
     rows: Sequence[Mapping[str, Any]],
     at: int,
     answering: Collection[int],
-    unsupplied: Callable[[str], bool] | None,
+    unsupplied: Unsupplied | None,
 ) -> list[dict[str, Any]]:
     """The one outcome of each call of the step at ``at`` that no request
     asks about (it needed nobody) and that has neither a started row nor an
@@ -2665,7 +2701,12 @@ def _never_started(
                 result_id=call.get("result_id") if isinstance(call.get("result_id"), str) else None,
             ),
             NOT_OFFERED_RESULT
-            if unsupplied is not None and unsupplied(str(call.get("name") or ""))
+            if unsupplied is not None
+            and unsupplied(
+                str(call.get("name") or ""),
+                call.get("id") if isinstance(call.get("id"), str) else None,
+                None,
+            )
             else INTERRUPTED_RESULT,
         )
         for index, call in enumerate(calls)

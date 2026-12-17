@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 from prism_harness.address import ParticipantRef, SessionAddress
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
@@ -102,6 +102,13 @@ class Participant:
     id: str | int
 
 
+class OfferSource(Protocol):
+    """What a parking write asks (G-387 round 18, G-493): the names of the
+    tools ``session``'s offer holds now. ``AgentRuntime`` is one."""
+
+    def offers_now(self, session: Session) -> frozenset[str]: ...
+
+
 class Session:
     """RESOLVED, NEVER HELD.
 
@@ -151,6 +158,10 @@ class Session:
             else durable
         )
         self._ttl_seconds = ttl_seconds
+        # Who says which tools this session's offer holds now (G-387 round
+        # 18, G-493): the runtime the harness was given, or the one serving
+        # the session. A write that parks a step asks it; with none, refused.
+        self._offer_source: OfferSource | None = None
         self._cached_state: dict[str, Any] | None = None
         self._resolution_only = False
         self._resolved_mode: str | None = None
@@ -289,7 +300,18 @@ class Session:
             if self._address_index is not None
             else self._durable
         )
-        return Thread(store, f"{self.key()}:thread")
+        source = self._offer_source
+        return Thread(
+            store,
+            f"{self.key()}:thread",
+            None if source is None else (lambda: source.offers_now(self)),
+        )
+
+    def _served_by(self, source: OfferSource) -> Session:
+        """Internal: the runtime serving this session, asked for its offer by
+        a write that parks a step (G-493)."""
+        self._offer_source = source
+        return self
 
     def find_thread(self) -> Thread | None:
         thread = self.thread()
