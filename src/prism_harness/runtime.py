@@ -1654,7 +1654,9 @@ class AgentRuntime:
                 )
 
             run.ledger.record_steps(1)
-            run.ledger.record_cost(response.cost_usd, run.agent)
+            # The same check as a late answer's: a cost that is not a finite
+            # number is charged as unmetered, never 0 and never a crash.
+            run.ledger.record_cost(_finite_cost(response), run.agent)
             text = response.text
             finish_reason = response.finish_reason
 
@@ -2721,8 +2723,9 @@ def _deadline_failure(error: BaseException, run_id: str) -> str | None:
 
 
 def _finite_cost(response: object) -> float | None:
-    """The cost a late answer reports, when it is a finite number; anything
-    else (NaN, infinite, not a number) is no cost at all: unmetered, never 0."""
+    """The cost an answer reports, on time or late, when it is a finite
+    number; anything else (NaN, infinite, past a float's range, not a number)
+    is no cost at all: unmetered, never 0."""
     try:
         cost = getattr(response, "cost_usd", None)
     except Exception:  # noqa: BLE001 - a getter that raises reports no cost

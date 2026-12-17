@@ -236,6 +236,10 @@ class RunLedger:
         spent nothing. Counted separately so :meth:`exhaustion` can say the cap
         is UNENFORCEABLE instead of quietly failing open.
         """
+        # Only a finite number is a cost: NaN would make every cap comparison
+        # false and inf would spend the cap at once, so both are unmetered.
+        if usd is not None and (type(usd) not in (int, float) or not _finite_number(usd)):
+            usd = None
         if usd is None:
             self._unmetered_runs += 1
             if agent is not None:
@@ -605,3 +609,11 @@ def _int_or_none(value: Any) -> int | None:
 
 def _float_or_none(value: Any) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _finite_number(value: float) -> bool:
+    """Whether ``value`` is a number a ledger can hold: finite, and within a float's range."""
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False

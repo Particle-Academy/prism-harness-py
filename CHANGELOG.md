@@ -26,6 +26,10 @@
   row as `deadline_failure`, never its message, and only on the row of the run
   that stopped. A `partial_text` that is a `str` subclass is not read, and a
   late answer's non-finite cost is charged as unmetered.
+- An answer's cost that is not a finite number (NaN, infinite, an int past a
+  float's range, a bool or a string) is charged as unmetered, on time as well as
+  late, so a cost cap fails closed on it rather than failing open or crashing
+  `send()`; the ledger itself refuses such a value.
 
 ### Changed
 

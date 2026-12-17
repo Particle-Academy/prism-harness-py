@@ -821,3 +821,33 @@ def test_a_late_answer_with_a_cost_past_a_floats_range_still_ends_the_run_on_tim
     run = session.run()
     assert run is not None and run.get("deadline_failure") == "late answer"
     assert assistant_rows(session) == []
+
+
+@pytest.mark.parametrize(
+    "cost",
+    [10**400, math.nan, math.inf, -math.inf, True, "0.1"],
+    ids=["past-float-range", "nan", "inf", "-inf", "bool", "str"],
+)
+def test_an_on_time_answer_whose_cost_is_not_a_finite_number_is_charged_as_unmetered(
+    cost: object,
+) -> None:
+    def answer(_request: LlmRequest) -> LlmResponse:
+        return LlmResponse(text="done", finish_reason="stop", cost_usd=cost)  # type: ignore[arg-type]
+
+    context = RunContext.root("on-time-cost", RunBudget(10, 1.0, None))
+    response = a_runtime(answer).send(a_session(), "go", context=context)
+
+    assert response.text == "done"
+    assert context.ledger.unmetered_runs == 1
+    assert context.ledger.cost_usd == 0.0
+    assert math.isfinite(context.ledger.cost_usd)
+
+
+def test_an_on_time_answer_with_a_finite_cost_is_charged_it() -> None:
+    context = RunContext.root("on-time-cost-ok", RunBudget(10, 1.0, None))
+    a_runtime(lambda _r: LlmResponse(text="done", finish_reason="stop", cost_usd=0.25)).send(
+        a_session(), "go", context=context
+    )
+
+    assert context.ledger.unmetered_runs == 0
+    assert context.ledger.cost_usd == 0.25
