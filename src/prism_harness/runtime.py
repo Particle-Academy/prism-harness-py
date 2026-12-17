@@ -913,7 +913,7 @@ class AgentRuntime:
                     or (parked_record is None and scope[1])
                     or (not scope[1] and park_record_contradicts(stored, scope[0]))
                 ):
-                    raise HarnessError.offer_probe_required()
+                    raise HarnessError.offer_unverifiable()
             # The run's step allowance (G-387), from facts the harness wrote
             # itself: what the parked run this turn resumes had used (its own
             # row's count, children included), a child's saved ceiling, the

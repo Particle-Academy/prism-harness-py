@@ -188,6 +188,17 @@ class HarnessError(Exception):
         )
 
     @classmethod
+    def offer_unverifiable(cls) -> HarnessError:
+        """A resume whose step cannot be judged by what it recorded when it
+        parked (no record it can verify): refused ``offer_probe_required``,
+        having written and run nothing. The reference's text."""
+        return cls(
+            ErrorCode.OFFER_PROBE_REQUIRED,
+            "This run may not resume (offer_probe_required): the step it resumes has no "
+            "offer record the harness can verify, so none of its calls may run.",
+        )
+
+    @classmethod
     def run_live(cls) -> HarnessError:
         """A turn that would act on a session while another run on it is
         still live (its run lease unexpired) is refused, having written
