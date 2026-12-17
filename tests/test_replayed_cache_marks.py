@@ -537,3 +537,160 @@ def test_case_variants_stripped_on_write_and_on_read_lookalikes_and_input_kept()
     assert json.dumps(session.thread().messages()[1].message["additional_content"]) == json.dumps(
         CASE_EXPECTED
     )
+
+
+# provider_tool_calls keeps each server tool's use and its result as an entry
+# whose ``data`` is the raw block. The entry's own mark goes, and its ``data``
+# block is read as any replayed block: a use keeps its input, a result loses
+# every mark at any depth, its content an object or a list.
+CALL_INPUT = {"cache_control": "kept", "url": "https://example.invalid/a"}
+
+
+def calls_content() -> dict[str, Any]:
+    return {
+        "provider_tool_calls": [
+            {
+                "id": "srv_1",
+                "type": "server_tool_use",
+                "status": "in_progress",
+                "data": {
+                    "type": "server_tool_use",
+                    "id": "srv_1",
+                    "name": "web_fetch",
+                    "input": dict(CALL_INPUT),
+                    "cache_control": MARK,
+                },
+                "cache_control": MARK,
+            },
+            {
+                "id": "srv_1",
+                "type": "web_fetch_tool_result",
+                "status": "result_received",
+                "data": {
+                    "type": "web_fetch_tool_result",
+                    "tool_use_id": "srv_1",
+                    "cache_control": MARK,
+                    "content": {
+                        "type": "web_fetch_result",
+                        "url": "https://example.invalid/a",
+                        "Cache_Control": MARK,
+                        "content": {
+                            "type": "document",
+                            "source": {
+                                "type": "text",
+                                "media_type": "text/plain",
+                                "data": "Fetched.",
+                            },
+                            "cache_control": MARK,
+                        },
+                    },
+                },
+                "CACHE_CONTROL": MARK,
+            },
+        ]
+    }
+
+
+def calls_step() -> dict[str, Any]:
+    return {
+        "type": "assistant",
+        "content": "Read it.",
+        "tool_calls": [],
+        "tool_approval_requests": [],
+        "additional_content": calls_content(),
+    }
+
+
+CALLS_EXPECTED: dict[str, Any] = {
+    "provider_tool_calls": [
+        {
+            "id": "srv_1",
+            "type": "server_tool_use",
+            "status": "in_progress",
+            "data": {
+                "type": "server_tool_use",
+                "id": "srv_1",
+                "name": "web_fetch",
+                "input": CALL_INPUT,
+            },
+        },
+        {
+            "id": "srv_1",
+            "type": "web_fetch_tool_result",
+            "status": "result_received",
+            "data": {
+                "type": "web_fetch_tool_result",
+                "tool_use_id": "srv_1",
+                "content": {
+                    "type": "web_fetch_result",
+                    "url": "https://example.invalid/a",
+                    "content": {
+                        "type": "document",
+                        "source": {"type": "text", "media_type": "text/plain", "data": "Fetched."},
+                    },
+                },
+            },
+        },
+    ]
+}
+
+
+def test_provider_tool_calls_stripped_on_write_and_on_read_the_call_input_kept() -> None:
+    rig = Rig(lambda _call: LlmResponse(text="Done.", finish_reason="stop"))
+    session = rig.session()
+    session.thread().record([{"type": "user", "content": "Hi"}, calls_step()])
+    raw = rig.durable.get(session.thread().key)
+    assert raw is not None
+    assert json.dumps(raw["messages"][1]["message"]["additional_content"]) == json.dumps(
+        CALLS_EXPECTED
+    )
+
+    rig.durable.put(
+        session.thread().key,
+        {
+            "messages": [
+                {
+                    "position": 1,
+                    "message": {"type": "user", "content": "Hi"},
+                    "run_id": None,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "position": 2,
+                    "message": calls_step(),
+                    "run_id": None,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                },
+            ]
+        },
+    )
+    assert json.dumps(session.thread().messages()[1].message["additional_content"]) == json.dumps(
+        CALLS_EXPECTED
+    )
+    row = next(row for row in session.thread().rows() if row.get("type") == "assistant")
+    assert json.dumps(row["additional_content"]) == json.dumps(CALLS_EXPECTED)
+
+
+def test_provider_tool_calls_a_marked_web_fetch_answer_reaches_no_later_request_and_is_not_stored() -> (
+    None
+):
+    def reply(call: int) -> LlmResponse:
+        if call == 1:
+            return LlmResponse(
+                text="Read it.", finish_reason="stop", additional_content=calls_content()
+            )
+        return LlmResponse(text="ok", finish_reason="stop")
+
+    rig = Rig(reply)
+    session = rig.session()
+    rig.runtime.send(session, "What does it say?")
+    rig.runtime.send(session, "Thanks")
+
+    replay = json.dumps(rig.requests[1].messages)
+    assert "Fetched." in replay
+    assert '"cache_control": "kept"' in replay
+    assert marks(rig.requests[1].messages) == 1
+    assert "ephemeral" not in replay
+    stored = rig.durable.get(session.thread().key)
+    assert marks(stored) == 1
+    assert "ephemeral" not in json.dumps(stored)
