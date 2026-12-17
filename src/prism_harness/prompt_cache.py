@@ -385,46 +385,72 @@ def context_index(layout: Mapping[str, Any], messages: Sequence[Mapping[str, Any
     return None
 
 
-#: The stored provider lists a row replays to the provider (Anthropic's
-#: content and thinking blocks, and the provider-tool results inside them).
-_REPLAYED_PROVIDER_LISTS = ("content_blocks", "thinking_blocks")
+#: The stored provider lists a row replays to the provider: Anthropic's
+#: content and thinking blocks, and provider-tool results.
+_REPLAYED_PROVIDER_LISTS = ("content_blocks", "thinking_blocks", "provider_tool_results")
 
 
 def without_replayed_cache_marks(message: dict[str, Any]) -> dict[str, Any]:
-    """A stored row without any ``cache_control`` in the provider content it
-    replays. A provider's own answer never needs a mark, and one kept there is
-    sent back on every later request: a mark nobody placed, counted by no
+    """A stored row without the STRUCTURAL cache marks of the provider content
+    it replays. A provider's own answer never needs a mark, and one kept there
+    is sent back on every later request: a mark nobody placed, counted by no
     reader, that can take a request past the provider's limit or put a
     sensitive mode's conversation before a cache mark. Applied when a row is
     written and whenever one is read, so rows stored earlier are cleaned too.
-    The row is returned as it is when there is nothing to remove."""
+
+    Only marks are removed: a block's own ``cache_control``, and that of each
+    block inside a provider-tool result's ``content``. Nothing inside a
+    block's other fields is touched: a tool call's ``input`` is what the model
+    sent and what ran, and an argument named ``cache_control`` there is kept
+    byte for byte, as is every other field (a thinking ``signature``
+    included). The row is returned as it is when there is nothing to remove."""
     content = message.get("additional_content")
     if not isinstance(content, dict):
         return message
     changed: dict[str, Any] | None = None
     for name in _REPLAYED_PROVIDER_LISTS:
         value = content.get(name)
-        if not isinstance(value, list) or not _has_cache_mark(value):
+        if not isinstance(value, list) or not any(_marked_block(block) for block in value):
             continue
         if changed is None:
             changed = dict(content)
-        changed[name] = _without_cache_marks(value)
+        changed[name] = [_unmarked_block(block) for block in value]
     return message if changed is None else {**message, "additional_content": changed}
 
 
-def _has_cache_mark(value: Any) -> bool:
-    if isinstance(value, list):
-        return any(_has_cache_mark(item) for item in value)
-    if isinstance(value, dict):
-        return "cache_control" in value or any(_has_cache_mark(item) for item in value.values())
-    return False
+def _is_tool_result_block(block: dict[str, Any]) -> bool:
+    """A provider-tool result block: its ``content`` holds blocks of their own."""
+    kind = block.get("type")
+    return isinstance(kind, str) and kind.endswith("_tool_result")
 
 
-def _without_cache_marks(value: Any) -> Any:
-    if isinstance(value, list):
-        return [_without_cache_marks(item) for item in value]
-    if isinstance(value, dict):
-        return {
-            key: _without_cache_marks(item) for key, item in value.items() if key != "cache_control"
-        }
-    return value
+def _marked_block(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    if "cache_control" in value:
+        return True
+    inner = value.get("content")
+    return (
+        _is_tool_result_block(value)
+        and isinstance(inner, list)
+        and any(isinstance(block, dict) and "cache_control" in block for block in inner)
+    )
+
+
+def _without_own_mark(block: dict[str, Any]) -> dict[str, Any]:
+    if "cache_control" not in block:
+        return block
+    return {key: value for key, value in block.items() if key != "cache_control"}
+
+
+def _unmarked_block(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return value
+    block = _without_own_mark(value)
+    inner = block.get("content")
+    if not _is_tool_result_block(block) or not isinstance(inner, list):
+        return block
+    return {
+        **block,
+        "content": [_without_own_mark(item) if isinstance(item, dict) else item for item in inner],
+    }
