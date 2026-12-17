@@ -574,7 +574,9 @@ never "not run". The one exception is a call to a tool the mode lists (by
 name or under "*") that no source supplies or the authorizer refuses, which
 could never have run: a resume
 answers it "Tool call was not run because its tool is not offered", and it
-never runs, whatever a person decides about it. The same holds for a call
+never runs, whatever a person decides about it. Such a name never refuses a
+turn: the turn is offered the tools that are supplied (inside an agent
+namespace, a name the namespace does not register is still refused). The same holds for a call
 the runtime parked while nothing supplied its tool, even if the tool is
 supplied by the time of the resume. An approval binds to the tool that was
 offered when its step parked.

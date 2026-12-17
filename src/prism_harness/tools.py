@@ -197,7 +197,11 @@ class ToolRegistry:
         return sorted({*self._tools, *self._factories})
 
     def resolve(
-        self, names: Sequence[str], session: Session | None = None
+        self,
+        names: Sequence[str],
+        session: Session | None = None,
+        *,
+        supplied_only: bool = False,
     ) -> dict[str, HarnessTool]:
         """Resolve the named tools for a session.
 
@@ -206,15 +210,30 @@ class ToolRegistry:
         a tool it cannot get is a misconfiguration, and dropping it quietly
         would leave a run wondering why the model never called it.
         """
-        return {name: entry.tool for name, entry in self.resolve_detailed(names, session).items()}
+        return {
+            name: entry.tool
+            for name, entry in self.resolve_detailed(
+                names, session, supplied_only=supplied_only
+            ).items()
+        }
 
     def resolve_detailed(
-        self, names: Sequence[str], session: Session | None = None
+        self,
+        names: Sequence[str],
+        session: Session | None = None,
+        *,
+        supplied_only: bool = False,
     ) -> dict[str, ResolvedTool]:
+        """``supplied_only``: the runtime's OFFER, as the reference resolves
+        it. A name no source supplies is left out rather than refused, so a
+        mode naming such a tool offers the rest; inside an agent namespace a
+        name the namespace does not register is still refused."""
         if session is not None and session.agent != self._agent:
             if self._agent is not None:
                 raise ValueError("Harness registry/session agent mismatch.")
-            return self.for_agent(session.agent).resolve_detailed(names, session)
+            return self.for_agent(session.agent).resolve_detailed(
+                names, session, supplied_only=supplied_only
+            )
         provided: dict[str, HarnessTool] = {}
         metadata = self._metadata.copy()
 
@@ -244,6 +263,8 @@ class ToolRegistry:
             factory = self._factories.get(name)
 
             if factory is None:
+                if supplied_only and self._agent is None:
+                    continue
                 raise HarnessError.tool_not_available(name, available)
 
             if session is None:

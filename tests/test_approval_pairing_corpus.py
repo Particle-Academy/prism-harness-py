@@ -210,12 +210,8 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
 
         events.listen(in_window)
 
-    # Python refuses a turn whose mode NAMES a tool no source supplies
-    # (tool_not_available, where the reference offers the rest), so for the
-    # G-493 rows the text-only parking send is not made: what they pin is the
-    # host's step that follows, and its outcome.
-    parked = None if unsupplied else runtime.send(session, "go")
-    pending: list[Any] = [] if parked is None else list(parked.pending_approvals)
+    parked = runtime.send(session, "go")
+    pending: list[Any] = list(parked.pending_approvals)
     # 0.9.0 (G-493): a host records the step through the session's thread,
     # one approval request per call (``apr_<call id>``). apr-0035: first an
     # answered call to ``free`` (f1, no arguments), and the step carries an

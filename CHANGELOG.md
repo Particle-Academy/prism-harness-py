@@ -77,6 +77,11 @@
 
 ### Changed
 
+- A mode, or a send's own tool list, that names a tool no source supplies
+  now offers the tools that are supplied, as the reference does. It raised
+  `HarnessError` coded `tool_not_available` before. Inside an agent
+  namespace, a name the namespace does not register is still refused.
+  `ToolRegistry.resolve` itself still refuses such a name.
 - A tool call whose arguments cannot be used is stored, and reaches the model
   client, as the marker `"]"` (`UNUSABLE_ARGUMENTS_RECORD`) with
   `arguments_malformed: true`, instead of as `{}`. The model's text is never
