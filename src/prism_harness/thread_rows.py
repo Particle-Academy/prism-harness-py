@@ -481,8 +481,14 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
     carries it: the canonical JSON text (:func:`arguments_as_json`) where it
     held a string, the object otherwise, the marker for a marked call; a
     field of an item naming no call is sealed from its own value the same
-    way. Every other item and value, a free-text custom tool input or an
-    unrelated ``{}`` included, is kept exactly. Any other row unchanged."""
+    way. Every argument-carrying field of a tool-call item is sealed
+    (``arguments``, ``input``, ``partial_json``, ``function.arguments``),
+    not only the ones its type is read from. Identity beats the type label
+    for a malformed call: any item of those lists whose ``id`` or
+    ``call_id`` names such a call, whatever its type, has every such field
+    sealed to the marker. Every other item and value, a free-text custom tool
+    input naming no call or an unrelated ``{}`` included, is kept exactly.
+    Any other row unchanged."""
     if row.get("type") != "assistant":
         return row
     listed = row.get("tool_calls")
@@ -495,6 +501,9 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
     # Each call item's fields, the call each belongs to, and whether a field
     # the call is read from carries arguments that cannot be used.
     slots: list[tuple[str, int, tuple[str, ...], int | None, Any]] = []
+    # Every other item of the lists: sealed only if it names a call that
+    # turns out malformed (identity beats the type label, round 18).
+    others: list[tuple[str, int, dict[str, Any]]] = []
     refused: set[int] = set()
     claimed: set[int] = set()
     for name in _ITEM_LISTS:
@@ -503,12 +512,17 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
             continue
         for at, item in enumerate(items):
             kind = item.get("type") if isinstance(item, dict) else None
-            if not isinstance(item, dict) or not isinstance(kind, str) or kind not in _CALL_ITEMS:
+            if not isinstance(item, dict):
+                continue
+            if not isinstance(kind, str) or kind not in _CALL_ITEMS:
+                others.append((name, at, item))
                 continue
             owner = _owner(item, kind, calls, claimed)
+            # Every argument-carrying field of a tool-call item is sealed;
+            # only the ones its type is read from decide the call.
             fields: list[tuple[tuple[str, ...], Any, bool]] = [
-                ((field,), item[field], True)
-                for field in _CALL_ITEMS[kind]
+                ((field,), item[field], field in _CALL_ITEMS[kind])
+                for field in _ARGUMENT_FIELDS
                 if item.get(field) is not None
             ]
             function = item.get("function")
@@ -548,9 +562,27 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
             stored.append({**call, "arguments": usable})
         ran.append(usable)
 
+    marked = {
+        identity
+        for call, what in zip(calls, ran, strict=True)
+        if what is None
+        for identity in (call.get("id"), call.get("result_id"))
+        if isinstance(identity, str) and identity != ""
+    }
+    for name, at, item in others:
+        if not any(identity in marked for identity in _identities(item)):
+            continue  # a separate item (a custom tool's free text, say): as it came
+        for field in _ARGUMENT_FIELDS:
+            if item.get(field) is not None:
+                slots.append((name, at, (field,), -1, item[field]))
+        function = item.get("function")
+        if isinstance(function, dict) and function.get("arguments") is not None:
+            slots.append((name, at, ("function", "arguments"), -1, function["arguments"]))
+
     sealed_lists: dict[str, list[Any]] = {}
     for name, at, path, owner, value in slots:
-        what = ran[owner] if owner is not None else usable_arguments(value)
+        # -1: an item that names a malformed call, whatever its type.
+        what = None if owner == -1 else ran[owner] if owner is not None else usable_arguments(value)
         if what is None:
             form: Any = UNUSABLE_ARGUMENTS_RECORD
         elif isinstance(value, str):
@@ -572,6 +604,10 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
 
 #: The provider-native lists of a row's additional content.
 _ITEM_LISTS = ("output_items", "content_blocks", "tool_calls")
+
+#: Every field of an item that can carry a call's arguments (a nested
+#: ``function.arguments`` besides).
+_ARGUMENT_FIELDS = ("arguments", "input", "partial_json")
 
 #: The tool-call item types, with their own argument fields (a nested
 #: ``function.arguments`` is read on every one).
