@@ -81,7 +81,11 @@
   now offers the tools that are supplied, as the reference does. It raised
   `HarnessError` coded `tool_not_available` before. Inside an agent
   namespace, a name the namespace does not register is still refused.
-  `ToolRegistry.resolve` itself still refuses such a name.
+- **BREAKING CHANGE:** `ToolRegistry.resolve` and `resolve_detailed` leave
+  out a name no source supplies (it is never granted) instead of raising
+  `tool_not_available`, the one public behaviour the reference and the
+  other port share. Pass `strict=True` to refuse such a name. An agent
+  namespace still refuses a name it does not register.
 - A tool call whose arguments cannot be used is stored, and reaches the model
   client, as the marker `"]"` (`UNUSABLE_ARGUMENTS_RECORD`) with
   `arguments_malformed: true`, instead of as `{}`. The model's text is never

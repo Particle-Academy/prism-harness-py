@@ -593,7 +593,7 @@ class AgentRuntime:
                 if session.agent is not None or self._narrow_requested_tools
                 else (requested or mode.tools)
             )
-            detailed = self._tools.resolve_detailed(names, view, supplied_only=True)
+            detailed = self._tools.resolve_detailed(names, view)
             tools = {name: entry.tool for name, entry in detailed.items()}
             if view.agent is not None and "complete_task" in tools:
                 authorizer = (
@@ -886,7 +886,7 @@ class AgentRuntime:
             )
             if session.agent is None and not self._narrow_requested_tools:
                 resolved = self._tools.resolve(
-                    list(tool_names) if tool_names else mode.tools, session, supplied_only=True
+                    list(tool_names) if tool_names else mode.tools, session
                 )
                 offered = (
                     self._authorizer.allowed(session, resolved)

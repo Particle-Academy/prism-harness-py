@@ -201,20 +201,17 @@ class ToolRegistry:
         names: Sequence[str],
         session: Session | None = None,
         *,
-        supplied_only: bool = False,
+        strict: bool = False,
     ) -> dict[str, HarnessTool]:
         """Resolve the named tools for a session.
 
         ``'*'`` means every tool this registry can produce. A name that resolves
-        to nothing is an ERROR rather than a silent omission: a mode that lists
-        a tool it cannot get is a misconfiguration, and dropping it quietly
-        would leave a run wondering why the model never called it.
+        to nothing is left out, never granted, as the reference resolves it
+        (see :meth:`resolve_detailed`); ``strict=True`` refuses it instead.
         """
         return {
             name: entry.tool
-            for name, entry in self.resolve_detailed(
-                names, session, supplied_only=supplied_only
-            ).items()
+            for name, entry in self.resolve_detailed(names, session, strict=strict).items()
         }
 
     def resolve_detailed(
@@ -222,18 +219,17 @@ class ToolRegistry:
         names: Sequence[str],
         session: Session | None = None,
         *,
-        supplied_only: bool = False,
+        strict: bool = False,
     ) -> dict[str, ResolvedTool]:
-        """``supplied_only``: the runtime's OFFER, as the reference resolves
-        it. A name no source supplies is left out rather than refused, so a
-        mode naming such a tool offers the rest; inside an agent namespace a
-        name the namespace does not register is still refused."""
+        """As the reference resolves: a name no source supplies is LEFT OUT,
+        never granted, so a mode naming such a tool is offered the rest.
+        Inside an agent namespace a name the namespace does not register is
+        refused, and ``strict=True`` refuses any such name, with
+        ``tool_not_available``."""
         if session is not None and session.agent != self._agent:
             if self._agent is not None:
                 raise ValueError("Harness registry/session agent mismatch.")
-            return self.for_agent(session.agent).resolve_detailed(
-                names, session, supplied_only=supplied_only
-            )
+            return self.for_agent(session.agent).resolve_detailed(names, session, strict=strict)
         provided: dict[str, HarnessTool] = {}
         metadata = self._metadata.copy()
 
@@ -263,7 +259,7 @@ class ToolRegistry:
             factory = self._factories.get(name)
 
             if factory is None:
-                if supplied_only and self._agent is None:
+                if not strict and self._agent is None:
                     continue
                 raise HarnessError.tool_not_available(name, available)
 
