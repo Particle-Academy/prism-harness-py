@@ -181,15 +181,18 @@ def _with_offer(
     """``row`` as stored, judged on ``read``, the row as every reader will
     take it (its copied calls dropped): a step that parks carries the calls
     of the step AS READ whose tool the offer does not hold, each by its id
-    and the approval asked for it (refused ``offer_probe_required`` when
-    there is no offer to ask); any other row carries no such key. The offer
+    and the approval asked for it (none when there is no offer to ask: such
+    a step can only be denied on resume); any other row carries no such
+    key. The offer
     is asked here, under the write's lock."""
     if not _parks(read):
         if UNSUPPLIED_AT_PARK in row:
             return {key: value for key, value in row.items() if key != UNSUPPLIED_AT_PARK}
         return row
     if offered is None:
-        raise HarnessError.offer_probe_required()
+        # No runtime to ask: recorded with no record of what was supplied,
+        # so the step can only be denied on resume (offer_probe_required).
+        return {key: value for key, value in row.items() if key != UNSUPPLIED_AT_PARK}
     held = offered()
     # The tool names the row records it offered (the runtime's own park):
     # a call outside them is unsupplied too, so the record never contradicts

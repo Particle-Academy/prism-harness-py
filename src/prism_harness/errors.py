@@ -154,19 +154,6 @@ class HarnessError(Exception):
         )
 
     @classmethod
-    def offer_probe_required(cls) -> HarnessError:
-        """A write that parks a step (asks a person about a call) with no
-        runtime to say which of its tools are supplied: refused, having
-        written nothing (G-387 round 18). A step parked without that record
-        could never be judged, so it is never parked."""
-        return cls(
-            ErrorCode.OFFER_PROBE_REQUIRED,
-            "offer_probe_required: recording a step that asks for approval needs the "
-            "runtime that serves the session, to record which of its tools are supplied. "
-            "Register it: PrismHarness(runtime=runtime).",
-        )
-
-    @classmethod
     def unserialisable_value(cls) -> HarnessError:
         """A value a host passes that strict JSON cannot store: refused, with
         nothing written. Also a ``TypeError`` (:class:`UnserialisableValue`).

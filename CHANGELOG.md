@@ -35,13 +35,15 @@
   call, and is warned about once (`RuntimeWarning`). See "Custom session
   stores" in the README.
 
-- **BREAKING CHANGE:** recording a step that asks for approval now requires
-  the runtime that serves the session, to record which of the step's calls no
-  source supplies. A host that records approval steps on a harness without a
-  runtime gets `HarnessError` coded `offer_probe_required`, and nothing is
-  written. Register the runtime with `PrismHarness(runtime=runtime)`. The
-  registered runtime is the one asked, whichever runtime later sends on the
-  session; with none registered, the first runtime to serve the session is.
+- Recording a step that asks for approval asks the runtime that serves the
+  session which of the step's calls no source supplies, and stores that
+  record with the step. The registered runtime
+  (`PrismHarness(runtime=runtime)`) is the one asked, whichever runtime
+  later sends on the session; with none registered, the first runtime to
+  serve the session is. A step recorded with no runtime to ask is recorded
+  without that record: a parked step written by the host can only be
+  denied (see the resume refusal below). `offer_probe_required` has one
+  meaning: the refusal of a resume whose step's offer cannot be verified.
 
 - **BREAKING CHANGE:** what a host hands the harness is copied once, where it
   enters, to the plain JSON data a store keeps, and every check and the write

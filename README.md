@@ -612,10 +612,12 @@ write (an approved call's handler never runs), emits `ToolDenied` only,
 and moves on within the run's step allowance. With no denial recorded
 (approvals only, or no decision) it is still refused.
 
-A step that asks for approval and is recorded with neither is refused with
-`HarnessError` coded `offer_probe_required`, and nothing is written. A step
-stored before this rule existed is resumed within the tool names its own row
-recorded; one with none is refused as above.
+A parked step written by the host can only be denied. A step that asks for
+approval and is recorded with no runtime to ask is recorded without a
+record of what was supplied, so approving it is refused on resume
+(`offer_probe_required`). A step stored before this rule existed is resumed
+within the tool names its own row recorded; one with none is refused as
+above.
 
 Rows passed to `thread().record`, and the decision passed to
 `record_approval` (`approved` a `bool`, `reason` a string or None), are
