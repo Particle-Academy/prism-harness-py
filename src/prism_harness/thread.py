@@ -28,7 +28,7 @@ __all__ = ["Thread", "ThreadMessage"]
 #: can take the lease between the check and the write. It raises
 #: :meth:`~prism_harness.errors.HarnessError.session_lock_lost` and writes
 #: nothing when the lease is gone.
-Fence = Callable[[Callable[[], "list[ThreadMessage]"]], "list[ThreadMessage]"]
+Fence = Callable[[Callable[[], Any]], Any]
 
 #: The leases this context holds, by THREAD key: each its :data:`Fence`. Set by :meth:`~prism_harness.session.Session.lock` for the
 #: callback it runs, and read only by the runtime's own writes.
@@ -272,7 +272,8 @@ class Thread:
         if fence is not None:
             # The lease check and the write, as ONE step (G-472 W2b).
             fenced = fence
-            return self._store.with_lock(self._key, lambda: fenced(append))
+            written: list[ThreadMessage] = self._store.with_lock(self._key, lambda: fenced(append))
+            return written
         return self._store.with_lock(self._key, append)
 
     def clear(self) -> None:

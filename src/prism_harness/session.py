@@ -20,7 +20,7 @@ from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, 
 from prism_harness.errors import HarnessError
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
-from prism_harness.thread import _CONCURRENT, _LEASES, Thread, ThreadMessage
+from prism_harness.thread import _CONCURRENT, _LEASES, Thread
 
 __all__ = ["Participant", "Session"]
 
@@ -948,7 +948,11 @@ class Session:
         until its task row is in the thread (G-387 round 9): the run it
         replaced is read instead, so a start that failed before its task row
         never stands in for the run the child is parked on."""
-        run = self.state().get("run")
+        return self._run_of(self.state())
+
+    def _run_of(self, state: Mapping[str, Any]) -> dict[str, Any] | None:
+        """:meth:`run`, read from ``state`` (the state as stored at a write)."""
+        run = state.get("run")
         if not isinstance(run, dict) or not isinstance(run.get("id"), str):
             return None
         if _PROVISIONAL in run and not (
@@ -990,25 +994,30 @@ class Session:
             "tree": dict(tree) if isinstance(tree, dict) else tree,
             "depth": depth,
         }
-        marks: dict[str, Any] = {}
         if provisional:
             member[_PROVISIONAL] = run_id
-            marks = {_PROVISIONAL: run_id, _PREVIOUS: deepcopy(self.run())}
         self._remember_run_tree(run_id, member)
-        return self._write(
-            "run",
-            {
-                **marks,
-                "id": run_id,
-                "status": "running",
-                "mode": mode,
-                "provider": provider,
-                "model": model,
-                "tree": dict(tree) if isinstance(tree, dict) else tree,
-                "depth": depth,
-                "started_at": datetime.now(timezone.utc).isoformat(),
-            },
-        )
+        run: dict[str, Any] = {
+            "id": run_id,
+            "status": "running",
+            "mode": mode,
+            "provider": provider,
+            "model": model,
+            "tree": dict(tree) if isinstance(tree, dict) else tree,
+            "depth": depth,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        def begun(state: dict[str, Any]) -> dict[str, Any]:
+            # The run it replaces as STORED at this write, never a cached copy.
+            marks = (
+                {_PROVISIONAL: run_id, _PREVIOUS: deepcopy(self._run_of(state))}
+                if provisional
+                else {}
+            )
+            return {**state, "run": {**marks, **run}}
+
+        return self._update_state(begun)
 
     def resumed_run_tree(self, prompt: str) -> dict[str, str] | None:
         """The durable run tree the run parked on this session's approvals
@@ -1179,11 +1188,11 @@ class Session:
 
         wrote: list[bool] = []
 
-        def fence(write: Callable[[], list[ThreadMessage]]) -> list[ThreadMessage]:
+        def fence(write: Callable[[], Any]) -> Any:
             # Every write the runtime makes as this turn's own, run under the
             # lease key's lock with the check that the lease is still ours
             # (G-472 W2b): no worker can take it between the two.
-            def checked() -> list[ThreadMessage]:
+            def checked() -> Any:
                 wrote.append(True)
                 if not ours():
                     raise HarnessError.session_lock_lost()
@@ -1280,8 +1289,8 @@ class Session:
 
             fence = self._lock_store.with_lock(lease_key, claim, 10, 5)
 
-            def held(write: Callable[[], list[ThreadMessage]]) -> list[ThreadMessage]:
-                def checked() -> list[ThreadMessage]:
+            def held(write: Callable[[], Any]) -> Any:
+                def checked() -> Any:
                     now = self._lock_store.get(lease_key)
                     if not (isinstance(now, dict) and now.get("token") == fence):
                         raise HarnessError.session_lock_lost()
@@ -1342,7 +1351,23 @@ class Session:
             self._ephemeral.put(key, state, self._ttl_seconds)
             return state
 
-        self._cached_state = self._lock_store.with_lock(f"{key}:write", write, 10, 5)
+        # FENCED like the thread (the review's run-state shape): while this
+        # context holds the session's run lease or its lock's lease, the write
+        # lands only if that lease is still ours, checked under the lease
+        # key's lock in the same step. A turn that lost the session (another
+        # worker took it) writes no run state, its failure path included:
+        # ``session_lock_lost``, and nothing is written.
+        fence = _LEASES.get().get(f"{self.key()}:thread")
+
+        def locked() -> dict[str, Any]:
+            written: dict[str, Any] = self._lock_store.with_lock(f"{key}:write", write, 10, 5)
+            return written
+
+        if fence is None:
+            self._cached_state = locked()
+        else:
+            self._cached_state = None
+            self._cached_state = fence(locked)
         return self
 
     def _write_capabilities(self, mutate: Callable[[dict[str, Any]], dict[str, Any]]) -> Session:
@@ -1354,43 +1379,47 @@ class Session:
         return self
 
     def _finish_run(self, run_id: str, status: str, extra: dict[str, Any]) -> Session:
-        current = self.run()
-        raw = self.state().get("run")
-        if (
-            current is None
-            and isinstance(raw, dict)
-            and raw.get("id") == run_id
-            and _PROVISIONAL in raw
-        ):
-            # An unconfirmed runner start that replaced no readable run
-            # (G-387 round 10): its outcome is written WITH its mark, so it
-            # stays absent and never becomes the session's current run.
-            return self._write(
-                "run",
-                {
-                    **raw,
+        """The run's outcome, applied to the run AS STORED at the write, under
+        the state lock (and the run lease's fence, when this context holds
+        one): a field another worker wrote on the run since this worker read
+        it is kept, never overwritten from a cached copy."""
+        finished_at = datetime.now(timezone.utc).isoformat()
+
+        def finished(state: dict[str, Any]) -> dict[str, Any]:
+            current = self._run_of(state)
+            raw = state.get("run")
+            if (
+                current is None
+                and isinstance(raw, dict)
+                and raw.get("id") == run_id
+                and _PROVISIONAL in raw
+            ):
+                # An unconfirmed runner start that replaced no readable run
+                # (G-387 round 10): its outcome is written WITH its mark, so
+                # it stays absent and never becomes the session's current run.
+                return {
+                    **state,
+                    "run": {**raw, "status": status, "finished_at": finished_at, **extra},
+                }
+
+            # A run that is not the one in flight does not overwrite it. A
+            # late worker reporting on a superseded run would otherwise mark
+            # the live one finished.
+            if current is not None and current.get("id") != run_id:
+                return state
+
+            return {
+                **state,
+                "run": {
+                    **(current or {"id": run_id}),
+                    "id": run_id,
                     "status": status,
-                    "finished_at": datetime.now(timezone.utc).isoformat(),
+                    "finished_at": finished_at,
                     **extra,
                 },
-            )
+            }
 
-        # A run that is not the one in flight does not overwrite it. A late
-        # worker reporting on a superseded run would otherwise mark the live one
-        # finished.
-        if current is not None and current.get("id") != run_id:
-            return self
-
-        return self._write(
-            "run",
-            {
-                **(current or {"id": run_id}),
-                "id": run_id,
-                "status": status,
-                "finished_at": datetime.now(timezone.utc).isoformat(),
-                **extra,
-            },
-        )
+        return self._update_state(finished)
 
 
 #: The runner start whose own run is in progress in this context, with the
