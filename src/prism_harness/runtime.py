@@ -1088,7 +1088,8 @@ class AgentRuntime:
             failure = _failure(error)
             # A run that lost its session (the reaper ended it, G-391.5)
             # writes no end and announces none: its end is already written.
-            lost = isinstance(error, HarnessError) and error.code == ErrorCode.SESSION_LOCK_LOST
+            # Its code is read guarded: a getter that raises is not lost.
+            lost = harness_code(error) == ErrorCode.SESSION_LOCK_LOST.value
             if not lost:
                 _quietly(lambda: session.fail_run(run_id, failure))
             _quietly(lambda: self._plans.after_turn(session))
