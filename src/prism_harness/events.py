@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 __all__ = [
+    "CacheMarksDropped",
     "HarnessEvent",
     "HarnessEvents",
     "HarnessListener",
@@ -171,6 +172,33 @@ class PlanBudgetExhausted:
     harness_agent: str | None = None
 
 
+@dataclass(frozen=True)
+class CacheMarksDropped:
+    """The harness left out one or both of its OWN cache breakpoints for a run,
+    so the request stays within the provider's rules instead of being refused.
+    Emitted once per run that drops at least one, when the run's layout is laid
+    out, and never for a run that drops none. A host's own marks are never
+    dropped, so they never appear here.
+
+    CODES ONLY, never prompt text. Each entry of ``dropped`` is
+    ``{mark, reason}``: ``mark`` is ``system`` (the breakpoint on the first
+    system block) or ``conversation`` (the moving mark); ``reason`` is
+    ``budget`` (the host's marks fill the provider's limit), ``ttl_order`` (a
+    longer TTL would follow a shorter one), ``host_automatic`` (the host already
+    set the moving mark) or ``verified_budget`` (the built request still held
+    more than the limit). The same list the request's ``layout["dropped"]``
+    carries.
+    """
+
+    type: str = field(default="cache.marks_dropped", init=False)
+    session_key: str = ""
+    run_id: str = ""
+    provider: str = ""
+    model: str = ""
+    dropped: list[dict[str, str]] = field(default_factory=list)
+    harness_agent: str | None = None
+
+
 HarnessEvent = (
     RunStarted
     | RunFinished
@@ -182,6 +210,7 @@ HarnessEvent = (
     | ToolApprovalExpired
     | PlanUpdated
     | PlanBudgetExhausted
+    | CacheMarksDropped
 )
 HarnessListener = Callable[[HarnessEvent], None]
 
