@@ -939,3 +939,32 @@ plain WSGI application write `asyncio.run` around a dictionary lookup.
 Implement `SessionStore` for anything else, and declare your own `durability()`:
 only you know whether your Redis is persistent or a disposable cache, and that
 declaration is an assertion about your infrastructure, not a preference.
+
+### Custom session stores: `put_if_lease`
+
+A turn writes its rows and run state under a lease on the session, and a
+decision is recorded under the session lock's lease. Each such write is
+checked against the lease, under the lease key's lock, just before the store
+is called. A lease can still be lost between that check and the store's write
+(a lock that outlived its TTL, say), and a store can close that window by
+offering one optional method:
+
+```python
+def put_if_lease(
+    self,
+    key: str,
+    payload: dict[str, Any],
+    lease: Callable[[], bool],
+    ttl_seconds: float | None = None,
+) -> bool: ...
+```
+
+Write as `put` would, but only while `lease()` returns `True`, checked in the
+same atomic step as the write (one transaction, one script, one lock hold).
+When it returns `False`, write nothing and return `False`; the harness then
+fails the turn with `session_lock_lost`. Raise only for what `put` would
+raise. `MemorySessionStore` and `FileSessionStore` implement it.
+
+A store without it keeps working: its writes are checked just before the
+store call, and the harness warns once per store type with a
+`RuntimeWarning` naming `put_if_lease`.

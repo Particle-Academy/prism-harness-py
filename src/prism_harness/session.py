@@ -20,7 +20,7 @@ from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, 
 from prism_harness.errors import HarnessError
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
-from prism_harness.thread import _CONCURRENT, _LEASES, Thread
+from prism_harness.thread import _CONCURRENT, _LEASES, Thread, _put_fenced, _under_lease
 
 __all__ = ["Participant", "Session"]
 
@@ -1204,7 +1204,8 @@ class Session:
                     wrote.append(True)
                 if not ours():
                     raise HarnessError.session_lock_lost()
-                return write()
+                # The store re-checks ``ours`` in its own write step.
+                return _under_lease(ours, write)
 
             return store.with_lock(key, checked, 10, 5)
 
@@ -1308,12 +1309,16 @@ class Session:
 
             fence = self._lock_store.with_lock(lease_key, claim, 10, 5)
 
+            def still_held() -> bool:
+                now = self._lock_store.get(lease_key)
+                return isinstance(now, dict) and now.get("token") == fence
+
             def held(write: Callable[[], Any]) -> Any:
                 def checked() -> Any:
-                    now = self._lock_store.get(lease_key)
-                    if not (isinstance(now, dict) and now.get("token") == fence):
+                    if not still_held():
                         raise HarnessError.session_lock_lost()
-                    return write()
+                    # The store re-checks the lease in its own write step.
+                    return _under_lease(still_held, write)
 
                 return self._lock_store.with_lock(lease_key, checked, 10, 5)
 
@@ -1374,7 +1379,7 @@ class Session:
         def write() -> dict[str, Any]:
             stored = self._ephemeral.get(key)
             state = change(dict(stored) if isinstance(stored, dict) else {})
-            self._ephemeral.put(key, state, self._ttl_seconds)
+            _put_fenced(self._ephemeral, key, state, self._ttl_seconds)
             return state
 
         # FENCED like the thread (the review's run-state shape): while this

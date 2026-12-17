@@ -24,6 +24,17 @@
   may have run". Restart workers after upgrading, so that no worker runs an
   older version beside one that writes the lease.
 
+- An optional session-store method, `put_if_lease(key, payload, lease,
+  ttl_seconds=None) -> bool`: `put`, only while `lease()` returns true,
+  checked in the same step as the write. It returns false, having written
+  nothing, when the lease is gone. `MemorySessionStore` and
+  `FileSessionStore` implement it. Every write the harness makes under a run
+  lease or a session lock's lease goes through it when the store offers it,
+  and fails with `session_lock_lost`, writing nothing, when it reports the
+  lease lost. A store without it still works, checked just before the store
+  call, and is warned about once (`RuntimeWarning`). See "Custom session
+  stores" in the README.
+
 - `placed_rows()`: the thread as a reader takes it. It is `placed_view()`
   except that a call of the step at the end of the thread that has no result
   is left open; every request still answers it.
@@ -78,6 +89,26 @@
 - The session's mode, model, provider and run record are changed from what
   is stored at that moment, never from a copy a worker read earlier, so a
   change another worker made meanwhile is not written over.
+- Run-state writes (the run's status and completion, its failure path
+  included) are fenced by the run lease as thread rows are: a turn whose
+  session another worker took writes no run state, and fails with
+  `session_lock_lost`.
+- A runner start's provisional mode, and the undo of a failed start, are
+  written from the state stored at that write: a mode another worker set
+  meanwhile is never lost.
+- A decision is recorded fenced by the session lock's lease: a holder whose
+  lease lapsed after its pending check, while another worker took the
+  session, writes no decision row (`session_lock_lost`). A denial wins only
+  between decisions made under a valid lock or lease.
+- A host row whose every call is a copy, with no text of its own, replaces
+  nothing when it is recorded: the paused step's calls are not denied, its
+  approvals stay pending, and a decision on them still stands. `Thread.rows()`
+  leaves such a row out.
+- Arguments that are a bare string, a list of strings or a list of pairs are
+  never turned into a map: the call is stored as the marker, answered not
+  run, and never runs.
+- A malformed call's raw argument text is not kept anywhere, including in the
+  provider-native items a row keeps for its replay.
 
 - Each step's results are replayed directly after it, oldest first, past any
   user, assistant text, system or other row written while its calls ran (a

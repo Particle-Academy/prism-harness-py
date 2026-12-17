@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -35,6 +36,61 @@ Fence = Callable[[Callable[[], Any]], Any]
 #: The leases this context holds, by THREAD key: each its :data:`Fence`. Set by :meth:`~prism_harness.session.Session.lock` for the
 #: callback it runs, and read only by the runtime's own writes.
 _LEASES: ContextVar[dict[str, Fence]] = ContextVar("_LEASES", default={})  # noqa: B039
+
+#: While a fence runs its write: whether the lease it checked is STILL ours.
+#: A store offering ``put_if_lease`` checks this again in the same step as
+#: its write, which closes the window between the fence's check and the store
+#: call (a lock that lapsed by its TTL meanwhile, say).
+_WRITE_LEASE: ContextVar[Callable[[], bool] | None] = ContextVar("_WRITE_LEASE", default=None)
+
+#: The store types already warned about lacking ``put_if_lease``: once each.
+_WARNED_STORES: set[str] = set()
+
+
+def _under_lease(still_ours: Callable[[], bool], write: Callable[[], Any]) -> Any:
+    """Run a fence's ``write`` with ``still_ours`` as the lease every fenced
+    store write in it re-checks."""
+    token = _WRITE_LEASE.set(still_ours)
+    try:
+        return write()
+    finally:
+        _WRITE_LEASE.reset(token)
+
+
+def _warn_unconditional(store: object) -> None:
+    name = type(store).__name__
+    if name in _WARNED_STORES:
+        return
+    _WARNED_STORES.add(name)
+    warnings.warn(
+        f"prism-harness: the session store {name} has no put_if_lease, so a write "
+        "made under a run lease is checked against the lease just before the "
+        "store call rather than inside it. Implement put_if_lease to close that "
+        "window (see the README, 'Custom session stores').",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+
+
+def _put_fenced(
+    store: SessionStore, key: str, payload: dict[str, Any], ttl_seconds: float | None = None
+) -> None:
+    """``store.put``, conditioned on the lease of the fence running it (if
+    any): through the store's ``put_if_lease`` when it has one, where a lost
+    lease writes nothing and raises ``session_lock_lost``; otherwise a plain
+    put after the fence's own check, with a one-time warning."""
+    lease = _WRITE_LEASE.get()
+    if lease is None:
+        store.put(key, payload, ttl_seconds)
+        return
+    conditional = getattr(store, "put_if_lease", None)
+    if not callable(conditional):
+        _warn_unconditional(store)
+        store.put(key, payload, ttl_seconds)
+        return
+    if not conditional(key, payload, lease, ttl_seconds):
+        raise HarnessError.session_lock_lost()
+
 
 #: The threads this context's turns write BESIDE another run that is still
 #: live (its run lease unexpired; G-387 round 18, A10): a new message there
@@ -283,7 +339,7 @@ class Thread:
                 for index, (message, harness) in enumerate(batch)
             ]
             document = {**stored, "messages": [*existing, *appended]}
-            self._store.put(self._key, document)
+            _put_fenced(self._store, self._key, document)
 
             return [self._to_message(entry) for entry in appended]
 
