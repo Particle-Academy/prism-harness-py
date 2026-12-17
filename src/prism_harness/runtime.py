@@ -9,6 +9,7 @@ import math
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -17,6 +18,7 @@ from prism_harness.address import validate_agent
 from prism_harness.attachments import admit_attachments
 from prism_harness.errors import HarnessError
 from prism_harness.events import (
+    CacheMarksDropped,
     HarnessEvent,
     HarnessEvents,
     RunFailed,
@@ -33,6 +35,13 @@ from prism_harness.modes import AgentMode, ModeRegistry
 from prism_harness.plans import budget as plan_budget
 from prism_harness.plans.refusal import PlanRefused
 from prism_harness.plans.service import Plans
+from prism_harness.prompt_cache import (
+    build_prompt_layout,
+    context_index,
+    host_marks_from_options,
+    refuse_sensitive_marks,
+)
+from prism_harness.provider_tools import provider_tool_marks, provider_tools_for_run
 from prism_harness.run_budgets import allowance, fail_closed, steps_used
 from prism_harness.run_starts import StartRefused, gate
 from prism_harness.run_trees import RunTrees, kept_refs, saved_refs
@@ -154,6 +163,28 @@ class LlmRequest:
     #: what it parsed as ``structured``; the harness checks that against this
     #: same schema before the caller sees it.
     schema: dict[str, Any] | None = None
+    #: How to lay the request out for the provider's prompt cache (G-391.2),
+    #: the same JSON the PHP reference's ``PromptLayout::toArray()`` returns:
+    #: ``systemBlocks`` (send these as the system prompt, block #1 marked with
+    #: its ``cacheTtl`` where the provider takes marks), ``contextMessages``
+    #: (system messages to insert at ``context_index``), ``conversationMark``
+    #: (Anthropic's top-level automatic ``cache_control``), ``promptCacheKey``
+    #: (OpenAI/Mistral ``prompt_cache_key``) and ``dropped``.
+    #:
+    #: A client that reads ``layout`` sends ``systemBlocks`` INSTEAD of
+    #: ``system_prompt`` and counts any cache mark of its own against
+    #: Anthropic's four. A client that predates it reads ``system_prompt`` and
+    #: is unchanged. None only for a request built outside the runtime.
+    layout: dict[str, Any] | None = None
+    #: Where ``layout['contextMessages']`` go in ``messages``: after the last
+    #: user message. None when there are none to insert there.
+    context_index: int | None = None
+    #: The mode's provider tools, narrowed by the session: plain
+    #: ``{"type", "name", "options"}`` maps, in the mode's order. Empty unless
+    #: the mode declares some. A client passes them to its provider call (for
+    #: prism-py, ``with_provider_tools()``), and counts no ``cache_control`` in
+    #: their options twice: the layout already did.
+    provider_tools: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def max_output_tokens(self) -> int | None:
@@ -743,6 +774,10 @@ class AgentRuntime:
                 run.agent, *carried_agent_spend(paused["harness_agent_spend"])
             )
         provider, model = self._binding(session, mode, run)
+        # The run's provider tools, refused here when the session names one its
+        # mode does not declare: before a run row, a start or a thread row is
+        # written.
+        provider_tools = provider_tools_for_run(mode, session.provider_tools())
         thread = session.thread()
 
         if kind != "runner" and run.too_deep():
@@ -832,6 +867,16 @@ class AgentRuntime:
                 if plan_context == ""
                 else "\n\n".join(part for part in (mode.system_prompt, plan_context) if part)
             )
+            # G-391.2: refused before anything is recorded when the session
+            # asks for more caching than the mode allows.
+            cache_policy = mode.cache.narrowed_by(session.cache_policy())
+            # A ``cache_control`` in a provider tool's options is a host mark
+            # at the tools level, which renders first.
+            host_marks = [
+                *provider_tool_marks(provider_tools),
+                *host_marks_from_options(mode.provider_options),
+            ]
+            refuse_sensitive_marks(provider, mode.sensitive, host_marks)
             if session.agent is None and not self._narrow_requested_tools:
                 resolved = self._tools.resolve(
                     list(tool_names) if tool_names else mode.tools, session
@@ -953,6 +998,37 @@ class AgentRuntime:
                 ]
             offered, plan_gates = self._with_plan_tools(session, mode, offered, scope)
             called: list[str] = []
+            # G-391.2: laid out once per run, after the offer is final. The
+            # plan context is Volatile; the policy is the mode's, narrowed by
+            # the session.
+            layout = build_prompt_layout(
+                provider,
+                model,
+                mode.system_prompt,
+                [] if plan_context == "" else [{"text": plan_context, "stable": False}],
+                cache_policy,
+                [tool.name for tool in offered],
+                host_marks,
+                mode.context_position,
+                prompt != "",
+                mode.sensitive,
+            )
+            # Once per run, as the reference: the layout is laid out once per
+            # run and each request gets a copy. Codes only, never prompt text.
+            if layout["dropped"]:
+                self._emit(
+                    CacheMarksDropped(
+                        session_key=session.key(),
+                        run_id=run_id,
+                        provider=provider,
+                        model=model,
+                        dropped=[
+                            {"mark": drop["mark"], "reason": drop["reason"]}
+                            for drop in layout["dropped"]
+                        ],
+                        harness_agent=session.agent,
+                    )
+                )
 
             if started is None and (run.ledger.cancelled or _time_spent(run)):
                 # A cancelled tree, or a context whose time is spent, acts on
@@ -975,6 +1051,8 @@ class AgentRuntime:
                     schema,
                     system_prompt,
                     plan_gates,
+                    layout=layout,
+                    provider_tools=provider_tools,
                 )
 
             # A resume (an empty prompt) acts on the decisions recorded since
@@ -1056,6 +1134,8 @@ class AgentRuntime:
                 system_prompt,
                 plan_gates,
                 read_rows=len(stored),
+                layout=layout,
+                provider_tools=provider_tools,
             )
         except Exception as error:
             # THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A
@@ -1502,6 +1582,8 @@ class AgentRuntime:
         system_prompt: str | None = None,
         plan_gates: Mapping[str, PlanTool] | None = None,
         read_rows: int | None = None,
+        layout: dict[str, Any] | None = None,
+        provider_tools: Sequence[Mapping[str, Any]] = (),
     ) -> AgentResponse:
         """``read_rows``: how many rows the thread held when the run read its
         history; a step recorded at or after that index by another writer
@@ -1548,14 +1630,21 @@ class AgentRuntime:
                 ):
                     raise HarnessError.parked_elsewhere()
 
+            messages = placed_view(rows)
             request = LlmRequest(
                 system_prompt=mode.system_prompt if system_prompt is None else system_prompt,
-                messages=placed_view(rows),
+                messages=messages,
                 tools=offered,
                 provider=provider,
                 model=model,
                 provider_options=mode.provider_options,
                 schema=schema,
+                # Each request its own copy: a client that edits the layout it
+                # was handed never changes a later step of the same run.
+                layout=None if layout is None else deepcopy(layout),
+                # Each request its own copy, as the layout.
+                provider_tools=deepcopy([dict(tool) for tool in provider_tools]),
+                context_index=None if layout is None else context_index(layout, messages),
             )
             if run.budget.max_output_tokens_per_call is not None:
                 object.__setattr__(
