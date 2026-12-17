@@ -569,6 +569,16 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
         for identity in (call.get("id"), call.get("result_id"))
         if isinstance(identity, str) and identity != ""
     }
+    # Identity beats ownership for a malformed call: a call item whose id or
+    # call_id names one, either way round (its id the call's result id, its
+    # call_id the call's id), is sealed even when no call owns it or a usable
+    # call does. Ownership itself is never crossed.
+    slots = [
+        (name, at, path, -1, value)
+        if any(identity in marked for identity in _identities(content[name][at]))
+        else (name, at, path, owner, value)
+        for name, at, path, owner, value in slots
+    ]
     for name, at, item in others:
         if not any(identity in marked for identity in _identities(item)):
             continue  # a separate item (a custom tool's free text, say): as it came

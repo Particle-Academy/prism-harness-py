@@ -236,8 +236,13 @@ def arguments_as_json(arguments: Mapping[str, Any]) -> str:
 
 def _php_string(text: str) -> str:
     # ensure_ascii writes lowercase \uXXXX, surrogate pairs above the BMP, and
-    # the same short escapes PHP writes; PHP also escapes the solidus.
-    return json.dumps(text, ensure_ascii=True).replace("/", r"\/")
+    # the same short escapes PHP writes; PHP also escapes the solidus. PHP
+    # leaves DEL (U+007F) raw where ensure_ascii escapes it, so each DEL-free
+    # run is encoded on its own and the runs are joined by a raw DEL; replacing
+    # the escape afterwards would also hit an escaped backslash followed by
+    # the text "u007f".
+    runs = [json.dumps(run, ensure_ascii=True)[1:-1] for run in text.split("\x7f")]
+    return ('"' + "\x7f".join(runs) + '"').replace("/", r"\/")
 
 
 def _php_number(number: float) -> str:
