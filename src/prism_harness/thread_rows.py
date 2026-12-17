@@ -104,22 +104,27 @@ def assistant_row(
     additional_content: Mapping[str, Any] | None = None,
     approval_requests: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
+    def stored(call: ToolCallInput) -> dict[str, Any]:
+        # Never a conversion that could spread a string or a list into a map
+        # (``dict(["ab"])`` is ``{"a": "b"}``): arguments that are not a map
+        # of named values are stored as the core marker, flagged.
+        usable = usable_arguments(call.arguments)
+        row = {
+            "id": call.id,
+            "name": call.name,
+            "arguments": {} if usable is None else usable,
+            "result_id": call.result_id,
+            "reasoning_id": call.reasoning_id,
+            "reasoning_summary": list(call.reasoning_summary)
+            if call.reasoning_summary is not None
+            else None,
+        }
+        return as_stored_call(row) if usable is None else row
+
     return {
         "type": "assistant",
         "content": content,
-        "tool_calls": [
-            {
-                "id": call.id,
-                "name": call.name,
-                "arguments": dict(call.arguments),
-                "result_id": call.result_id,
-                "reasoning_id": call.reasoning_id,
-                "reasoning_summary": list(call.reasoning_summary)
-                if call.reasoning_summary is not None
-                else None,
-            }
-            for call in tool_calls
-        ],
+        "tool_calls": [stored(call) for call in tool_calls],
         "additional_content": dict(additional_content or {}),
         "tool_approval_requests": [dict(request) for request in approval_requests],
     }
@@ -129,7 +134,8 @@ def tool_result_entry(call: ToolCallInput, result: str) -> dict[str, Any]:
     return {
         "tool_call_id": call.id,
         "tool_name": call.name,
-        "args": dict(call.arguments),
+        # Never spread (see assistant_row): unusable arguments are {}.
+        "args": usable_arguments(call.arguments) or {},
         "result": result,
         "tool_call_result_id": call.result_id,
         "artifacts": [],
