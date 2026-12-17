@@ -9,6 +9,7 @@ maps it (prism-ai-core cannot write hints yet).
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -192,10 +193,35 @@ def host_marks_from_options(options: Mapping[str, Any]) -> list[dict[str, str]]:
     if isinstance(tool_result, str) and tool_result != "":
         marks.append({"at": "messages", "ttl": "5m"})
     automatic = options.get("cache_control")
-    if isinstance(automatic, Mapping) and len(automatic) > 0:
-        marks.append({"at": "auto", "ttl": "1h" if automatic.get("ttl") == "1h" else "5m"})
+    if _is_host_mark(automatic):
+        marks.append({"at": "auto", "ttl": "1h" if _ttl_of(automatic) == "1h" else "5m"})
 
     return marks
+
+
+def _is_host_mark(value: object) -> bool:
+    """Whether a host's ``cache_control`` option holds a mark, read by its
+    shape and never by its value type: a Mapping with any entry, and any other
+    object that is not a scalar, a string or a sequence (a dataclass or a class
+    instance, whatever it exposes), since a client that serialises it may send
+    a mark."""
+    if isinstance(value, Mapping):
+        return len(value) > 0
+    if value is None or isinstance(value, (str, bytes, bytearray, int, float, list, tuple)):
+        return False
+    return not isinstance(value, type)
+
+
+def _ttl_of(mark: object) -> object:
+    """A mark's ``ttl``: a Mapping entry, a dataclass field, or an instance
+    attribute; never through a property."""
+    if isinstance(mark, Mapping):
+        return mark.get("ttl")
+    if dataclasses.is_dataclass(mark):
+        names = {field.name for field in dataclasses.fields(mark)}
+        return getattr(mark, "ttl") if "ttl" in names else None  # noqa: B009
+    attributes = getattr(mark, "__dict__", None)
+    return attributes.get("ttl") if isinstance(attributes, dict) else None
 
 
 def refuse_sensitive_marks(
@@ -204,8 +230,11 @@ def refuse_sensitive_marks(
     """A sensitive mode's context and conversation never sit before a cache
     mark. The harness places none after the mode prompt (its conversation mark
     is off), so a host's mark after it would cache them: refused with
-    ``cache_policy_widened``. Only providers the harness marks."""
-    if not sensitive or _ascii_lower(provider_name) not in _MARK_PROVIDERS:
+    ``cache_policy_widened``. Read from the request's shape for every provider,
+    never from the provider's name: a provider registered under any name may
+    send the mark."""
+    del provider_name
+    if not sensitive:
         return
     if any(mark["at"] != "tools" for mark in host):
         raise HarnessError(
