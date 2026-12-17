@@ -114,9 +114,7 @@ def streams_until_deadline(clock: FakeClock, received: str) -> Callable[[LlmRequ
 
     def client(request: LlmRequest) -> LlmResponse:
         assert request.step_deadline is not None
-        # Just past it, as a real client stops: the fake clock is a float, and
-        # (1000.0 + d) - 1000.0 can come out a hair below d.
-        clock.now += request.step_deadline + 0.001
+        clock.now += request.step_deadline
         raise StreamStopped(received)
 
     return client
@@ -580,7 +578,7 @@ def test_a_child_stopped_by_its_deadline_leaks_no_partial_text_and_the_cost_cap_
     def client(request: LlmRequest) -> LlmResponse:
         if request.system_prompt.startswith("You research."):
             assert request.step_deadline is not None
-            clock.now += request.step_deadline + 0.001
+            clock.now += request.step_deadline
             raise StreamStopped(secret)
         parent_requests.append(request)
         return LlmResponse(
@@ -857,9 +855,9 @@ def test_an_on_time_answer_with_a_finite_cost_is_charged_it() -> None:
 
 # -- the boundary itself, on exactly representable values ------------------------
 #
-# src (runtime.py _loop): a failure is the deadline when clock() - started >=
-# deadline.seconds, and a result is late on the same test; at exactly
-# now == deadline the step HAS passed its deadline. D = 0.5 and the fake
+# src (runtime.py _loop): a failure is the deadline when clock() >= started +
+# deadline.seconds (one instant, computed once), and a result is late on the
+# same test; at exactly that instant the step HAS passed its deadline. D = 0.5 and the fake
 # clock's 1000.0 are exact in binary, so these hit the boundary with no
 # rounding at all.
 
@@ -907,3 +905,39 @@ def test_a_result_at_exactly_its_deadline_is_late(
         assert assistant_rows(session) == []
     else:
         assert a_runtime(client).send(session, "go").text == "done"
+
+
+# A client stops at the instant its deadline falls: started + D on the same
+# clock. For a D that binary cannot represent, (started + D) - started can come
+# out below D (1000.0 + 0.3 - 1000.0 < 0.3), so a deadline decided by
+# subtraction let such a stop escape raw and took such a result as on time.
+# The runtime decides against the instant itself, which is exact.
+@pytest.mark.parametrize("seconds", [0.3, 2.3], ids=["0.3", "2.3"])
+def test_a_client_stopping_at_its_deadline_instant_is_the_deadline(
+    clock: FakeClock, seconds: float
+) -> None:
+    assert (clock.now + seconds) - clock.now < seconds
+
+    def client(request: LlmRequest) -> LlmResponse:
+        assert request.step_deadline == seconds
+        clock.now += request.step_deadline
+        raise StreamStopped("partial")
+
+    session = a_session().with_step_deadline(seconds)
+    with pytest.raises(HarnessError) as raised:
+        a_runtime(client).send(session, "go")
+    assert raised.value.code == "step_deadline_exceeded"
+    assert isinstance(raised.value.__cause__, StreamStopped)
+
+
+@pytest.mark.parametrize("seconds", [0.3, 2.3], ids=["0.3", "2.3"])
+def test_a_result_at_its_deadline_instant_is_late(clock: FakeClock, seconds: float) -> None:
+    def client(request: LlmRequest) -> LlmResponse:
+        clock.now += seconds
+        return DONE
+
+    session = a_session().with_step_deadline(seconds)
+    with pytest.raises(HarnessError) as raised:
+        a_runtime(client).send(session, "go")
+    assert raised.value.code == "step_deadline_exceeded"
+    assert assistant_rows(session) == []

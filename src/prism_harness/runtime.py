@@ -1599,7 +1599,12 @@ class AgentRuntime:
             deadline = step_deadline_for(self._requested_step_deadline(session, mode), run)
             if deadline is not None:
                 object.__setattr__(request, "_step_deadline", deadline.seconds)
+            # The deadline is an instant on the step clock, computed once: a
+            # client stops at started + D, and (started + D) - started can come
+            # out below D for a D binary cannot represent, so it is never
+            # decided by subtraction.
             started = step_deadline_module.clock()
+            deadline_at = None if deadline is None else started + deadline.seconds
             try:
                 response = self._client(request)
             except Exception as failure:
@@ -1608,7 +1613,8 @@ class AgentRuntime:
                 # failure, and fails the run as it always did.
                 if (
                     deadline is None
-                    or step_deadline_module.clock() - started < deadline.seconds
+                    or deadline_at is None
+                    or step_deadline_module.clock() < deadline_at
                     or not is_deadline_failure(failure)
                 ):
                     raise
@@ -1633,7 +1639,11 @@ class AgentRuntime:
                 return self._ran_out_of_time(
                     session, run_id, called, text, run, schema, partial_text_of(failure), stopped_by
                 )
-            if deadline is not None and step_deadline_module.clock() - started >= deadline.seconds:
+            if (
+                deadline is not None
+                and deadline_at is not None
+                and step_deadline_module.clock() >= deadline_at
+            ):
                 # The client ignored the deadline: its result came too late and
                 # is refused, never recorded or returned (as the TypeScript port
                 # drops a late answer). It was paid for, so it is charged.

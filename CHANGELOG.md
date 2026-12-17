@@ -30,6 +30,11 @@
   float's range, a bool or a string) is charged as unmetered, on time as well as
   late, so a cost cap fails closed on it rather than failing open or crashing
   `send()`; the ledger itself refuses such a value.
+- The deadline is one instant on the step clock (start plus the deadline),
+  computed once. A client that stops at exactly that instant is the deadline,
+  and an answer at it is late, whatever the deadline's value: deciding by
+  subtraction let a stop at the instant escape as the client's raw error for a
+  deadline binary cannot represent (0.3, 2.3).
 
 ### Changed
 
