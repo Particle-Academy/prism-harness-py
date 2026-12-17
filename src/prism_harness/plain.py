@@ -39,7 +39,13 @@ _ROW_VALUES = (
     ("tool_approval_requests", APPROVAL_REQUEST),
     ("tool_results", TOOL_RESULT),
     ("tool_approval_responses", DECISION),
+    # A 0.1.0 thread's separate request row (``type: tool_approval_request``).
+    ("approvals", APPROVAL_REQUEST),
 )
+
+#: The row type whose own top-level fields are a decision (a 0.3.0 thread's
+#: singular decision row), read as one by every decision reader.
+_DECISION_ROW = "tool_approval_response"
 
 #: The identifier fields of each host value kind: each one present (not
 #: None) must be an exact ``str`` (:func:`exact_text`).
@@ -79,6 +85,8 @@ def stored_ids_exact(row: Any) -> None:
     single = row.get("tool_approval_response")
     if isinstance(single, dict):
         _exact_ids(single, DECISION)
+    if row.get("type") == _DECISION_ROW:
+        _exact_ids(row, DECISION)
 
 
 def _exact_ids(value: Any, kind: str) -> None:
@@ -133,6 +141,10 @@ def host_row(row: Any) -> Any:
     single = fields.get("tool_approval_response")
     if isinstance(single, dict):
         fields["tool_approval_response"] = checked_form(single, DECISION)
+    if fields.get("type") == _DECISION_ROW:
+        # The row IS the decision: its approval id read as the readers read
+        # it, before it is flattened to its stored form.
+        _exact_ids(fields, DECISION)
     return entry_form(fields)
 
 
