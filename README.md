@@ -444,6 +444,10 @@ the same JSON the PHP reference's `PromptLayout::toArray()` returns:
   `{origin, location, reason, step}` for a breakpoint. It holds codes only,
   never the tool output itself. An empty report sends no event. A listener
   that raises is warned about like any other, and the request is still sent.
+  The harness stores a tool's result as a JSON string, and core cannot see a
+  mark inside a string: your client must decode JSON-string tool output into
+  its structure before handing it to core, or core neither removes nor
+  reports the marks in it.
 
 Provider content the harness stores and replays (`content_blocks`,
 `thinking_blocks`, `provider_tool_results`) never keeps a cache mark of its

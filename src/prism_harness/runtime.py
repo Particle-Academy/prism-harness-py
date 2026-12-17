@@ -276,6 +276,17 @@ _TURN_RUN: ContextVar[tuple[str, RunContext, str] | None] = ContextVar(
 )
 
 
+#: The keys of core's dropped-mark shapes, in core's order: a tool-output mark
+#: has ``type`` and ``id``, a dropped breakpoint ``location``. Only these reach
+#: the event: a key a mark adds beyond them is never passed on.
+_CORE_MARK_KEYS = ("origin", "location", "reason", "type", "id", "step")
+
+
+def _core_mark(given: Mapping[str, Any]) -> dict[str, Any]:
+    """Core's keys of one dropped mark, those present only."""
+    return {key: given[key] for key in _CORE_MARK_KEYS if key in given}
+
+
 def current_turn_run_id(session_key: str) -> str | None:
     """The run id of the turn on that session whose tools are running now, or
     None outside one. Internal: the subagent runner marks the context it starts
@@ -2523,7 +2534,7 @@ class AgentRuntime:
         agent = session.agent
 
         def heard(dropped: Sequence[Any]) -> None:
-            marks = [dict(mark.to_dict()) for mark in dropped]
+            marks = [_core_mark(mark.to_dict()) for mark in dropped]
             if not marks:
                 return
             self._emit(
