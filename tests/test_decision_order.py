@@ -114,49 +114,67 @@ class Rig:
         ]
 
 
-def test_two_concurrent_decisions_on_one_id_record_exactly_one(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [(False, True), (True, False), (True, True), (False, False)],
+    ids=["deny-then-approve", "approve-then-deny", "approve-twice", "deny-twice"],
+)
+def test_two_concurrent_decisions_on_one_id_are_serialised(
+    monkeypatch: pytest.MonkeyPatch, first: bool, second: bool
 ) -> None:
+    """Two decisions on one id at once, in a FORCED order: the first holds the
+    session lock at its pending check until the second is waiting on it. The
+    second is judged on what the first wrote: refused, unless it is a deny
+    after an approve, which is recorded and revokes it (denial wins). Either
+    way the call runs only when the one standing decision approves it.
+
+    (The order used to be left to the scheduler, and the test assumed the deny
+    went first; a runner where the approve won read the revoking deny as a
+    double decision.)"""
     rig = Rig()
     approval = rig.pause()
-
-    # Hold each decision between its pending check and its write, so both
-    # checks happen before either write unless the two are serialised.
-    barrier = threading.Barrier(2, timeout=2)
     original = pending_approval_ids
+    entered = threading.Event()
+    release = threading.Event()
 
     def held(rows: Sequence[Any]) -> list[str]:
         pending = original(rows)
-        try:
-            barrier.wait()
-        except threading.BrokenBarrierError:
-            pass
+        if not entered.is_set():
+            entered.set()
+            release.wait(5)
         return pending
 
     monkeypatch.setattr("prism_harness.runtime.pending_approval_ids", held)
-
-    outcomes: dict[bool, str] = {}
+    outcomes: list[tuple[bool, str]] = []
 
     def decide(approved: bool) -> None:
         try:
             record_approval(rig.session, approval, approved, None if approved else "no")
-            outcomes[approved] = "recorded"
+            outcomes.append((approved, "recorded"))
         except HarnessError as error:
-            outcomes[approved] = error.code
+            outcomes.append((approved, error.code))
 
-    threads = [threading.Thread(target=decide, args=(answer,)) for answer in (False, True)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(10)
+    one = threading.Thread(target=decide, args=(first,))
+    one.start()
+    assert entered.wait(5)
+    two = threading.Thread(target=decide, args=(second,))
+    two.start()
+    # The second is now waiting on the session lock (or about to): let the
+    # first write.
+    release.set()
+    one.join(10)
+    two.join(10)
 
-    assert sorted(outcomes.values()) == ["approval_not_pending", "recorded"]
-    assert len(rig.decisions()) == 1
+    revokes = first is True and second is False
+    assert outcomes == [
+        (first, "recorded"),
+        (second, "recorded" if revokes else "approval_not_pending"),
+    ]
+    assert [d["approved"] for d in rig.decisions()] == ([True, False] if revokes else [first])
 
     monkeypatch.setattr("prism_harness.runtime.pending_approval_ids", original)
     rig.agent.send(rig.session, "")
-    recorded = rig.decisions()[0]["approved"]
-    assert rig.ran == (["x"] if recorded else [])
+    assert rig.ran == (["x"] if first and second else [])
 
 
 def _record(rig: Rig, decisions: list[dict[str, Any]], separate: bool) -> None:
