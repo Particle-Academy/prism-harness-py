@@ -613,7 +613,7 @@ deployment:
 harness = PrismHarness(..., runs={"installation_id": "billing-prod"})
 
 # On one host, on a schedule:
-harness.run_reaper(events=events).sweep()          # or sweep(dry_run=True)
+harness.run_reaper(events=events).sweep()  # or sweep(dry_run=True)
 
 # On EVERY worker host, as its own scheduled process (never inside a worker):
 harness.beat_workers()
