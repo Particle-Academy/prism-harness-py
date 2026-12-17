@@ -15,6 +15,7 @@ refusal. Test names mirror the reference's ChildCallRevocationTest.
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -25,6 +26,7 @@ import pytest
 from prism_harness import (
     AgentRuntime,
     FileSessionStore,
+    HarnessError,
     HarnessEvents,
     LlmResponse,
     LlmToolCall,
@@ -37,9 +39,12 @@ from prism_harness import (
     Session,
     SubagentRunner,
     ToolAuthorizer,
+    ToolCallInput,
     ToolRegistry,
     record_approval,
 )
+from prism_harness.thread import ThreadMessage
+from prism_harness.thread_rows import assistant_row, pending_approval_ids
 
 FAILED = "Not run: the run this call was approved in ended failed."
 UNACCOUNTED = "Not run: the run this call was approved in cannot be accounted for."
@@ -217,6 +222,51 @@ def _failed(
     return asked, run["id"]
 
 
+PARK_MARK = "harness_park_mark"
+UNSUPPLIED = "harness_unsupplied"
+
+
+def _edit_step(
+    rig: Rig, edit: Callable[[dict[str, Any]], dict[str, Any]], session: Session | None = None
+) -> None:
+    """Edit the stored payload of the paused step row in place."""
+    key = f"{(session or rig.session()).key()}:thread"
+    stored = rig.store.get(key) or {}
+    entries = stored.get("messages") or []
+    for entry in reversed(entries):
+        if entry["message"].get("tool_approval_requests"):
+            entry["message"] = edit(json.loads(json.dumps(entry["message"])))
+            rig.store.put(key, stored)
+            return
+    raise AssertionError("No parked step row.")
+
+
+def _legacy(message: dict[str, Any]) -> dict[str, Any]:
+    """A step written before the park mark and its stamp existed."""
+    message.pop(PARK_MARK, None)
+    message.pop(UNSUPPLIED, None)
+    return message
+
+
+def _step_row(session: Session) -> ThreadMessage:
+    for entry in reversed(session.thread().messages()):
+        if entry.message.get("tool_approval_requests"):
+            return entry
+    raise AssertionError("No parked step row.")
+
+
+def _assert_marked(store: FileSessionStore, session: Session) -> None:
+    """A session's paused step carries a mark, and its parking run's record the same one."""
+    step = _step_row(session)
+    mark = step.message.get(PARK_MARK)
+    runs = (store.get(f"{session.key()}:run-trees") or {}).get("runs") or {}
+
+    assert step.written_by_harness
+    assert isinstance(mark, str) and re.fullmatch("[0-9a-f]{32}", mark)
+    assert step.run_id is not None
+    assert runs[step.run_id].get("park_mark") == mark
+
+
 def _last_results(rig: Rig) -> dict[str, str]:
     return {name: results[-1] for name, results in rig.results().items()}
 
@@ -310,9 +360,11 @@ def test_never_runs_an_approval_whose_run_record_was_lost_trimmed_or_edited(
 def test_never_runs_an_approval_once_the_failed_run_id_is_begun_again_q3() -> None:
     rig = _rig()
     _asked, failed = _failed(rig)
-    rig.session().begin_run(failed, "work", "anthropic", "m", "none", 0)
-
-    # The entry is merged, never replaced: its marks survive.
+    # A stored step names the failed run: its id is never begun again, so its
+    # record keeps its marks.
+    with pytest.raises(HarnessError) as refused:
+        rig.session().begin_run(failed, "work", "anthropic", "m", "none", 0)
+    assert refused.value.code == "run_id_taken"
     assert rig.records()[failed].get("ended") == "failed"
     _continued(rig)
 
@@ -322,14 +374,15 @@ def test_never_runs_an_approval_once_the_failed_run_id_is_begun_again_q3() -> No
 @pytest.mark.parametrize(
     "drop_all", [False, True], ids=["its own entry missing", "no record at all"]
 )
-def test_still_resumes_the_current_parked_run_when_it_never_had_a_run_record(
+def test_still_resumes_a_legacy_parked_run_that_never_had_a_run_record(
     drop_all: bool,
 ) -> None:
     rig = _rig(revoked=None)
     asked = (rig.session().run() or {})["id"]
+    # Written before the run record and the park mark existed.
+    _edit_step(rig, _legacy)
 
     def edit(stored: dict[str, Any]) -> dict[str, Any] | None:
-        # Written before the run record existed.
         if drop_all:
             return None
         _runs(stored).pop(asked, None)
@@ -348,6 +401,9 @@ def test_refuses_a_parked_run_that_never_had_a_run_record_once_the_run_resuming_
     rig = _rig()
 
     def drop(asked: str) -> None:
+        # A legacy step: written before the park mark existed.
+        _edit_step(rig, _legacy)
+
         def edit(stored: dict[str, Any]) -> dict[str, Any]:
             _runs(stored).pop(asked, None)
             return stored
@@ -419,3 +475,200 @@ def test_ends_a_top_level_approval_with_a_run_that_failed_resolving_it_q7() -> N
 
     assert rig.handlers == {"alpha": 1, "bravo": 0, "charlie": 0}
     assert _last_results(rig).get("charlie") == FAILED
+
+
+# The park mark. The run's own park carries a fresh mark in its step row and in
+# the parking run's durable record. A step this build parked resumes only when
+# the asking run's record carries the same mark.
+
+
+def test_r5b_never_runs_a_consumed_approval_after_the_record_is_lost_and_the_asking_run_id_is_begun_again() -> (
+    None
+):
+    rig = _rig()
+    asked, _failed_run = _failed(rig)
+    _edit_record(rig, lambda stored: None)
+
+    # A run id a stored step names is never begun again.
+    with pytest.raises(HarnessError) as refused:
+        rig.session().begin_run(asked, "work", "anthropic", "m", "none", 0)
+    assert refused.value.code == "run_id_taken"
+    _continued(rig)
+
+    assert rig.handlers == {"alpha": 1, "bravo": 0, "charlie": 0}
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"tree": "none", "depth": 0, "seq": 1},
+        {"tree": "none", "depth": 0, "seq": 1, "park_mark": "0" * 32},
+    ],
+    ids=["bare entry", "another mark"],
+)
+def test_r5b_never_runs_a_consumed_approval_from_an_asking_run_record_recreated_without_its_park_mark(
+    entry: dict[str, Any],
+) -> None:
+    rig = _rig()
+    asked, _failed_run = _failed(rig)
+    # The store loses the record, and something writes the asking run's entry
+    # back without the step's mark.
+    _edit_record(rig, lambda stored: {"seq": 1, "runs": {asked: entry}})
+    _continued(rig)
+
+    assert rig.handlers == {"alpha": 1, "bravo": 0, "charlie": 0}
+    assert _last_results(rig).get("charlie") == UNACCOUNTED
+
+
+def test_r5b_never_recreates_a_lost_asking_run_record_from_the_step_mark() -> None:
+    rig = _rig()
+    asked, _failed_run = _failed(rig)
+    mark = _step_row(rig.session()).message.get(PARK_MARK)
+    assert isinstance(mark, str)
+    _edit_record(rig, lambda stored: None)
+
+    rig.session().remember_park_mark(asked, mark)
+    assert asked not in rig.records()
+    _continued(rig)
+
+    assert rig.handlers == {"alpha": 1, "bravo": 0, "charlie": 0}
+
+
+def test_refuses_a_step_this_build_parked_once_the_asking_run_lost_its_record_even_when_the_resume_continues_it() -> (
+    None
+):
+    rig = _rig(revoked=None)
+    asked = (rig.session().run() or {})["id"]
+
+    def edit(stored: dict[str, Any]) -> dict[str, Any]:
+        _runs(stored).pop(asked, None)
+        return stored
+
+    _edit_record(rig, edit)
+    rig.approve_all()
+    rig.resume()
+
+    assert rig.handlers == {"alpha": 0, "bravo": 0, "charlie": 0}
+    assert _last_results(rig).get("alpha") == UNACCOUNTED
+
+
+@pytest.mark.skip(
+    reason="needs the park stamp (harness_unsupplied), which this port gains with the round-18 PR"
+)
+def test_refuses_a_step_this_build_parked_whose_mark_was_removed_even_with_its_record_intact() -> (
+    None
+):
+    raise AssertionError("pending the park stamp")
+
+
+@pytest.mark.skip(
+    reason="needs the park stamp (harness_unsupplied), which this port gains with the round-18 PR"
+)
+def test_refuses_a_marked_step_that_lost_its_stamp_as_tampered_never_as_legacy() -> None:
+    raise AssertionError("pending the park stamp")
+
+
+def _top_rig(calls: Callable[[int], list[str]]) -> tuple[AgentRuntime, FileSessionStore, Session]:
+    """A top-level session in mode ``top`` (alpha and bravo gated); request n asks ``calls(n)``."""
+    count = {"n": 0}
+
+    def client(_request: Any) -> LlmResponse:
+        count["n"] += 1
+        names = calls(count["n"])
+        if not names:
+            return LlmResponse(text="done", finish_reason="stop")
+        return LlmResponse(
+            text="",
+            finish_reason="tool_calls",
+            tool_calls=[LlmToolCall(f"{name}_{count['n']}", name, {}) for name in names],
+        )
+
+    modes = ModeRegistry(
+        {
+            "default": "top",
+            "modes": {
+                "top": {
+                    "system_prompt": "Top.",
+                    "tools": ["alpha", "bravo"],
+                    "max_steps": 30,
+                    "requires_approval": ["alpha", "bravo"],
+                }
+            },
+        }
+    )
+    registry = ToolRegistry()
+    handlers = {"alpha": 0, "bravo": 0}
+    for name in ("alpha", "bravo"):
+        registry.register(_Probe(name, handlers))
+    runtime = AgentRuntime(client=client, modes=modes, tools=registry)
+    store = FileSessionStore(tempfile.mkdtemp(prefix="g500pm-"))
+    harness = PrismHarness(
+        drivers={"memory": MemorySessionStore, "files": lambda: store},
+        stores={"ephemeral": "files", "durable": "files"},
+    )
+    session = harness.for_(Participant("User", 2)).session("top").using_mode("top")
+    return runtime, store, session
+
+
+def _pending(session: Session) -> list[str]:
+    return pending_approval_ids(session.thread().rows())
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["runtime park", "host-step park", "subagent child", "re-park after partial decisions"],
+)
+def test_writes_the_park_mark_on_every_park_path(path: str) -> None:
+    if path == "subagent child":
+        rig = _rig(revoked=None)
+        _assert_marked(rig.store, rig.session())
+        return
+    runtime, store, session = _top_rig(
+        (lambda n: ["alpha"])
+        if path == "host-step park"
+        else (lambda n: ["alpha", "bravo"] if n == 1 else ["bravo"])
+    )
+    if path == "host-step park":
+        # A host step with a pending approval: the runtime's resume parks again.
+        session.thread().record(
+            [
+                {"type": "user", "content": "hi"},
+                assistant_row(
+                    "",
+                    [ToolCallInput(id="call_h", name="alpha", arguments={})],
+                    {},
+                    [{"approval_id": "apr_h", "tool_call_id": "call_h", "arguments_format": 1}],
+                ),
+            ]
+        )
+        record_approval(session, "apr_h", True)
+        runtime.send(session, "")
+        assert len(_pending(session)) == 1
+        _assert_marked(store, session)
+        return
+    runtime.send(session, "go")
+    _assert_marked(store, session)
+    if path == "re-park after partial decisions":
+        first = _pending(session)[0]
+        # One of the two decided: the resume answers the other, and its own
+        # model step parks again, under the resuming run.
+        record_approval(session, first, True)
+        runtime.send(session, "")
+        assert len(_pending(session)) == 1
+        _assert_marked(store, session)
+
+
+def test_a_host_written_step_carries_no_park_mark_and_a_host_cannot_give_it_one() -> None:
+    _runtime, _store, session = _top_rig(lambda n: [])
+    row = assistant_row(
+        "",
+        [ToolCallInput(id="call_h", name="alpha", arguments={})],
+        {},
+        [{"approval_id": "apr_h", "tool_call_id": "call_h", "arguments_format": 1}],
+    )
+    row[PARK_MARK] = "f" * 32
+    session.thread().record([{"type": "user", "content": "hi"}, row], "run_" + "1" * 24)
+
+    step = _step_row(session)
+    assert not step.written_by_harness
+    assert PARK_MARK not in step.message
