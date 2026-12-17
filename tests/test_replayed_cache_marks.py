@@ -207,3 +207,152 @@ def test_a_row_stored_with_marks_before_this_rule_is_read_without_them_by_every_
     assert len(rig.requests) == 1
     assert marks(rig.requests[0].messages) == 0
     assert "web_search_tool_result" in json.dumps(rig.requests[0].messages)
+
+
+# Only structural marks are removed: tool arguments and every other field stay
+# as sent. A tool argument may itself be named cache_control: it is what the
+# model sent and what ran, so it is stored and replayed byte for byte. Only a
+# block's own mark, and the mark of a block inside a provider-tool result, are
+# removed. A thinking signature is never touched.
+SIGNATURE = "EqQBCkYIBxgCKkB/+=sig\u00e9"
+
+
+def structural_stored() -> dict[str, Any]:
+    return {
+        "content_blocks": [
+            {"type": "thinking", "thinking": "plan", "signature": SIGNATURE, "cache_control": MARK},
+            {
+                "type": "tool_use",
+                "id": "tu_1",
+                "name": "remember",
+                "input": {"cache_control": {"type": "ephemeral", "ttl": "1h"}, "note": "keep"},
+                "cache_control": MARK,
+            },
+            {
+                "type": "server_tool_use",
+                "id": "srv_1",
+                "name": "web_search",
+                "input": {"query": "q", "cache_control": "literal"},
+            },
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srv_1",
+                "cache_control": MARK,
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "url": "https://example.invalid",
+                        "encrypted_content": "abc",
+                        "cache_control": MARK,
+                    }
+                ],
+            },
+        ],
+        "thinking_blocks": [
+            {"type": "thinking", "thinking": "plan", "signature": SIGNATURE, "cache_control": MARK}
+        ],
+        "provider_tool_results": [
+            {
+                "type": "web_fetch_tool_result",
+                "tool_use_id": "srv_2",
+                "cache_control": MARK,
+                "content": [
+                    {
+                        "type": "document",
+                        "source": {"type": "text", "data": "d"},
+                        "cache_control": MARK,
+                    }
+                ],
+            }
+        ],
+    }
+
+
+STRUCTURAL_EXPECTED: dict[str, Any] = {
+    "content_blocks": [
+        {"type": "thinking", "thinking": "plan", "signature": SIGNATURE},
+        {
+            "type": "tool_use",
+            "id": "tu_1",
+            "name": "remember",
+            "input": {"cache_control": {"type": "ephemeral", "ttl": "1h"}, "note": "keep"},
+        },
+        {
+            "type": "server_tool_use",
+            "id": "srv_1",
+            "name": "web_search",
+            "input": {"query": "q", "cache_control": "literal"},
+        },
+        {
+            "type": "web_search_tool_result",
+            "tool_use_id": "srv_1",
+            "content": [
+                {
+                    "type": "web_search_result",
+                    "url": "https://example.invalid",
+                    "encrypted_content": "abc",
+                }
+            ],
+        },
+    ],
+    "thinking_blocks": [{"type": "thinking", "thinking": "plan", "signature": SIGNATURE}],
+    "provider_tool_results": [
+        {
+            "type": "web_fetch_tool_result",
+            "tool_use_id": "srv_2",
+            "content": [{"type": "document", "source": {"type": "text", "data": "d"}}],
+        }
+    ],
+}
+
+
+def structural_step() -> dict[str, Any]:
+    return {
+        "type": "assistant",
+        "content": "Noted.",
+        "tool_calls": [],
+        "additional_content": structural_stored(),
+        "tool_approval_requests": [],
+    }
+
+
+def test_on_write_a_tool_input_named_cache_control_is_kept_block_and_nested_result_marks_go_signature_unchanged() -> (
+    None
+):
+    rig = Rig(lambda _call: LlmResponse(text="Done.", finish_reason="stop"))
+    session = rig.session()
+    session.thread().record([{"type": "user", "content": "Hi"}, structural_step()])
+
+    raw = rig.durable.get(session.thread().key)
+    assert raw is not None
+    stored = raw["messages"][1]["message"]["additional_content"]
+    assert json.dumps(stored) == json.dumps(STRUCTURAL_EXPECTED)
+
+
+def test_on_read_a_row_stored_earlier_reads_the_same_way_through_every_reader() -> None:
+    rig = Rig(lambda _call: LlmResponse(text="Done.", finish_reason="stop"))
+    session = rig.session()
+    rig.durable.put(
+        session.thread().key,
+        {
+            "messages": [
+                {
+                    "position": 1,
+                    "message": {"type": "user", "content": "Hi"},
+                    "run_id": None,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "position": 2,
+                    "message": structural_step(),
+                    "run_id": None,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                },
+            ]
+        },
+    )
+
+    read = session.thread().messages()[1].message["additional_content"]
+    assert json.dumps(read) == json.dumps(STRUCTURAL_EXPECTED)
+    row = next(row for row in session.thread().rows() if row.get("type") == "assistant")
+    assert json.dumps(row["additional_content"]) == json.dumps(STRUCTURAL_EXPECTED)
