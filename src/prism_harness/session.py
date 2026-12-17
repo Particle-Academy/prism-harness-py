@@ -1309,13 +1309,13 @@ def _stored_pair(value: object, first: str, second: str) -> dict[str, str] | Non
 
 _MAX_SAFE_INTEGER = 2**53 - 1
 
-#: The mark a runner start puts on everything it writes before its task row
-#: (G-387 round 9): the start's run id. Absent to every reader until that run's
-#: task row is in the thread.
 #: The held-cancel marks kept per session (the reference bounds them to its
 #: RUN_HISTORY, 20).
 HELD_CANCEL_RUNS = 20
 
+#: The mark a runner start puts on everything it writes before its task row
+#: (G-387 round 9): the start's run id. Absent to every reader until that run's
+#: task row is in the thread.
 _PROVISIONAL = "provisional"
 
 #: Beside a provisional run state: the run it replaced, read meanwhile.
