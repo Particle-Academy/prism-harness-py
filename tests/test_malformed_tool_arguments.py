@@ -157,6 +157,10 @@ def test_runs_an_empty_form_as_no_arguments(arguments: Any, no_network: None) ->
     assert outcome["crash"] is None
     assert len(outcome["requests"]) == 2
     assert outcome["received"] == [{}]
+    # Stored as no arguments, never as the unusable marker.
+    (step,) = [r for r in outcome["rows"] if r.get("type") == "assistant" and r.get("tool_calls")]
+    assert step["tool_calls"][0]["arguments"] == {}
+    assert "arguments_malformed" not in step["tool_calls"][0]
 
 
 def test_reads_json_text_naming_values(no_network: None) -> None:
