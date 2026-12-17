@@ -16,6 +16,7 @@ from prism_harness.thread_rows import (
     HARNESS,
     REPLACED_STEP,
     bound_step,
+    offer_digest,
     superseding_denials,
 )
 
@@ -53,6 +54,27 @@ def _with_park_mark(message: dict[str, Any], harness: bool) -> dict[str, Any]:
 #: each row's stored position) and returns: the rows to write, or None to
 #: write nothing.
 Guard = Callable[[list[dict[str, Any]], list[int]], Sequence[dict[str, Any]] | None]
+
+
+#: The park mark and offer digest the last write the runtime made in each run
+#: parked with, as that write made them: filled only by the in-run write that
+#: stored the park row, taken (and removed) by
+#: :meth:`~prism_harness.session.Session.remember_park_mark`. No caller
+#: supplies either value (the reference's ``Thread::takeParkedIn``).
+_PARKED_IN: dict[str, tuple[str, str]] = {}
+
+
+def _note_parked(run_id: str, appended: Sequence[Mapping[str, Any]]) -> None:
+    for entry in appended:
+        message = entry.get("message")
+        if isinstance(message, dict) and isinstance(message.get(PARK_MARK_KEY), str):
+            _PARKED_IN[run_id] = (message[PARK_MARK_KEY], offer_digest(message))
+
+
+def _take_parked_in(run_id: str) -> tuple[str, str] | None:
+    """The park the last write in run ``run_id`` made, removed as it is read;
+    None when none. Internal."""
+    return _PARKED_IN.pop(run_id, None)
 
 
 def _record_in_run(
@@ -254,6 +276,8 @@ class Thread:
             ]
             document = {**stored, "messages": [*existing, *appended]}
             self._store.put(self._key, document)
+            if inside is not None:
+                _note_parked(inside, appended)
 
             return [self._to_message(entry) for entry in appended]
 

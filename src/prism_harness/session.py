@@ -17,7 +17,7 @@ from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, 
 from prism_harness.errors import HarnessError
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
-from prism_harness.thread import Thread
+from prism_harness.thread import Thread, _take_parked_in
 
 __all__ = ["Participant", "Session"]
 
@@ -1041,12 +1041,19 @@ class Session:
         record = self._run_records().get(run_id)
         return not (isinstance(record, dict) and record.get("ended") == "failed")
 
-    def remember_park_mark(self, run_id: str, mark: str, offer: str | None = None) -> None:
-        """Keep the mark run ``run_id`` wrote on the step it parked, in that
-        run's durable record. Only for the live running run the slot holds,
-        and only into a record that run already has: never creates one.
+    def remember_park_mark(self, run_id: str) -> None:
+        """Keep the mark run ``run_id`` wrote on the step it parked, and the
+        digest of the offer it parked with, in that run's durable record:
+        both as the parking write made them, never from a caller, so no public
+        call sets or replaces either. Only for the live running run the slot
+        holds, and only into a record that run already has: never creates
+        one.
 
-        Internal: written by the runtime after its own park write."""
+        Internal: called by the runtime after its own in-run writes."""
+        parked = _take_parked_in(run_id)
+        if parked is None:
+            return
+        mark, offer = parked
         slot = self.state().get("run")
         if (
             not isinstance(slot, dict)
@@ -1055,9 +1062,7 @@ class Session:
             or not isinstance(self._run_records().get(run_id), dict)
         ):
             return
-        self._update_run_record(
-            run_id, {"park_mark": mark, **({"park_offer": offer} if offer is not None else {})}
-        )
+        self._update_run_record(run_id, {"park_mark": mark, "park_offer": offer})
 
     def park_record(self, asked_run_id: str) -> tuple[str | None, str | None] | None:
         """The park mark and offer digest run ``asked_run_id``'s record keeps, or None

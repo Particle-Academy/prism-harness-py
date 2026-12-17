@@ -139,7 +139,7 @@ def exercise(
             written = _record_in_run(session.thread(), [row], "seeded-run")
             mark = written[-1].message.get("harness_park_mark")
             assert isinstance(mark, str)
-            session.remember_park_mark("seeded-run", mark)
+            session.remember_park_mark("seeded-run")
             session.complete_run("seeded-run", "awaiting_approval")
             pending_id = "approval-1"
         else:

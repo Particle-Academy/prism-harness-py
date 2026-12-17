@@ -69,7 +69,6 @@ from prism_harness.thread_rows import (
     first_decisions,
     last_tool_step,
     new_results,
-    offer_digest,
     owned_rows,
     paired_requests,
     paused_approval_row,
@@ -1670,12 +1669,11 @@ class AgentRuntime:
                         if isinstance(tree, dict):
                             row["harness_tree"] = {"session": tree["session"], "run": tree["run"]}
             written = _record_in_run(thread, [row], run_id)
-            # The park mark this write gave the step, kept in the parking
-            # run's durable record: taken from the write that parked, never
-            # read back from the stored row.
-            park_mark = written[-1].message.get(PARK_MARK_KEY) if written else None
-            if isinstance(park_mark, str):
-                session.remember_park_mark(run_id, park_mark, offer_digest(written[-1].message))
+            # The park mark this write gave the step, and the digest of the
+            # offer it stored, kept in the parking run's durable record: taken
+            # from the write that parked, never read back from the stored row
+            # and never from a caller.
+            session.remember_park_mark(run_id)
             # Where this step sits: its own result row names it (G-387 round
             # 15), so the result answers it wherever another writer's row
             # lands before it.

@@ -563,7 +563,7 @@ def test_r5b_never_recreates_a_lost_asking_run_record_from_the_step_mark() -> No
     assert isinstance(mark, str)
     _edit_record(rig, lambda stored: None)
 
-    rig.session().remember_park_mark(asked, mark)
+    _caller_remembers(rig.session(), asked, mark, "")
     assert asked not in rig.records()
     _continued(rig)
 
