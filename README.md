@@ -446,7 +446,7 @@ Each request carries its own copy of the layout, so a client may change it
 freely. A client that predates the layout reads `system_prompt` and is unchanged.
 
 Anything Prism core drops while it builds a request is reported in a
-`ProviderCacheMarksDropped` event (`type` `provider_cache_marks_dropped`), once
+`ProviderCacheMarksDropped` event (`type` `provider.cache_marks_dropped`), once
 for each request that dropped something, just before it is sent. This covers
 marks in tool output, which are data and never a breakpoint, and breakpoints
 Anthropic's budget gave up. The report reaches the harness through your client.

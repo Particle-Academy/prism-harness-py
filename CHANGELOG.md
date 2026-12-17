@@ -4,7 +4,7 @@
 
 ### Added: prompt caching as intent (G-391.2)
 
-- A `provider_cache_marks_dropped` event (`ProviderCacheMarksDropped`): what
+- A `provider.cache_marks_dropped` event (`ProviderCacheMarksDropped`): what
   Prism core left out of a request it was about to send (marks in tool output,
   breakpoints a provider's budget gave up), once per request that dropped
   anything and never for an empty report. It carries `session_key`, `run_id`,

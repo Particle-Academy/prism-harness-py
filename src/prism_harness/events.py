@@ -195,7 +195,7 @@ class ProviderCacheMarksDropped:
     and the request is still sent.
     """
 
-    type: str = field(default="provider_cache_marks_dropped", init=False)
+    type: str = field(default="provider.cache_marks_dropped", init=False)
     run_id: str = ""
     session_key: str = ""
     provider: str = ""
