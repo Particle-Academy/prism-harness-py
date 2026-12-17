@@ -20,7 +20,7 @@ from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, 
 from prism_harness.errors import HarnessError
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
-from prism_harness.thread import _CONCURRENT, _LEASES, Thread
+from prism_harness.thread import _CONCURRENT, _LEASES, Thread, ThreadMessage
 
 __all__ = ["Participant", "Session"]
 
@@ -243,15 +243,16 @@ class Session:
         """Set the session's mode. Written by the host, it is confirmed: any
         mark a runner start left on the mode goes with the old value."""
         self._assert_writable()
-        state = {
-            name: value
-            for name, value in self.state().items()
-            if name not in (_MODE_PROVISIONAL, _MODE_PRIOR)
-        }
-        state["mode"] = mode
-        self._ephemeral.put(self._ephemeral_key(), state, self._ttl_seconds)
-        self._cached_state = state
-        return self
+        return self._update_state(
+            lambda state: {
+                **{
+                    name: value
+                    for name, value in state.items()
+                    if name not in (_MODE_PROVISIONAL, _MODE_PRIOR)
+                },
+                "mode": mode,
+            }
+        )
 
     def model(self) -> str | None:
         return self._read_str("model")
@@ -876,21 +877,21 @@ class Session:
                 )
 
         self._durable.with_lock(key, change, 10, 5)
-        state = dict(self.state())
-        changed = False
-        run = state.get("run")
-        if isinstance(run, dict) and run.get("id") == run_id and _PROVISIONAL in run:
-            state["run"] = {
-                name: value for name, value in run.items() if name not in (_PROVISIONAL, _PREVIOUS)
-            }
-            changed = True
-        if state.get(_MODE_PROVISIONAL) == run_id:
-            state.pop(_MODE_PROVISIONAL, None)
-            state.pop(_MODE_PRIOR, None)
-            changed = True
-        if changed:
-            self._ephemeral.put(self._ephemeral_key(), state, self._ttl_seconds)
-            self._cached_state = state
+
+        def confirmed(state: dict[str, Any]) -> dict[str, Any]:
+            run = state.get("run")
+            if isinstance(run, dict) and run.get("id") == run_id and _PROVISIONAL in run:
+                state["run"] = {
+                    name: value
+                    for name, value in run.items()
+                    if name not in (_PROVISIONAL, _PREVIOUS)
+                }
+            if state.get(_MODE_PROVISIONAL) == run_id:
+                state.pop(_MODE_PROVISIONAL, None)
+                state.pop(_MODE_PRIOR, None)
+            return state
+
+        self._update_state(confirmed)
 
     def _child_field(self, name: str) -> Any:
         """A saved child field: from the child key, or, for a child saved
@@ -1178,10 +1179,17 @@ class Session:
 
         wrote: list[bool] = []
 
-        def fence() -> bool:
-            # Consulted by every write the runtime makes as this turn's own.
-            wrote.append(True)
-            return ours()
+        def fence(write: Callable[[], list[ThreadMessage]]) -> list[ThreadMessage]:
+            # Every write the runtime makes as this turn's own, run under the
+            # lease key's lock with the check that the lease is still ours
+            # (G-472 W2b): no worker can take it between the two.
+            def checked() -> list[ThreadMessage]:
+                wrote.append(True)
+                if not ours():
+                    raise HarnessError.session_lock_lost()
+                return write()
+
+            return store.with_lock(key, checked, 10, 5)
 
         leases = _TURN_LEASES.set({**held, self.key(): lease})
         fences = _LEASES.set({**_LEASES.get(), thread_key: fence})
@@ -1254,22 +1262,32 @@ class Session:
             # host's decision while the run runs) it is left standing, and
             # what would act on the run's step refuses ``run_live`` itself.
             mine = _TURN_LEASES.get().get(self.key())
-            current = self._lock_store.get(lease_key)
-            if (
-                mine is not None
-                and isinstance(current, dict)
-                and current.get("token") == mine.token
-            ):
-                fence = mine.token
-            elif _live_lease(current):
-                fence = None
-            else:
-                self._lock_store.put(lease_key, {"token": token})
-                fence = token
 
-            def held() -> bool:
-                now = self._lock_store.get(lease_key)
-                return isinstance(now, dict) and now.get("token") == fence
+            def claim() -> str | None:
+                # Under the lease key's lock, as every lease write is (G-472
+                # W2b): read and claim as one step.
+                current = self._lock_store.get(lease_key)
+                if (
+                    mine is not None
+                    and isinstance(current, dict)
+                    and current.get("token") == mine.token
+                ):
+                    return mine.token
+                if _live_lease(current):
+                    return None
+                self._lock_store.put(lease_key, {"token": token})
+                return token
+
+            fence = self._lock_store.with_lock(lease_key, claim, 10, 5)
+
+            def held(write: Callable[[], list[ThreadMessage]]) -> list[ThreadMessage]:
+                def checked() -> list[ThreadMessage]:
+                    now = self._lock_store.get(lease_key)
+                    if not (isinstance(now, dict) and now.get("token") == fence):
+                        raise HarnessError.session_lock_lost()
+                    return write()
+
+                return self._lock_store.with_lock(lease_key, checked, 10, 5)
 
             entered = _LEASES.set(
                 {**_LEASES.get(), **({f"{self.key()}:thread": held} if fence is not None else {})}
@@ -1309,9 +1327,22 @@ class Session:
 
     def _write(self, key: str, value: Any) -> Session:
         self._assert_writable()
-        state = {**self.state(), key: value}
-        self._ephemeral.put(self._ephemeral_key(), state, self._ttl_seconds)
-        self._cached_state = state
+        return self._update_state(lambda state: {**state, key: value})
+
+    def _update_state(self, change: Callable[[dict[str, Any]], dict[str, Any]]) -> Session:
+        """Change the ephemeral half from what is STORED NOW, never from this
+        instance's cached copy, in one step under its own lock (G-387 round
+        18, G-472 W2a): a value another worker wrote meanwhile (the model,
+        the mode) is never written back over with an older one."""
+        key = self._ephemeral_key()
+
+        def write() -> dict[str, Any]:
+            stored = self._ephemeral.get(key)
+            state = change(dict(stored) if isinstance(stored, dict) else {})
+            self._ephemeral.put(key, state, self._ttl_seconds)
+            return state
+
+        self._cached_state = self._lock_store.with_lock(f"{key}:write", write, 10, 5)
         return self
 
     def _write_capabilities(self, mutate: Callable[[dict[str, Any]], dict[str, Any]]) -> Session:

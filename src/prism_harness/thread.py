@@ -22,11 +22,17 @@ from prism_harness.thread_rows import (
 
 __all__ = ["Thread", "ThreadMessage"]
 
-#: The leases this context holds, by THREAD key: each a check that the lease
-#: the run took on the thread's session is still the session's (G-387 round
-#: 18, A1/G-414). Set by :meth:`~prism_harness.session.Session.lock` for the
+#: A FENCE runs a thread write ATOMICALLY with the check that the lease the
+#: run took on the thread's session is still the session's (G-387 round 18,
+#: A1/G-414, G-472 W2b): under the lease key's own lock, so no other worker
+#: can take the lease between the check and the write. It raises
+#: :meth:`~prism_harness.errors.HarnessError.session_lock_lost` and writes
+#: nothing when the lease is gone.
+Fence = Callable[[Callable[[], "list[ThreadMessage]"]], "list[ThreadMessage]"]
+
+#: The leases this context holds, by THREAD key: each its :data:`Fence`. Set by :meth:`~prism_harness.session.Session.lock` for the
 #: callback it runs, and read only by the runtime's own writes.
-_LEASES: ContextVar[dict[str, Callable[[], bool]]] = ContextVar("_LEASES", default={})  # noqa: B039
+_LEASES: ContextVar[dict[str, Fence]] = ContextVar("_LEASES", default={})  # noqa: B039
 
 #: The threads this context's turns write BESIDE another run that is still
 #: live (its run lease unexpired; G-387 round 18, A10): a new message there
@@ -196,14 +202,12 @@ class Thread:
         run_id: str | None,
         inside: str | None,
         guard: Guard | None = None,
-        fence: Callable[[], bool] | None = None,
+        fence: Fence | None = None,
     ) -> list[ThreadMessage]:
         if not messages and guard is None:
             return []
 
         def append() -> list[ThreadMessage]:
-            if fence is not None and not fence():
-                raise HarnessError.session_lock_lost()
             stored = self._store.get(self._key) or {}
             existing = [
                 entry for entry in (stored.get("messages") or []) if isinstance(entry, dict)
@@ -265,6 +269,10 @@ class Thread:
 
             return [self._to_message(entry) for entry in appended]
 
+        if fence is not None:
+            # The lease check and the write, as ONE step (G-472 W2b).
+            fenced = fence
+            return self._store.with_lock(self._key, lambda: fenced(append))
         return self._store.with_lock(self._key, append)
 
     def clear(self) -> None:

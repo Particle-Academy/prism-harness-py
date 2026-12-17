@@ -961,6 +961,13 @@ class AgentRuntime:
             # included) waives it. A denied tool stays offered (the
             # resolution answers its request), and is never callable without
             # a new approval.
+            # Every tool the MODE offers, whatever this send narrowed it to
+            # and before a resumed step's scope narrows it (G-387 round 18,
+            # E2): an open call of the paused step to any other tool could
+            # never have run. A mode offering "*" names no limit: unknown.
+            mode_offers: set[str] | None = (
+                None if "*" in mode.tools else {*mode.tools, *(tool.name for tool in offered)}
+            )
             person_gated: frozenset[str] = frozenset()
             if scope is not None:
                 names, legacy = scope
@@ -975,6 +982,8 @@ class AgentRuntime:
                     if tool.name in names and ("*" in mode.tools or tool.name in mode.tools)
                 ]
             offered, plan_gates = self._with_plan_tools(session, mode, offered, scope)
+            if mode_offers is not None:
+                mode_offers |= {tool.name for tool in offered}
             called: list[str] = []
 
             if started is None and (run.ledger.cancelled or _time_spent(run)):
@@ -1040,6 +1049,7 @@ class AgentRuntime:
                     called,
                     scope is not None and scope[1],
                     stored if prompt == "" else None,
+                    None if mode_offers is None else frozenset(mode_offers),
                 )
 
             ended: list[ToolCallInput] = []
@@ -2048,6 +2058,7 @@ class AgentRuntime:
         called: list[str],
         legacy_diagnostic_emitted: bool,
         history: list[dict[str, Any]] | None = None,
+        mode_offers: frozenset[str] | None = None,
     ) -> list[HarnessTool]:
         """Act on the decisions recorded for the last turn that stopped for a person.
 
@@ -2232,7 +2243,14 @@ class AgentRuntime:
                 at = _at_position(rows, positions, position)
                 every = [*results, *(entry for _, entry in resolved)]
                 if at is not None:
-                    every.extend(_never_started(rows, at, {index for index, _ in resolved}))
+                    every.extend(
+                        _never_started(
+                            rows,
+                            at,
+                            {index for index, _ in resolved},
+                            mode_offers,
+                        )
+                    )
                 entries = new_results(rows, at, every) if at is not None else every
                 row = tool_result_row(entries, list(decisions.values()))
                 if superseded:
@@ -2582,8 +2600,17 @@ def _at_position(
     return None
 
 
+#: The one outcome of an open call of a resumed step whose tool the mode does
+#: not offer (G-387 round 18, E2; the reference's text): it could never have
+#: run, and it never will.
+NOT_OFFERED_RESULT = "Tool call was not run because its tool is not offered"
+
+
 def _never_started(
-    rows: Sequence[Mapping[str, Any]], at: int, answering: Collection[int]
+    rows: Sequence[Mapping[str, Any]],
+    at: int,
+    answering: Collection[int],
+    mode_offers: Collection[str] | None,
 ) -> list[dict[str, Any]]:
     """The one outcome of each call of the step at ``at`` that no request
     asks about (it needed nobody) and that has neither a started row nor an
@@ -2596,8 +2623,14 @@ def _never_started(
     host's step may have been run by the host. "Not run" is said only by the
     write that knows it (:meth:`AgentRuntime._not_started`, when the started
     write failed), never inferred here; a false "not run" would stand as the
-    call's one outcome and invite the model to run a side effect again."""
-    text = INTERRUPTED_RESULT
+    call's one outcome and invite the model to run a side effect again.
+
+    The one exception (G-387 round 18, E2): a call to a tool the mode does
+    not offer this turn (not registered, or not the mode's; a plan tool, a
+    subagent and ``skill_read`` count as offered) could never have run, so
+    it is answered :data:`NOT_OFFERED_RESULT`, and it never runs. With
+    ``mode_offers`` None (a mode offering "*"), every call reads
+    interrupted."""
     calls = step_calls(rows[at])
     requested = {call for _, call in step_requests(rows, at) if call is not None}
     done = set(call_results(calls, owned_rows(rows, at))) | set(started_calls(rows, at))
@@ -2609,7 +2642,9 @@ def _never_started(
                 arguments=usable_arguments(call.get("arguments")) or {},
                 result_id=call.get("result_id") if isinstance(call.get("result_id"), str) else None,
             ),
-            text,
+            INTERRUPTED_RESULT
+            if mode_offers is None or str(call.get("name") or "") in mode_offers
+            else NOT_OFFERED_RESULT,
         )
         for index, call in enumerate(calls)
         if index not in requested and index not in done and index not in answering
