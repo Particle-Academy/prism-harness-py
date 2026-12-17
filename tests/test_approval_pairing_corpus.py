@@ -42,7 +42,11 @@ from prism_harness import (
     tool_result_row,
 )
 from prism_harness.events import HarnessEvents, ToolApprovalAsked
-from prism_harness.thread_rows import ARGUMENTS_AS_SENT, pending_approval_ids
+from prism_harness.thread_rows import (
+    ARGUMENTS_AS_SENT,
+    pending_approval_ids,
+    standing_decisions,
+)
 
 CORPUS = json.loads(
     (Path(__file__).parent / "fixtures" / "harness-approval-pairing.json").read_text(
@@ -270,6 +274,15 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
                 )
             ]
         )
+    elif supersede == "denied_before_run":
+        # 0.8.0 (denial wins): every pending approval approved through the
+        # decision path with no resume, then denied through it, still before
+        # any resume; then one resume acts on the decision that stands.
+        for approval in pending:
+            record_approval(session, approval.id, True)
+        for approval in pending:
+            record_approval(session, approval.id, False)
+        runtime.send(session, "")
     elif supersede == "denial_after_run":
         # 0.5.0 (G-387 round 16): every pending approval approved, one resume
         # (the calls run), then a host's raw denial of each: recorded after
@@ -359,13 +372,20 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
         runtime.send(session, "")
 
     # What the thread RECORDED for each approval the first step issued, in
-    # issue order: the first answer, or None when none was recorded (0.2.0).
-    recorded: dict[str, bool] = {}
+    # issue order: the decision that STOOD (0.8.0: a denial before the call
+    # ran revokes an approval; otherwise the first answer), or None when none
+    # was recorded (0.2.0).
+    answered: set[str] = set()
     for entry in session.thread().messages():
         if entry.message.get("type") != "tool_result":
             continue
         for response in entry.message.get("tool_approval_responses", []):
-            recorded.setdefault(response["approval_id"], response["approved"] is True)
+            answered.add(response["approval_id"])
+    recorded: dict[str, bool] = {
+        approval_id: decision.get("approved") is True
+        for approval_id, decision in standing_decisions(session.thread().rows()).items()
+        if approval_id in answered
+    }
     ids = issued if window is not None else [approval.id for approval in pending]
     outcome: dict[str, Any] = {
         "approvals": len(ids),
