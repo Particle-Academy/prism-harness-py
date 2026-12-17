@@ -104,6 +104,9 @@ class Rig:
         self.events = HarnessEvents()
         self.heard: list[HarnessEvent] = []
         self.events.listen(self.heard.append)
+        #: How many drop events had been heard when each hook call returned,
+        #: inside the client's call and before the request went out.
+        self.heard_at_send: list[int] = []
         modes = ModeRegistry(
             {
                 "default": "chat",
@@ -143,6 +146,7 @@ class Rig:
         if self.report is not None:
             if not self.sent and hook is not None:
                 hook(self.report)
+                self.heard_at_send.append(len(self.dropped()))
         elif marks and hook is not None:
             hook(marks)
         self.sent.append(request)
@@ -267,6 +271,8 @@ def test_passes_on_only_cores_keys_never_an_extra_one() -> None:
 
     rig.runtime.send(session, "look it up")
 
+    # Heard inside the client's call, before the request was sent.
+    assert rig.heard_at_send == [1]
     events = rig.dropped()
     assert len(events) == 1
     assert events[0].marks == [
@@ -277,6 +283,38 @@ def test_passes_on_only_cores_keys_never_an_extra_one() -> None:
             "id": "toolu_1",
             "step": 0,
         }
+    ]
+    assert "PROMPT-SECRET" not in json.dumps(HarnessEvents.to_dict(events[0]))
+
+
+def test_each_kind_keeps_its_own_keys_never_the_other_kinds() -> None:
+    # The key set is chosen by origin: a mark from tool output never carries a
+    # location, and a breakpoint never carries a type or an id, whatever the
+    # client hands over.
+    rig = Rig("done")
+    session = rig.session("dropped-other-kind")
+    rig.report = [
+        GivenMark(_tool_mark(location="PROMPT-SECRET")),
+        GivenMark(
+            {
+                "origin": "derived",
+                "location": "messages.1",
+                "reason": "breakpoint_limit",
+                "type": "PROMPT-SECRET",
+                "id": "PROMPT-SECRET",
+                "step": 0,
+            }
+        ),
+    ]
+
+    rig.runtime.send(session, "look it up")
+
+    assert rig.heard_at_send == [1]
+    events = rig.dropped()
+    assert len(events) == 1
+    assert [list(mark) for mark in events[0].marks] == [
+        ["origin", "reason", "type", "id", "step"],
+        ["origin", "location", "reason", "step"],
     ]
     assert "PROMPT-SECRET" not in json.dumps(HarnessEvents.to_dict(events[0]))
 
@@ -309,6 +347,18 @@ class RaisingMark:
         raise RuntimeError("to_dict failed")
 
 
+class RaisingStepMark:
+    """A mark whose ``step`` raises when read, and whose ``to_dict()`` gives one
+    that is not a whole number."""
+
+    @property
+    def step(self) -> int:
+        raise RuntimeError("step failed")
+
+    def to_dict(self) -> dict[str, Any]:
+        return _tool_mark(step="x")
+
+
 def _tool_mark(**changes: Any) -> dict[str, Any]:
     return {
         "origin": "tool_output",
@@ -323,22 +373,21 @@ def _tool_mark(**changes: Any) -> dict[str, Any]:
 NOT_CORES_SHAPE: dict[str, Any] = {
     "a dict": _tool_mark(),
     "an object": object(),
+    "None": None,
     "a to_dict that raises": RaisingMark(),
+    "a step that raises": RaisingStepMark(),
     "to_dict not a mapping": GivenMark(["origin", "tool_output"]),
     "step -1": GivenMark(_tool_mark(step=-1)),
     "step a string": GivenMark(_tool_mark(step="1"), "1"),
+    "step x": GivenMark(_tool_mark(step="x"), "x"),
     "step a bool": GivenMark(_tool_mark(step=True), True),
     "step a float": GivenMark(_tool_mark(step=0.0)),
-    "id not a string": GivenMark(_tool_mark(id=5)),
-    "type missing": GivenMark({k: v for k, v in _tool_mark().items() if k != "type"}),
     "origin not a string": GivenMark(_tool_mark(origin=None)),
+    "origin not a code": GivenMark(_tool_mark(origin="tool output")),
     "reason missing": GivenMark({k: v for k, v in _tool_mark().items() if k != "reason"}),
-    "breakpoint without location": GivenMark(
-        {"origin": "derived", "reason": "breakpoint_limit", "step": 0}
-    ),
-    "breakpoint location not a string": GivenMark(
-        {"origin": "derived", "location": 2, "reason": "breakpoint_limit", "step": 0}
-    ),
+    "reason not a code": GivenMark(_tool_mark(reason="not a code: PROMPT-SECRET")),
+    "reason with a newline": GivenMark(_tool_mark(reason="tool_output\n")),
+    "reason of 129": GivenMark(_tool_mark(reason="r" * 129)),
 }
 
 
@@ -369,11 +418,72 @@ def test_a_report_that_is_not_a_list_of_marks_sends_the_request_and_no_event() -
     assert rig.dropped() == []
 
 
+def test_a_value_that_is_not_a_code_never_reaches_a_listener() -> None:
+    # type, id and location come from a replayed row, so anything that is not
+    # a code (letters, digits, `_ . : -`, 1 to 128 of them) is None, as the
+    # reference does; the mark itself is still passed on.
+    long = "a" * (10 * 1024)
+    rig = Rig("done")
+    session = rig.session("dropped-codes")
+    rig.report = [
+        GivenMark(_tool_mark(id="toolu_1\nPROMPT-SECRET")),
+        GivenMark(_tool_mark(type="tool result", id=long)),
+        GivenMark(_tool_mark(id="a" * 128)),
+        GivenMark(_tool_mark(id="a" * 129)),
+        GivenMark(_tool_mark(id=5)),
+        GivenMark({k: v for k, v in _tool_mark().items() if k != "type"}),
+        GivenMark(
+            {"origin": "derived", "location": "messages.3\nPROMPT-SECRET", "reason": "r", "step": 0}
+        ),
+        GivenMark({"origin": "derived", "location": "", "reason": "r", "step": 0}),
+        GivenMark({"origin": "derived", "location": 2, "reason": "r", "step": 0}),
+        GivenMark({"origin": "derived", "reason": "r", "step": 0}),
+    ]
+
+    rig.runtime.send(session, "look it up")
+
+    events = rig.dropped()
+    assert len(events) == 1
+    assert events[0].marks == [
+        _tool_mark(id=None),
+        _tool_mark(type=None, id=None),
+        _tool_mark(id="a" * 128),
+        _tool_mark(id=None),
+        _tool_mark(id=None),
+        _tool_mark(type=None),
+        {"origin": "derived", "location": None, "reason": "r", "step": 0},
+        {"origin": "derived", "location": None, "reason": "r", "step": 0},
+        {"origin": "derived", "location": None, "reason": "r", "step": 0},
+        {"origin": "derived", "location": None, "reason": "r", "step": 0},
+    ]
+    text = json.dumps(HarnessEvents.to_dict(events[0]))
+    assert "PROMPT-SECRET" not in text and long not in text
+
+
+def test_the_event_step_is_the_lowest_step_of_its_marks() -> None:
+    # One report can hold marks from several requests of a tool loop; the
+    # event names the first of them, whatever order core lists them in.
+    rig = Rig("done")
+    session = rig.session("dropped-min-step")
+    rig.report = [
+        GivenMark(_tool_mark(step=2), 2),
+        GivenMark({"origin": "derived", "location": "messages.1", "reason": "r", "step": 0}),
+        GivenMark(_tool_mark(id="toolu_9", step=-1), -1),
+    ]
+
+    rig.runtime.send(session, "look it up")
+
+    events = rig.dropped()
+    assert len(events) == 1
+    assert events[0].step == 0
+    assert [mark["step"] for mark in events[0].marks] == [2, 0]
+
+
 def test_the_step_is_read_from_the_marks_that_are_passed_on() -> None:
     rig = Rig("done")
     session = rig.session("dropped-step")
     rig.report = [
-        GivenMark({k: v for k, v in _tool_mark(step=3).items() if k != "id"}, 3),
+        GivenMark(_tool_mark(reason="not a code", step=0), 0),
         GivenMark(_tool_mark(id="toolu_2", step=1), 1),
     ]
 
