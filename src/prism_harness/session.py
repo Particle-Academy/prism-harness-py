@@ -1101,9 +1101,10 @@ class Session:
     def _with_held_cancel(self, run: dict[str, Any]) -> dict[str, Any]:
         """The run as read, with ``held_cancelled`` from its own key. Read only
         for a run that ended (the one case it can be set)."""
-        if run.get("status") not in ("failed", "completed"):
+        run_id = run.get("id")
+        if run.get("status") not in ("failed", "completed") or not isinstance(run_id, str):
             return run
-        mark = self._durable.get(self._held_cancel_key(str(run["id"])))
+        mark = self._durable.get(self._held_cancel_key(run_id))
         if isinstance(mark, dict) and mark.get("held_cancelled") is True:
             return {**run, "held_cancelled": True}
         return run
