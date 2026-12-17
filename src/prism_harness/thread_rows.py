@@ -458,6 +458,45 @@ def without_copied_calls(rows: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[
 COPIED_ROW = "harness_copied_row"
 
 
+def without_raw_arguments(content: Mapping[str, Any], unusable: Sequence[Any]) -> dict[str, Any]:
+    """A row's provider-native content with every copy of an unusable call's
+    raw arguments replaced (G-387 round 18, thr-0055): no stored byte keeps
+    the model's raw text. A string that is (or, for a long raw text, holds)
+    that text, or that decodes to that value, becomes the marker
+    :data:`UNUSABLE_ARGUMENTS_RECORD`; any other value equal to it becomes
+    ``{}``. Applied by the runtime to its own rows, whose provider content
+    is otherwise replayed exactly as stored."""
+    raws: list[Any] = [value for value in unusable]
+
+    def matches_text(text: str) -> bool:
+        for raw in raws:
+            if isinstance(raw, str):
+                if text == raw or (len(raw) >= 8 and raw in text):
+                    return True
+            else:
+                try:
+                    if json.loads(text) == raw:
+                        return True
+                except (ValueError, RecursionError):
+                    continue
+        return False
+
+    def scrub(value: Any) -> Any:
+        if isinstance(value, str):
+            return UNUSABLE_ARGUMENTS_RECORD if matches_text(value) else value
+        if any(not isinstance(raw, str) and value == raw for raw in raws):
+            return {}
+        if isinstance(value, Mapping):
+            return {key: scrub(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [scrub(item) for item in value]
+        return value
+
+    if not raws:
+        return dict(content)
+    return {key: scrub(value) for key, value in content.items()}
+
+
 def is_only_a_copy(rows: Sequence[Mapping[str, Any]], row: Mapping[str, Any]) -> bool:
     """Whether ``row``, stored now after ``rows`` (both as read), would be read
     as NO row: a host assistant row whose every call is a copy
