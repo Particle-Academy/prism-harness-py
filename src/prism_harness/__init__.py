@@ -11,6 +11,7 @@ from prism_harness.attachments import admit_attachments
 from prism_harness.doctor import DoctorFinding, DoctorReport, diagnose
 from prism_harness.errors import ErrorCode, HarnessError
 from prism_harness.events import (
+    CacheMarksDropped,
     HarnessEvent,
     HarnessEvents,
     HarnessListener,
@@ -148,6 +149,7 @@ __all__ = [
     "AgentTaskMixin",
     "AgentTaskSource",
     "AuthorizedTool",
+    "CacheMarksDropped",
     "CachePolicy",
     "CallPolicy",
     "ChildBinding",

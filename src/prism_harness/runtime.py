@@ -19,6 +19,7 @@ from prism_harness.address import validate_agent
 from prism_harness.attachments import admit_attachments
 from prism_harness.errors import HarnessError
 from prism_harness.events import (
+    CacheMarksDropped,
     HarnessEvent,
     HarnessEvents,
     ProviderCacheMarksDropped,
@@ -1048,6 +1049,22 @@ class AgentRuntime:
                 prompt != "",
                 mode.sensitive,
             )
+            # Once per run, as the reference: the layout is laid out once per
+            # run and each request gets a copy. Codes only, never prompt text.
+            if layout["dropped"]:
+                self._emit(
+                    CacheMarksDropped(
+                        session_key=session.key(),
+                        run_id=run_id,
+                        provider=provider,
+                        model=model,
+                        dropped=[
+                            {"mark": drop["mark"], "reason": drop["reason"]}
+                            for drop in layout["dropped"]
+                        ],
+                        harness_agent=session.agent,
+                    )
+                )
 
             if started is None and (run.ledger.cancelled or _time_spent(run)):
                 # A cancelled tree, or a context whose time is spent, acts on
