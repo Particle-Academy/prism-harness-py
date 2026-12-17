@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+
+from prism_harness.plain_json import plain_json_copy
 
 if TYPE_CHECKING:
     from prism_harness.tools import HarnessTool
@@ -35,9 +36,10 @@ def tool_descriptors(tools: Sequence[HarnessTool]) -> tuple[LlmToolDescriptor, .
     """The descriptors for a turn's offered tools, in offer order.
 
     The schema is read from the tool's ``parameters_as_schema()`` when it has
-    one, else from a ``parameters`` dict, then copied by a JSON round trip, which
-    refuses anything that is not JSON, so nothing callable or tool-owned
-    survives it.
+    one, else from a ``parameters`` dict, then copied with
+    :func:`~prism_harness.plain_json.plain_json_copy`, which refuses anything
+    that is not plain, bounded JSON, so nothing callable or tool-owned survives
+    it.
     """
     return tuple(_describe(tool) for tool in tools)
 
@@ -59,7 +61,6 @@ def tool_schema(tool: HarnessTool) -> dict[str, Any] | None:
     """
     as_schema = getattr(tool, "parameters_as_schema", None)
     declared: object = as_schema() if callable(as_schema) else getattr(tool, "parameters", None)
-    if not isinstance(declared, dict):
+    if declared is None or callable(declared) or isinstance(declared, (str, int, float)):
         return None
-    copy: object = json.loads(json.dumps(declared))
-    return copy if isinstance(copy, dict) else None
+    return plain_json_copy(declared, f"schema of tool [{tool.name}]")

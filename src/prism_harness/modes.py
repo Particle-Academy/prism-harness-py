@@ -8,6 +8,7 @@ from typing import Any
 
 from prism_harness.address import validate_agent
 from prism_harness.errors import HarnessError
+from prism_harness.plain_json import plain_json_copy
 from prism_harness.registration import RegistrationCollision, registration_owner
 from prism_harness.subagents import Subagent, subagent_from_config
 
@@ -330,4 +331,9 @@ def _provider_options(name: str, declared: object) -> dict[str, Any]:
             name, "provider_options must be a map of option names to values"
         )
 
-    return dict(declared)
+    try:
+        return plain_json_copy(declared, f"provider_options of mode [{name}]")
+    except HarnessError as error:
+        raise HarnessError.mode_malformed(
+            name, f"provider_options must be plain JSON ({error})"
+        ) from error

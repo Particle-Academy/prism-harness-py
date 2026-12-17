@@ -30,6 +30,7 @@ from prism_harness.events import (
 )
 from prism_harness.failures import class_label, failure_of, harness_code
 from prism_harness.modes import AgentMode, ModeRegistry
+from prism_harness.plain_json import plain_json_copy
 from prism_harness.plans import budget as plan_budget
 from prism_harness.plans.refusal import PlanRefused
 from prism_harness.plans.service import Plans
@@ -655,7 +656,10 @@ class AgentRuntime:
         :raises HarnessError: ``structured_unreadable`` or
             ``structured_schema_violation``.
         """
-        response = self._turn(session, prompt, tool_names, context, additional_content, schema)
+        # Refused before the run starts when it is not plain, bounded JSON; the
+        # run keeps this copy, never the caller's object.
+        copied = plain_json_copy(schema, "structured schema")
+        response = self._turn(session, prompt, tool_names, context, additional_content, copied)
 
         # Narrowed by _turn: with a schema it always returns the structured shape.
         assert isinstance(response, StructuredAgentResponse)
@@ -1559,8 +1563,12 @@ class AgentRuntime:
                 tools=tool_descriptors(offered),
                 provider=provider,
                 model=model,
-                provider_options=mode.provider_options,
-                schema=schema,
+                # Fresh copies: the client shares no mutable object with the
+                # mode, the caller, or the next request.
+                provider_options=plain_json_copy(
+                    mode.provider_options, f"provider_options of mode [{mode.name}]"
+                ),
+                schema=None if schema is None else plain_json_copy(schema, "structured schema"),
             )
             if run.budget.max_output_tokens_per_call is not None:
                 object.__setattr__(

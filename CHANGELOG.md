@@ -18,6 +18,17 @@ BREAKING CHANGE: LlmRequest.tools carries read-only tool descriptors (name, desc
   else from a `parameters` dict, and is a copy made by a JSON round trip.
 - A tool the host `ToolAuthorizer` wraps keeps its `description` and schema,
   so it is described like any other.
+- `request.provider_options` and `request.schema` are fresh JSON copies for
+  every request, shared with no caller: a mode's `provider_options` is copied
+  when the mode is built, and a structured turn's schema when
+  `send_structured()` is called. A client that changes them changes neither the
+  configuration nor the next run.
+- Every such copy holds plain dicts, lists and JSON scalars only, at most 64
+  levels deep and 1 MiB of JSON. A cycle, deeper nesting, a larger value, a
+  float that is not finite (NaN, Infinity), a key that is not a string, or any
+  other type is refused with the new code `json_value_refused`
+  (`mode_malformed` for a mode's `provider_options`). A `__proto__` key is
+  dropped, as in the TypeScript port.
 - Migration: a client that read `tool.handle`, or any other attribute of the
   tool object, reads the descriptor instead. A client built on an SDK that
   executes tool calls itself (for example `prism-ai-core` with more than one
