@@ -55,7 +55,7 @@ from prism_harness.subagents import (
     RunContext,
     binding_route,
 )
-from prism_harness.thread import Thread, ThreadMessage, _record_in_run
+from prism_harness.thread import Thread, ThreadMessage, _record_in_run, _without_copied_rows
 from prism_harness.thread_rows import (
     ARGUMENTS_AS_SENT,
     EVERY_CALL_UNSUPPLIED,
@@ -902,32 +902,30 @@ class AgentRuntime:
                 offered = self._offer(session, mode, tool_names)[0]
             stored = thread.rows()
             scope = approval_tool_scope(stored)
-            deny_only = False
-            if prompt == "" and scope is not None:
-                # A resume is judged ONLY by what its step recorded when it
-                # parked (G-387 round 18, G-493): the record of the calls no
-                # source supplied and, on the harness's own row, the tool
-                # names it offered. The resuming runtime's offer only ever
-                # narrows that. A step that cannot be judged so (no record on
-                # a host row or a row with no recorded names, a record that
-                # cannot be read, or one that contradicts the row's names) is
-                # refused, with nothing written and nothing run; a new
-                # message still supersedes it.
-                # Such a step can only be DENIED (G-387 round 18): with at
-                # least one of its open calls denied, the resolution closes
-                # every open call with a not-run outcome in one fenced write
-                # (an approved call included: its handler never runs) and
-                # the run moves on. Approving it, or deciding nothing, is
-                # refused as above.
-                parked_record = unsupplied_at_park(stored)
-                if (
-                    parked_record == EVERY_CALL_UNSUPPLIED
-                    or (parked_record is None and scope[1])
-                    or (not scope[1] and park_record_contradicts(stored, scope[0]))
-                ):
-                    if not _denies(self._unresolved(session, mode, stored)):
-                        raise HarnessError.offer_unverifiable()
-                    deny_only = True
+            # A resume is judged ONLY by what its step recorded when it
+            # parked (G-387 round 18, G-493): the record of the calls no
+            # source supplied and, on the harness's own row, the tool
+            # names it offered. The resuming runtime's offer only ever
+            # narrows that. A step that cannot be judged so (no record on
+            # a host row or a row with no recorded names, a record that
+            # cannot be read, or one that contradicts the row's names) is
+            # refused, with nothing written and nothing run; a new
+            # message still supersedes it.
+            # Such a step can only be DENIED (G-387 round 18): with at
+            # least one of its open calls denied, the resolution closes
+            # every open call with a not-run outcome in one fenced write
+            # (an approved call included: its handler never runs) and
+            # the run moves on. Approving it, or deciding nothing, is
+            # refused as above.
+            # This read holds no lock: the resolver judges the step
+            # again from the rows it reads under the lock, and answers
+            # only the step judged here (``judged``).
+            if (
+                prompt == ""
+                and _only_deniable(stored)
+                and not _denies(self._unresolved(session, mode, stored))
+            ):
+                raise HarnessError.offer_unverifiable()
             # The run's step allowance (G-387), from facts the harness wrote
             # itself: what the parked run this turn resumes had used (its own
             # row's count, children included), a child's saved ceiling, the
@@ -1058,30 +1056,40 @@ class AgentRuntime:
             listed = frozenset(mode.tools)
             frozen = None if supplied is None else frozenset(supplied)
 
-            # What was supplied when the step PARKED (G-387 round 18, G-493):
-            # the offer the runtime stored on its own step, in the same leased
-            # write as the step, and read only on a step the harness wrote. A
-            # call whose tool it did not hold never runs, even once supplied.
-            # A step with no stored offer is judged by what is supplied now.
-            at_park = frozenset(scope[0]) if scope is not None and not scope[1] else None
-            # And whoever parked the step (a host too): the calls the park
-            # write recorded unsupplied, by call id and approval id.
-            parked = unsupplied_at_park(stored)
+            def unsupplied_in(rows: list[dict[str, Any]]) -> Unsupplied:
+                """Which calls of the step in ``rows`` were unsupplied, read
+                from ``rows``: the resolver calls it on the rows it reads
+                under the lock, never on this unlocked read."""
+                # What was supplied when the step PARKED (G-387 round 18,
+                # G-493): the offer the runtime stored on its own step, in the
+                # same leased write as the step, and read only on a step the
+                # harness wrote. A call whose tool it did not hold never runs,
+                # even once supplied. A step with no stored offer is judged by
+                # what is supplied now.
+                held = approval_tool_scope(rows)
+                at_park = frozenset(held[0]) if held is not None and not held[1] else None
+                # And whoever parked the step (a host too): the calls the park
+                # write recorded unsupplied, by call id and approval id.
+                parked = unsupplied_at_park(rows)
 
-            def unsupplied(name: str, call_id: str | None, approval_id: str | None) -> bool:
-                if parked == EVERY_CALL_UNSUPPLIED:
-                    return True
-                # Every call under a named id: a repeated id names them all
-                # (the entries were checked against the step as read).
-                if isinstance(parked, list) and any(
-                    call_id == entry_call for entry_call, _ in parked
-                ):
-                    return True
-                if at_park is not None and name not in at_park:
-                    return True
-                return (
-                    frozen is not None and ("*" in listed or name in listed) and name not in frozen
-                )
+                def unsupplied(name: str, call_id: str | None, approval_id: str | None) -> bool:
+                    if parked == EVERY_CALL_UNSUPPLIED:
+                        return True
+                    # Every call under a named id: a repeated id names them
+                    # all (the entries were checked against the step as read).
+                    if isinstance(parked, list) and any(
+                        call_id == entry_call for entry_call, _ in parked
+                    ):
+                        return True
+                    if at_park is not None and name not in at_park:
+                        return True
+                    return (
+                        frozen is not None
+                        and ("*" in listed or name in listed)
+                        and name not in frozen
+                    )
+
+                return unsupplied
 
             called: list[str] = []
 
@@ -1148,8 +1156,8 @@ class AgentRuntime:
                     called,
                     scope is not None and scope[1],
                     stored if prompt == "" else None,
-                    unsupplied,
-                    deny_only,
+                    unsupplied_in,
+                    _judged_step(stored) if prompt == "" else None,
                 )
 
             ended: list[ToolCallInput] = []
@@ -2166,8 +2174,8 @@ class AgentRuntime:
         called: list[str],
         legacy_diagnostic_emitted: bool,
         history: list[dict[str, Any]] | None = None,
-        unsupplied: Unsupplied | None = None,
-        deny_only: bool = False,
+        unsupplied_in: Callable[[list[dict[str, Any]]], Unsupplied] | None = None,
+        judged: tuple[int | None, dict[str, Any] | None] | None = None,
     ) -> list[HarnessTool]:
         """Act on the decisions recorded for the last turn that stopped for a person.
 
@@ -2209,6 +2217,12 @@ class AgentRuntime:
             # ONE read of the thread for everything the answer needs (G-387
             # round 16): the rows, their positions and run ids together.
             stored, entries = thread.snapshot()
+            # The step the resume judged without the lock must be the one
+            # held now (the same place, the same row): one any writer
+            # recorded since is never answered on a judgement made about
+            # other rows. Refused before anything is written.
+            if judged is not None and _judged_step(_without_copied_rows(stored)) != judged:
+                raise HarnessError.offer_unverifiable()
             earlier = replaced_earlier_steps(stored)
             if earlier:
                 _record_in_run(
@@ -2235,10 +2249,16 @@ class AgentRuntime:
         ) -> list[HarnessTool]:
 
             calls, results, decisions, approval_ids, scope, ambiguous, repeated, indexes = work
+            # The WHOLE judgement, made again from the rows read under the
+            # lock, as the unlocked read made it: whether the step can only
+            # be denied, and which of its calls were unsupplied. A step that
+            # can only be denied and holds no denial now is refused, with
+            # nothing written.
+            view = _without_copied_rows(stored)
+            deny_only = _only_deniable(view)
             if deny_only and not _denies(work):
-                # Read again under the lock: a step that can only be denied
-                # and holds no denial now is refused, with nothing written.
                 raise HarnessError.offer_unverifiable()
+            unsupplied = unsupplied_in(view) if unsupplied_in is not None else None
             # A step a row in the thread already superseded, never answered
             # for it (a thread the 0.5.x line wrote): each call with no
             # result gets its one replaced-step denial (G-387 round 13).
@@ -2736,6 +2756,28 @@ NOT_OFFERED_RESULT = "Tool call was not run because its tool is not offered"
 UNVERIFIABLE_RESULT = (
     "Tool call was not run because its step has no offer record the harness can verify"
 )
+
+
+def _only_deniable(rows: list[dict[str, Any]]) -> bool:
+    """Whether the paused step in ``rows`` can only be denied: it has no
+    record the harness can verify of what was offered when it parked (no
+    record on a host row or a row with no recorded names, a record that
+    cannot be read, or one that contradicts the row's recorded names)."""
+    scope = approval_tool_scope(rows)
+    if scope is None:
+        return False
+    parked = unsupplied_at_park(rows)
+    return (
+        parked == EVERY_CALL_UNSUPPLIED
+        or (parked is None and scope[1])
+        or (not scope[1] and park_record_contradicts(rows, scope[0]))
+    )
+
+
+def _judged_step(rows: list[dict[str, Any]]) -> tuple[int | None, dict[str, Any] | None]:
+    """The paused step in ``rows`` a resume judges: its place and its row."""
+    at = requested_step(rows)
+    return at, (rows[at] if at is not None else None)
 
 
 def _denies(work: _Unresolved | None) -> bool:

@@ -612,6 +612,12 @@ write (an approved call's handler never runs), emits `ToolDenied` only,
 and moves on within the run's step allowance. With no denial recorded
 (approvals only, or no decision) it is still refused.
 
+A resume judges its step again from the thread it reads under the session
+lock, and answers only the step it judged: when the paused step it finds
+there is not that step, the resume is refused (`offer_probe_required`),
+with nothing written and nothing run. Resume again to act on the step
+that is paused now.
+
 A parked step written by the host can only be denied. A step that asks for
 approval and is recorded with no runtime to ask is recorded without a
 record of what was supplied, so approving it is refused on resume

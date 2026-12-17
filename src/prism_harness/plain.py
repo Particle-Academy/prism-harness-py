@@ -128,6 +128,11 @@ def host_row(row: Any) -> Any:
         listed = fields.get(field)
         if isinstance(listed, list | tuple):
             fields[field] = [checked_form(value, kind) for value in _as_json_reads(listed)]
+    # The singular decision a decision row may carry instead of the list:
+    # checked as its siblings are, before it is flattened to its stored form.
+    single = fields.get("tool_approval_response")
+    if isinstance(single, dict):
+        fields["tool_approval_response"] = checked_form(single, DECISION)
     return entry_form(fields)
 
 

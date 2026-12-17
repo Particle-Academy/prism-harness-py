@@ -44,6 +44,9 @@
   without that record: a parked step written by the host can only be
   denied (see the resume refusal below). `offer_probe_required` has one
   meaning: the refusal of a resume whose step's offer cannot be verified.
+  The `HarnessError.offer_probe_required()` factory an earlier build of
+  this release had is removed; that refusal is
+  `HarnessError.offer_unverifiable()`.
 
 - **BREAKING CHANGE:** what a host hands the harness is copied once, where it
   enters, to the plain JSON data a store keeps, and every check and the write
@@ -69,7 +72,8 @@
   Identifiers are stricter: each present id-like field (a tool call's id,
   name, result id and reasoning id; an approval request's approval id and
   tool call id; a tool result's tool call id, tool name and result id; a
-  decision's approval id, in a row, from a model client, or passed to
+  decision's approval id, listed or as a row's single
+  `tool_approval_response`, in a row, from a model client, or passed to
   `record_approval` or `AgentRuntime.decide`) must be exactly a `str`.
   Bytes, a number, a bool, another object or any `str` subclass is refused
   with `inconsistent_host_value` before anything is written.
@@ -211,7 +215,10 @@
   answered "Tool call was not run because its step has no offer record the
   harness can verify"), no tool runs, only `ToolDenied` is emitted, and the
   run moves on within its step allowance. A new message still supersedes
-  the step.
+  the step. A resume judges its step again from the thread it reads under
+  the session lock and answers only the step it judged: when the paused
+  step there is not that step, the resume is refused
+  `offer_probe_required`, with nothing written and nothing run.
 - Behaviour change: a call in a parked step whose tool the mode does not list
   at all, and that needed no approval, is now answered "Tool call was not run
   because its tool is not offered" when the step resumes. It read "Tool call
