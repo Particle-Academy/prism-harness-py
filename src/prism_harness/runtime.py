@@ -2818,11 +2818,33 @@ def _result_text(result: Any) -> str:
     the value is never kept."""
     try:
         stored = stored_form(result)
+        if not _string_keyed(result):
+            raise TypeError("a key JSON would write as another")
     except (TypeError, ValueError, RecursionError):
         raise _ResultRefused(UNSERIALISABLE_RESULT) from None
     if not agrees(result, stored):
         raise _ResultRefused(str(HarnessError.inconsistent_host_value(TOOL_RESULT)))
     return stored if isinstance(stored, str) else json.dumps(stored)
+
+
+def _string_keyed(value: Any) -> bool:
+    """Whether every mapping in ``value`` is keyed by strings only. JSON
+    writes a key of any other type (``1``, ``None``, ``True``, ``1.5``) as a
+    different, string key, so the value it holds is not the one returned.
+    Read from storage, as JSON reads it; called once ``value`` is known to
+    serialise, so it holds no cycle."""
+    pending: list[Any] = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            if any(not isinstance(key, str) for key in dict.keys(item)):
+                return False
+            pending.extend(dict.values(item))
+        elif isinstance(item, list):
+            pending.extend(list.__iter__(item))
+        elif isinstance(item, tuple):
+            pending.extend(tuple.__iter__(item))
+    return True
 
 
 class _ResultRefused(Exception):
