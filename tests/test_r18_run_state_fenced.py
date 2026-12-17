@@ -84,3 +84,39 @@ def test_a_turn_that_lost_its_lease_never_writes_the_run_state_again() -> None:
     assert taken, "the takeover never ran"
     # The run state is exactly what the worker that took the session wrote.
     assert open_session().state().get("run") == taken[0]
+
+
+def test_finishing_a_run_merges_into_the_run_as_stored_never_a_cached_read() -> None:
+    """A field another worker writes on the run between this worker's read
+    and its fail/complete write survives it: the finish is applied to the
+    run as stored at the write, under the state lock, not to a cached copy."""
+    for finish in ("fail", "complete"):
+        first, open_session = _sessions()
+        first.begin_run("run-1", "guarded", "anthropic", "m1")
+        assert first.run() is not None  # this worker has the run cached
+
+        other = open_session()
+        other._update_state(
+            lambda state: {**state, "run": {**state["run"], "noted_by": "other-worker"}}
+        )
+
+        if finish == "fail":
+            first.fail_run("run-1", "boom")
+        else:
+            first.complete_run("run-1", "stop")
+        stored = open_session().state()["run"]
+        assert stored["noted_by"] == "other-worker", finish
+        assert stored["status"] == ("failed" if finish == "fail" else "completed")
+
+
+def test_beginning_a_provisional_run_keeps_the_run_it_replaced_as_stored() -> None:
+    """A runner start's provisional run records the run it replaced as STORED
+    at the write, never a cached copy another worker has changed since."""
+    first, open_session = _sessions()
+    first.begin_run("run-1", "guarded", "anthropic", "m1")
+    assert first.run() is not None
+    other = open_session()
+    other._update_state(lambda state: {**state, "run": {**state["run"], "status": "completed"}})
+    first.begin_run("run-2", "guarded", "anthropic", "m1", provisional=True)
+    stored = open_session().state()["run"]
+    assert stored["previous"]["status"] == "completed"
