@@ -1,5 +1,6 @@
 """A step that parks records, with its own write, which of its calls no
-source supplied: and a parking write that cannot ask is refused.
+source supplied: and a step whose parking write could not ask can only be
+denied.
 
 Whoever records a step that asks a person (the runtime, or a host through
 ``thread().record``), the harness reads the session's offer at that write
@@ -10,8 +11,9 @@ because its tool is not offered", and a new message supersedes it.
 
 The offer is asked of the runtime the harness was given
 (``PrismHarness(runtime=...)``), or of the runtime that serves the session.
-A parking write with neither is refused ``offer_probe_required`` and writes
-nothing: no step, no approval request, no flag.
+A parking write with neither is recorded with no such record, and its step
+can only be denied on resume: approving it is refused
+``offer_probe_required``.
 
 Entered at the real seams: ``thread().record``, ``record_approval`` and
 ``AgentRuntime.send``.
@@ -149,18 +151,41 @@ def test_a_new_message_supersedes_a_host_parked_unsupplied_call() -> None:
     assert world.outcomes() == {"c1": [SUPERSEDED]}
 
 
-def test_a_parking_write_with_no_offer_to_ask_is_refused_and_writes_nothing() -> None:
+def _stored_steps(world: _World) -> list[dict[str, Any]]:
+    return [
+        entry.message
+        for entry in world.session().thread().messages()
+        if entry.message.get("tool_approval_requests")
+    ]
+
+
+@pytest.mark.parametrize("approved", [True, False], ids=["approved", "denied"])
+def test_a_parking_write_with_no_offer_to_ask_is_recorded_and_can_only_be_denied(
+    approved: bool,
+) -> None:
+    """A host's parking write with no runtime to ask is recorded with no
+    record of what was supplied; its step can only be denied on resume."""
     world = _World(register=False)
-    session = world.session()
+    world.session().thread().record(
+        [_host_step([{"id": "c1", "name": "echo", "arguments": {}}], {"c1": "apr_c1"})]
+    )
+    steps = _stored_steps(world)
+    assert len(steps) == 1
+    assert "harness_unsupplied" not in steps[0]
+    world.tools.register(CountingTool("echo", world.counts))
+    record_approval(world.session(), "apr_c1", approved, None if approved else "no")
 
-    with pytest.raises(HarnessError) as caught:
-        session.thread().record(
-            [_host_step([{"id": "c1", "name": "echo", "arguments": {}}], {"c1": "apr_c1"})]
+    if approved:
+        with pytest.raises(HarnessError) as caught:
+            world.runtime.send(world.session(), "")
+        assert str(getattr(caught.value.code, "value", caught.value.code)) == (
+            "offer_probe_required"
         )
-
-    assert str(getattr(caught.value.code, "value", caught.value.code)) == "offer_probe_required"
-    assert "PrismHarness(runtime=" in str(caught.value)
-    assert world.session().thread().messages() == []
+        assert world.outcomes() == {}
+    else:
+        world.runtime.send(world.session(), "")
+        assert world.outcomes() == {"c1": ["no"]}
+    assert world.counts == {}
 
 
 def test_a_write_that_parks_nothing_needs_no_offer() -> None:
@@ -365,21 +390,29 @@ def test_a_host_step_of_any_container_shape_records_its_unsupplied_call(
 
 @pytest.mark.parametrize("store", ["files", "memory"])
 @pytest.mark.parametrize("shape", SHAPES)
-def test_a_host_step_of_any_container_shape_needs_an_offer_to_ask(shape: str, store: str) -> None:
+def test_a_host_step_of_any_container_shape_with_no_offer_to_ask_can_only_be_denied(
+    shape: str, store: str
+) -> None:
     world = _World(register=False, store=store)
+    world.session().thread().record(
+        [
+            _shaped(
+                _host_step([{"id": "c1", "name": "echo", "arguments": {}}], {"c1": "apr_c1"}),
+                shape,
+            )
+        ]
+    )
+    steps = _stored_steps(world)
+    assert len(steps) == 1
+    assert "harness_unsupplied" not in steps[0]
+    world.tools.register(CountingTool("echo", world.counts))
+    record_approval(world.session(), "apr_c1", True)
 
     with pytest.raises(HarnessError) as caught:
-        world.session().thread().record(
-            [
-                _shaped(
-                    _host_step([{"id": "c1", "name": "echo", "arguments": {}}], {"c1": "apr_c1"}),
-                    shape,
-                )
-            ]
-        )
+        world.runtime.send(world.session(), "")
 
     assert str(getattr(caught.value.code, "value", caught.value.code)) == "offer_probe_required"
-    assert world.session().thread().messages() == []
+    assert world.counts == {}
 
 
 def test_a_later_exact_copy_of_the_step_never_stands_in_for_its_record() -> None:
