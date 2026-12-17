@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, ParamSpec, TypeVar
 
-from prism_harness.tool_arguments import usable_arguments
+from prism_harness.tool_arguments import arguments_as_json, usable_arguments
 from prism_harness.tool_policy import args_digest
 
 __all__ = [
@@ -468,54 +468,110 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
     whose arguments are not is stored as :data:`UNUSABLE_ARGUMENTS_RECORD`,
     flagged ``arguments_malformed``. No raw argument text is kept.
 
-    The row's provider-native items are sealed by TYPE and IDENTITY, never by
-    value, in the form the provider carries them: a field that held a string
-    takes the canonical JSON string of what ran, any other the canonical
-    object, and a malformed call ``"]"`` in every field. The tool-call items
-    are an OpenAI ``function_call`` (``arguments``), an Anthropic
-    ``tool_use`` (``input``, ``partial_json``) and a Chat Completions
-    ``function`` entry, each with a nested ``function.arguments`` read too.
-    An item takes the call it names (a Responses item by ``call_id``, then
-    ``id``; any other by ``id``; against the call's result id and id), the
-    first one no earlier item took; one naming no call is sealed from its own
-    value. Every other item and value, a free-text custom tool input or an
+    The row's provider-native lists (``output_items``, ``content_blocks``,
+    ``tool_calls``) are sealed by TYPE and IDENTITY, never by value. The
+    tool-call items are an OpenAI ``function_call`` (``arguments``), an
+    Anthropic ``tool_use`` (``input``, ``partial_json``) and a Chat
+    Completions ``function`` entry, each with a nested ``function.arguments``
+    read too; a field holding ``null`` is left alone. An item belongs to the
+    call its provider ties it to (:func:`_owner`). A field a provider reads
+    the call from (an item's own fields; the nested one only on a Chat
+    Completions entry) that carries arguments that cannot be used marks its
+    call too. Each field then takes what ran in the form the provider
+    carries it: the canonical JSON text (:func:`arguments_as_json`) where it
+    held a string, the object otherwise, the marker for a marked call; a
+    field of an item naming no call is sealed from its own value the same
+    way. Every other item and value, a free-text custom tool input or an
     unrelated ``{}`` included, is kept exactly. Any other row unchanged."""
     if row.get("type") != "assistant":
         return row
     listed = row.get("tool_calls")
     if not isinstance(listed, list):
         return row
-    calls: list[Any] = []
-    ran: list[tuple[set[str], Any]] = []
-    for call in listed:
-        if not isinstance(call, dict):
-            calls.append(call)
+    calls = [call if isinstance(call, dict) else {} for call in listed]
+    extra = row.get("additional_content")
+    content: dict[str, Any] = dict(extra) if isinstance(extra, dict) else {}
+
+    # Each call item's fields, the call each belongs to, and whether a field
+    # the call is read from carries arguments that cannot be used.
+    slots: list[tuple[str, int, tuple[str, ...], int | None, Any]] = []
+    refused: set[int] = set()
+    claimed: set[int] = set()
+    for name in _ITEM_LISTS:
+        items = content.get(name)
+        if not isinstance(items, list):
+            continue
+        for at, item in enumerate(items):
+            kind = item.get("type") if isinstance(item, dict) else None
+            if not isinstance(item, dict) or not isinstance(kind, str) or kind not in _CALL_ITEMS:
+                continue
+            owner = _owner(item, kind, calls, claimed)
+            fields: list[tuple[tuple[str, ...], Any, bool]] = [
+                ((field,), item[field], True)
+                for field in _CALL_ITEMS[kind]
+                if item.get(field) is not None
+            ]
+            function = item.get("function")
+            if isinstance(function, dict) and function.get("arguments") is not None:
+                # A Chat Completions entry's call is read from here; on any
+                # other item it is a copy, never what decides the call.
+                fields.append(
+                    (("function", "arguments"), function["arguments"], kind == "function")
+                )
+            for path, value, decides in fields:
+                if decides and usable_arguments(value) is None:
+                    if owner is not None:
+                        refused.add(owner)
+                    for identity in _identities(item):
+                        refused.update(
+                            k
+                            for k, call in enumerate(calls)
+                            if identity in (call.get("id"), call.get("result_id"))
+                        )
+                slots.append((name, at, path, owner, value))
+
+    stored: list[Any] = []
+    ran: list[Any] = []
+    for k, (given, call) in enumerate(zip(listed, calls, strict=True)):
+        if not isinstance(given, dict):
+            stored.append(given)
+            ran.append(None)
             continue
         usable = (
             None
-            if call.get("arguments_malformed") is True
+            if call.get("arguments_malformed") is True or k in refused
             else usable_arguments(call.get("arguments"))
         )
         if usable is None:
-            calls.append(as_stored_call(call))
+            stored.append(as_stored_call(call))
         else:
-            calls.append({**call, "arguments": usable})
-        identities = {
-            value
-            for value in (call.get("id"), call.get("result_id"))
-            if isinstance(value, str) and value
-        }
-        ran.append((identities, _MALFORMED if usable is None else usable))
-    sealed = {**row, "tool_calls": calls}
-    extra = row.get("additional_content")
-    if isinstance(extra, dict):
-        claimed: set[int] = set()
-        sealed["additional_content"] = _sealed_items(extra, ran, claimed)
+            stored.append({**call, "arguments": usable})
+        ran.append(usable)
+
+    sealed_lists: dict[str, list[Any]] = {}
+    for name, at, path, owner, value in slots:
+        what = ran[owner] if owner is not None else usable_arguments(value)
+        if what is None:
+            form: Any = UNUSABLE_ARGUMENTS_RECORD
+        elif isinstance(value, str):
+            form = arguments_as_json(what)
+        else:
+            form = what
+        items = sealed_lists.setdefault(name, list(content[name]))
+        item = dict(items[at])
+        if len(path) == 1:
+            item[path[0]] = form
+        else:
+            item[path[0]] = {**item[path[0]], path[1]: form}
+        items[at] = item
+    sealed = {**row, "tool_calls": stored}
+    if sealed_lists:
+        sealed["additional_content"] = {**content, **sealed_lists}
     return sealed
 
 
-#: What a malformed call ran as, in every field: the marker.
-_MALFORMED = object()
+#: The provider-native lists of a row's additional content.
+_ITEM_LISTS = ("output_items", "content_blocks", "tool_calls")
 
 #: The tool-call item types, with their own argument fields (a nested
 #: ``function.arguments`` is read on every one).
@@ -526,59 +582,40 @@ _CALL_ITEMS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _arguments_as_json(arguments: Mapping[str, Any]) -> str:
-    """The canonical JSON text of what ran: an object, slashes and unicode
-    unescaped (the reference's ``argumentsAsJson``)."""
-    return json.dumps(dict(arguments), ensure_ascii=False, separators=(",", ":"))
-
-
-def _in_form(original: Any, what: Any) -> Any:
-    if what is _MALFORMED:
-        return UNUSABLE_ARGUMENTS_RECORD
-    return _arguments_as_json(what) if isinstance(original, str) else what
-
-
-def _sealed_items(value: Any, ran: list[tuple[set[str], Any]], claimed: set[int]) -> Any:
-    if isinstance(value, list):
-        return [_sealed_items(item, ran, claimed) for item in value]
-    if not isinstance(value, dict):
-        return value
-    kind = value.get("type")
-    if not isinstance(kind, str) or kind not in _CALL_ITEMS:
-        return {key: _sealed_items(item, ran, claimed) for key, item in value.items()}
-    own = [field for field in _CALL_ITEMS[kind] if field in value]
-    function = value.get("function")
-    nested = isinstance(function, dict) and "arguments" in function
-    wanted = (
-        [value.get("call_id"), value.get("id")] if kind == "function_call" else [value.get("id")]
-    )
-    what: Any = None
-    for identity in wanted:
-        if not isinstance(identity, str) or not identity:
+def _owner(
+    item: Mapping[str, Any], kind: str, calls: list[dict[str, Any]], claimed: set[int]
+) -> int | None:
+    """The call an item belongs to, tied the way its provider ties them: a
+    Responses item by ``call_id`` (the call's result id), then by ``id``; an
+    Anthropic block or a Chat Completions entry by ``id``. When calls repeat
+    an identity, each item takes the first such call no earlier item took
+    (all taken: the first)."""
+    keys = (("call_id", "result_id"), ("id", "id")) if kind == "function_call" else (("id", "id"),)
+    for field, of in keys:
+        name = item.get(field)
+        if not isinstance(name, str) or name == "":
             continue
-        index = next(
-            (i for i, (ids, _) in enumerate(ran) if i not in claimed and identity in ids),
-            None,
-        )
-        if index is not None:
-            claimed.add(index)
-            what = ran[index][1]
-            break
-    if what is None:
-        # Naming no call: sealed from its own value. Only a Chat Completions
-        # entry decides by its nested field; elsewhere that is a copy.
-        if kind == "function":
-            source = function.get("arguments") if nested and isinstance(function, dict) else None
-        else:
-            source = value.get(own[0]) if own else None
-        usable = usable_arguments(source)
-        what = _MALFORMED if usable is None else usable
-    sealed = dict(value)
-    for field in own:
-        sealed[field] = _in_form(value[field], what)
-    if nested and isinstance(function, dict):
-        sealed["function"] = {**function, "arguments": _in_form(function["arguments"], what)}
-    return sealed
+        first: int | None = None
+        for k, call in enumerate(calls):
+            if call.get(of) != name:
+                continue
+            if first is None:
+                first = k
+            if k not in claimed:
+                claimed.add(k)
+                return k
+        if first is not None:
+            return first
+    return None
+
+
+def _identities(item: Mapping[str, Any]) -> list[str]:
+    """Every identity an item names that a call could be keyed by."""
+    return [
+        item[field]
+        for field in ("id", "call_id")
+        if isinstance(item.get(field), str) and item[field] != ""
+    ]
 
 
 def is_only_a_copy(rows: Sequence[Mapping[str, Any]], row: Mapping[str, Any]) -> bool:
@@ -600,11 +637,19 @@ def _copy_key(call: object) -> tuple[str, str, str] | None:
     decode, or decodes to a scalar; a number; a boolean) is keyed by a
     marker and its RAW value, never as ``{}``, so two different raw values
     never share a key (coordinator ruling, round 18). No arguments (absent,
-    ``null``, an empty string, an empty list) key as ``{}``."""
+    ``null``, an empty string, an empty list) key as ``{}``.
+
+    Arguments core would RUN key as what it runs them with (round 18,
+    thr-0065): an earlier build's raw ``"0"`` or ``"null"`` is ``{}``, like
+    the ``{}`` a later row stores for it. Only text core refuses is keyed by
+    the rules above."""
     if not isinstance(call, dict) or not isinstance(call.get("id"), str) or not call["id"]:
         return None
     name = call["name"] if isinstance(call.get("name"), str) else ""
     raw = call.get("arguments")
+    ran = None if call.get("arguments_malformed") is True else usable_arguments(raw)
+    if ran is not None:
+        return (call["id"], name, _canonical(ran))
     arguments: object = raw
     if raw == "":
         arguments = {}  # no arguments (coordinator ruling, round 18)

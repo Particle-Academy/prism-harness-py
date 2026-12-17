@@ -24,6 +24,7 @@ from prism_harness import (
 from prism_harness.plans.thread_facts import approval_decisions
 from prism_harness.thread_rows import (
     answering_step,
+    as_ran,
     bound_step,
     call_results,
     ended_approval_ids,
@@ -35,6 +36,7 @@ from prism_harness.thread_rows import (
     started_row,
     step_calls,
 )
+from prism_harness.tool_arguments import usable_arguments
 
 CORPUS: dict[str, Any] = json.loads(
     (Path(__file__).parent / "fixtures" / "harness-thread-rows.json").read_text(encoding="utf-8")
@@ -135,6 +137,41 @@ def rows_for(case: dict[str, Any]) -> list[Any]:
                 ],
                 [own.get(index) for index in range(len(spec["tool_calls"]))],
             )
+        ]
+
+    if spec["write"] == "model_call":
+        # 0.9.0: a model call as the thread STORES it (what ran: the object
+        # core runs it with, or the marker, flagged), with its OpenAI
+        # function_call item carrying the raw text as the provider sent it;
+        # then core's own decision: whether it runs, and with what.
+        usable = usable_arguments(spec["arguments"])
+        return [
+            as_ran(
+                assistant_row(
+                    "",
+                    [
+                        ToolCallInput(
+                            id=spec["id"],
+                            name=spec["tool"],
+                            arguments=spec["arguments"],
+                            result_id=spec["result_id"],
+                        )
+                    ],
+                    {
+                        "output_items": [
+                            {
+                                "id": spec["id"],
+                                "type": "function_call",
+                                "status": "completed",
+                                "arguments": spec["arguments"],
+                                "call_id": spec["result_id"],
+                                "name": spec["tool"],
+                            }
+                        ]
+                    },
+                )
+            ),
+            {"runs": usable is not None, "runs_with": usable},
         ]
 
     if spec["write"] == "assistant":
