@@ -441,3 +441,99 @@ def test_odd_result_stripped_on_write_and_on_read_the_input_kept() -> None:
     assert json.dumps(session.thread().messages()[1].message["additional_content"]) == json.dumps(
         ODD_EXPECTED
     )
+
+
+# A decoder that matches keys without regard to case reads Cache_Control as
+# the mark, so the harness removes it wherever it removes the mark, as the
+# core does. A-Z alone is lowered: a key holding anything else is data, and a
+# tool call's input is never touched.
+def case_step() -> dict[str, Any]:
+    return {
+        "type": "assistant",
+        "content": "Noted.",
+        "tool_calls": [],
+        "tool_approval_requests": [],
+        "additional_content": {
+            "content_blocks": [
+                {"type": "text", "text": "a", "Cache_Control": MARK},
+                {"type": "text", "text": "b", "cache_control": MARK, "CACHE_CONTROL": MARK},
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "r",
+                    "content": [{"type": "text", "text": "c", "cAcHe_CoNtRoL": MARK}],
+                },
+                {
+                    "type": "tool_use",
+                    "id": "tu",
+                    "name": "remember",
+                    "input": {"Cache_Control": "kept"},
+                },
+                {
+                    "type": "text",
+                    "text": "d",
+                    "cache_contro\u212a": "data",
+                    "cache_control\u200b": "data",
+                    "cache_controls": "data",
+                },
+            ],
+            "thinking_blocks": [
+                {"type": "thinking", "thinking": "t", "signature": "sig", "Cache_control": MARK}
+            ],
+            "provider_tool_results": [
+                {"type": "odd", "content": [{"type": "document", "CACHE_control": MARK}]}
+            ],
+        },
+    }
+
+
+CASE_EXPECTED: dict[str, Any] = {
+    "content_blocks": [
+        {"type": "text", "text": "a"},
+        {"type": "text", "text": "b"},
+        {"type": "tool_result", "tool_use_id": "r", "content": [{"type": "text", "text": "c"}]},
+        {"type": "tool_use", "id": "tu", "name": "remember", "input": {"Cache_Control": "kept"}},
+        {
+            "type": "text",
+            "text": "d",
+            "cache_contro\u212a": "data",
+            "cache_control\u200b": "data",
+            "cache_controls": "data",
+        },
+    ],
+    "thinking_blocks": [{"type": "thinking", "thinking": "t", "signature": "sig"}],
+    "provider_tool_results": [{"type": "odd", "content": [{"type": "document"}]}],
+}
+
+
+def test_case_variants_stripped_on_write_and_on_read_lookalikes_and_input_kept() -> None:
+    rig = Rig(lambda _call: LlmResponse(text="Done.", finish_reason="stop"))
+    session = rig.session()
+    session.thread().record([{"type": "user", "content": "Hi"}, case_step()])
+    raw = rig.durable.get(session.thread().key)
+    assert raw is not None
+    assert json.dumps(raw["messages"][1]["message"]["additional_content"]) == json.dumps(
+        CASE_EXPECTED
+    )
+
+    rig.durable.put(
+        session.thread().key,
+        {
+            "messages": [
+                {
+                    "position": 1,
+                    "message": {"type": "user", "content": "Hi"},
+                    "run_id": None,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "position": 2,
+                    "message": case_step(),
+                    "run_id": None,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                },
+            ]
+        },
+    )
+    assert json.dumps(session.thread().messages()[1].message["additional_content"]) == json.dumps(
+        CASE_EXPECTED
+    )
