@@ -27,11 +27,13 @@ from test_runtime import CountingTool
 
 from prism_harness import (
     AgentRuntime,
+    Durability,
     FileSessionStore,
     HarnessError,
     LlmRequest,
     LlmResponse,
     LlmToolCall,
+    MemorySessionStore,
     ModeRegistry,
     Participant,
     PrismHarness,
@@ -50,12 +52,21 @@ MODES = ModeRegistry(
 )
 
 
+class _HeldInMemory(MemorySessionStore):
+    """A memory store declared durable, so the thread can live in it: the
+    rows stay the objects the write stored, never a JSON round trip."""
+
+    def durability(self) -> Durability:
+        return Durability.DURABLE
+
+
 class _World:
     """One harness, its runtime registered (or not), and the tools the
     runtime's registry holds, which can grow."""
 
-    def __init__(self, register: bool = True) -> None:
+    def __init__(self, register: bool = True, store: str = "files") -> None:
         directory = tempfile.mkdtemp(prefix="prism-offer-")
+        memory = _HeldInMemory()
         self.counts: dict[str, int] = {}
         self.tools = ToolRegistry().register(CountingTool("free", self.counts))
         self.replies: list[LlmResponse] = []
@@ -71,8 +82,8 @@ class _World:
 
         self.runtime = AgentRuntime(client=client, modes=MODES, tools=self.tools)
         self.harness = PrismHarness(
-            drivers={"files": lambda: FileSessionStore(directory)},
-            stores={"ephemeral": "files", "durable": "files"},
+            drivers={"files": lambda: FileSessionStore(directory), "memory": lambda: memory},
+            stores={"ephemeral": store, "durable": store},
             runtime=self.runtime if register else None,
         )
 
@@ -297,3 +308,86 @@ def test_a_resolving_entry_names_its_call_only() -> None:
 
     assert world.counts == {"echo": 1}
     assert world.outcomes() == {"c1": ["echo:"], "c2": [NOT_OFFERED]}
+
+
+def _shaped(step: dict[str, Any], shape: str) -> dict[str, Any]:
+    """``step`` as a host might hand it over: its calls or its requests as a
+    tuple, or its requests beside entries that are not objects."""
+    if shape == "calls-tuple":
+        return {**step, "tool_calls": tuple(step["tool_calls"])}
+    if shape == "requests-tuple":
+        return {**step, "tool_approval_requests": tuple(step["tool_approval_requests"])}
+    junk = {"requests-junk-text": "junk", "requests-junk-none": None, "requests-junk-int": 7}
+    return {**step, "tool_approval_requests": [*step["tool_approval_requests"], junk[shape]]}
+
+
+SHAPES = [
+    "calls-tuple",
+    "requests-tuple",
+    "requests-junk-text",
+    "requests-junk-none",
+    "requests-junk-int",
+]
+
+
+@pytest.mark.parametrize("store", ["files", "memory"])
+@pytest.mark.parametrize("shape", SHAPES)
+def test_a_host_step_of_any_container_shape_records_its_unsupplied_call(
+    shape: str, store: str
+) -> None:
+    """However a host shapes the step it parks, the park write records the
+    call whose tool nothing supplied, and the resume finds that record: the
+    call never runs once its tool is registered and approved."""
+    world = _World(store=store)
+    world.runtime.send(world.session(), "hi")
+    world.session().thread().record(
+        [
+            _shaped(
+                _host_step([{"id": "c1", "name": "echo", "arguments": {"n": 1}}], {"c1": "apr_c1"}),
+                shape,
+            )
+        ]
+    )
+    world.tools.register(CountingTool("echo", world.counts))
+    record_approval(world.session(), "apr_c1", True)
+
+    world.runtime.send(world.session(), "")
+
+    assert world.counts == {}
+    assert world.outcomes() == {"c1": [NOT_OFFERED]}
+
+
+@pytest.mark.parametrize("store", ["files", "memory"])
+@pytest.mark.parametrize("shape", SHAPES)
+def test_a_host_step_of_any_container_shape_needs_an_offer_to_ask(shape: str, store: str) -> None:
+    world = _World(register=False, store=store)
+
+    with pytest.raises(HarnessError) as caught:
+        world.session().thread().record(
+            [
+                _shaped(
+                    _host_step([{"id": "c1", "name": "echo", "arguments": {}}], {"c1": "apr_c1"}),
+                    shape,
+                )
+            ]
+        )
+
+    assert str(getattr(caught.value.code, "value", caught.value.code)) == "offer_probe_required"
+    assert world.session().thread().messages() == []
+
+
+def test_a_later_exact_copy_of_the_step_never_stands_in_for_its_record() -> None:
+    """A host copies the parked step exactly once the tool is supplied: the
+    copy is no step, and its own record never replaces the step's."""
+    world = _World()
+    world.runtime.send(world.session(), "hi")
+    step = _host_step([{"id": "c1", "name": "echo", "arguments": {"n": 1}}], {"c1": "apr_c1"})
+    world.session().thread().record([step])
+    world.tools.register(CountingTool("echo", world.counts))
+    world.session().thread().record([dict(step)])
+    record_approval(world.session(), "apr_c1", True)
+
+    world.runtime.send(world.session(), "")
+
+    assert world.counts == {}
+    assert world.outcomes() == {"c1": [NOT_OFFERED]}
