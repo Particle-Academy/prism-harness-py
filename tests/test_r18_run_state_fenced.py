@@ -12,6 +12,7 @@ inside the tool, so the interleaving is fixed.
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from test_r18_g472 import _sessions
@@ -36,20 +37,26 @@ def test_a_turn_that_lost_its_lease_never_writes_the_run_state_again() -> None:
         writes the run state as its own."""
 
         def handle(self, args: dict[str, Any]) -> Any:
-            other = open_session()
-            store = other._lock_store
-            store.with_lock(
-                lease_key,
-                lambda: store.put(lease_key, {"token": "other-worker"}),
-                10,
-                5,
-            )
-            run = other.state().get("run")
-            assert isinstance(run, dict)
-            owned = {**run, "status": "running", "owner": "other-worker"}
-            other._update_state(lambda state: {**state, "run": owned})
-            taken.append(owned)
+            # Another worker: its own OS thread, so its own context.
+            worker = threading.Thread(target=take_over)
+            worker.start()
+            worker.join(30)
             return super().handle(args)
+
+    def take_over() -> None:
+        other = open_session()
+        store = other._lock_store
+        store.with_lock(
+            lease_key,
+            lambda: store.put(lease_key, {"token": "other-worker"}),
+            10,
+            5,
+        )
+        run = other.state().get("run")
+        assert isinstance(run, dict)
+        owned = {**run, "status": "running", "owner": "other-worker"}
+        other._update_state(lambda state: {**state, "run": owned})
+        taken.append(owned)
 
     counts: dict[str, int] = {}
     replies = iter(
