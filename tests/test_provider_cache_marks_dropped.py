@@ -187,7 +187,7 @@ def test_passes_on_what_core_drops_once_with_the_run_and_without_the_tool_output
     events = rig.dropped()
     assert len(events) == 1
     assert HarnessEvents.to_dict(events[0]) == {
-        "type": "provider_cache_marks_dropped",
+        "type": "provider.cache_marks_dropped",
         "run_id": response.run_id,
         "session_key": session.key(),
         "provider": "anthropic",
@@ -238,7 +238,7 @@ def test_still_sends_the_request_when_a_listener_raises(shape: str) -> None:
 
     rig.events.listen(listener)
 
-    with pytest.warns(UserWarning, match=r"\[provider_cache_marks_dropped\]: RuntimeError"):
+    with pytest.warns(UserWarning, match=r"\[provider\.cache_marks_dropped\]: RuntimeError"):
         response = _run(rig, shape, session, False)
 
     assert len(raised) == 1
@@ -282,3 +282,7 @@ def test_a_request_built_without_the_hook_has_none() -> None:
     request = LlmRequest(system_prompt="", messages=[], tools=[], provider="anthropic", model="m")
 
     assert request.on_cache_marks_dropped is None
+
+
+def test_the_event_type_is_the_one_every_language_uses() -> None:
+    assert ProviderCacheMarksDropped().type == "provider.cache_marks_dropped"
