@@ -133,6 +133,10 @@ def exercise(
                 row["harness_tool_names"] = seed["scope"]
             # As the runtime stores its own paused row (G-387 round 16: a
             # host-recorded row's harness_tool_names reads as absent).
+            # Seeded in a run the durable run record holds (G-500: a step
+            # naming a run the record does not hold is refused).
+            session.begin_run("seeded-run", "chat", "synthetic", "offline", "none", 0)
+            session.complete_run("seeded-run", "awaiting_approval")
             _record_in_run(session.thread(), [row], "seeded-run")
             pending_id = "approval-1"
         else:

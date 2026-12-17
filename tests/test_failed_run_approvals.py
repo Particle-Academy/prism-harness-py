@@ -40,7 +40,6 @@ from prism_harness import (
 from prism_harness.thread import _record_in_run
 from prism_harness.thread_rows import assistant_row
 
-
 FAILED = "Not run: the run this call was approved in ended failed."
 NAMES = ["alpha", "bravo", "charlie"]
 
@@ -78,7 +77,9 @@ class Rig:
 
     def approvals(self) -> list[str]:
         rows = [entry.message for entry in self.session().thread().messages()]
-        parked = next((row for row in reversed(rows) if row.get("tool_approval_requests")), {})
+        parked: dict[str, Any] = next(
+            (row for row in reversed(rows) if row.get("tool_approval_requests")), {}
+        )
         return [request["approval_id"] for request in parked.get("tool_approval_requests", [])]
 
     def approve_all(self) -> None:

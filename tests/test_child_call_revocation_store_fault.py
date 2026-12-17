@@ -252,7 +252,6 @@ def test_a_missing_run_record_fails_closed() -> None:
     w = _world()
     assert w.store.faults > 0
     key = w.child().key()
-    w.store.forget(f"{key}:failed-runs")
     w.store.forget(f"{key}:run-trees")
     try:
         w.runtime.send(w.child(), "")

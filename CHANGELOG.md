@@ -8,10 +8,16 @@
   refuses (the grant was revoked while it waited) fails with
   `call_not_authorized` instead of continuing: no further provider request, and
   no other tool runs. Top-level sessions are unchanged (G-479).
-- An approval decided into a run that has since ended failed never runs in a
-  later run, even when that run failed before writing the step's answers; the
-  failure is kept durably for this check. A later call of the step that the
-  person denied keeps the person's denial and its one `person` event (G-500).
+- **Behaviour change:** an approval decided into a run that has since ended
+  failed never runs, in top-level sessions as well as subagent children: the
+  run that asked it, or a run that took up resolving it, ended failed. It is
+  answered "Not run: the run this call was approved in ended failed.", even
+  when the failed run never wrote the step's answers. The run record keeps
+  `ended` and `resolves` per run (merged into a reused run id, one failed
+  resolver pinned per parked asking run), and an approval whose step names a
+  run the record does not hold (a step parked by a release without the record,
+  or a lost record) is refused. A later call of the step that the person
+  denied keeps the person's denial and its one `person` event (G-500).
 - Each step's results are replayed directly after it, oldest first, past any
   user, assistant text, system or other row written while its calls ran (a
   host's row, a tool's own nested send), then the results given to its calls

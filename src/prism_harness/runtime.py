@@ -80,7 +80,6 @@ from prism_harness.thread_rows import (
     replaced_earlier_steps,
     replaced_step_row,
     requested_step,
-    standing_decision_at,
     standing_decisions,
     started_calls,
     started_row,
@@ -2068,22 +2067,28 @@ class AgentRuntime:
             # grant from the parent, and a refusal withdraws it (G-479).
             child = live.is_linked_child()
             revoked: HarnessError | None = None
-            # The run each approval was already decided into (G-500): a run
-            # that resolves the step's decisions writes a started row for an
-            # approved call, under its own run id, before that call runs, so
-            # every decision standing in a row BEFORE that started row was
-            # read by that run. If the run has since ended FAILED, the
-            # approvals it consumed never run in a later run, whether or not
-            # it managed to write the step's answers: approval, then its run,
-            # then that run's status, read from the durable record. A decision
-            # recorded after it was never that run's.
-            failed_run_start = _failed_run_start(live, entries, position, run_id)
-
-            def consumed_by_failed_run(approval_id: str | None) -> bool:
-                if failed_run_start is None or approval_id is None:
-                    return False
-                at = standing_decision_at(stored, approval_id)
-                return at is not None and at < failed_run_start
+            # The run each approval was decided into (G-500): the run that
+            # asked it (the run that recorded the step), or a run that took up
+            # resolving it (remember_resolving, written before its first
+            # approved call runs). If either has since ended FAILED, the
+            # step's approvals never run in a later run, whether or not the
+            # failed run's answers were written: approval, then its run, then
+            # that run's status, read from the durable run record. Fail
+            # closed: an asking run the record does not hold (it aged out, or
+            # was written before the record existed) and that is not this run,
+            # or a run that started one of the step's approved calls and whose
+            # record is gone or failed, ends them too.
+            # Only a step the harness wrote names its run: a run id a caller
+            # passed never makes a row a run's (G-387 round 16).
+            asked = entries[own_at].run_id if harness_step and own_at is not None else None
+            approvals_ended = (
+                asked is not None
+                and (
+                    live.approvals_ended_failed(asked)
+                    or (asked != run_id and not live.run_recorded(asked))
+                )
+            ) or _started_by_ended_run(live, stored, entries, position, run_id)
+            resolving = False
 
             unusable = unusable_stored_calls(stored) | {
                 row["id"] for row in calls if not _digestible(row["arguments"])
@@ -2139,14 +2144,16 @@ class AgentRuntime:
                     # run is answered here.
                     self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
                     resolved.append((index, tool_result_entry(call, CHILD_RUN_REVOKED)))
-                elif (
-                    decision is not None
-                    and decision["approved"]
-                    and consumed_by_failed_run(approval_id)
-                ):
+                elif decision is not None and decision["approved"] and approvals_ended:
                     self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
                     resolved.append((index, tool_result_entry(call, FAILED_RUN_APPROVAL)))
                 elif decision is not None and decision["approved"]:
+                    # This run takes the step's approvals up, durably, before
+                    # it runs one of them (G-500): if it then ends failed,
+                    # they end with it.
+                    if asked is not None and asked != run_id and not resolving:
+                        live.remember_resolving(run_id, asked)
+                        resolving = True
                     # WRITE-AHEAD (G-387 round 15): the started row first, in
                     # one write with the check that the call is still open. A
                     # superseding row recorded before it has denied the call,
@@ -2564,25 +2571,31 @@ CHILD_RUN_REVOKED = (
 #: The result of an approved call whose approval was decided into a run that
 #: has since ended failed (G-500): never run on it. One fixed text in every
 #: language.
-FAILED_RUN_APPROVAL = "Not run: the run this approval was decided into ended failed."
+FAILED_RUN_APPROVAL = "Not run: the run this call was approved in ended failed."
 
 
-def _failed_run_start(
-    session: Session, entries: Sequence[ThreadMessage], position: int, run_id: str
-) -> int | None:
-    """The row index of the LAST started row an earlier run wrote for an
-    APPROVED call of the step at ``position`` (one it resolved from the step's
-    decisions), among runs that have since ended failed by the durable record
-    (G-500); None when there is none. The current run's own rows, and a started
-    row for a call that needed no approval (written before any decision),
-    never count."""
-    starts: dict[str, int] = {}
-    for index, entry in enumerate(entries):
-        answers = entry.message.get(ANSWERS_STEP)
-        started = entry.message.get(STARTED)
+def _started_by_ended_run(
+    session: Session,
+    stored: Sequence[Mapping[str, Any]],
+    entries: Sequence[ThreadMessage],
+    position: int,
+    run_id: str,
+) -> bool:
+    """Whether a run other than this one wrote a started row for an APPROVED
+    call of the step at ``position`` (it resolved the step's decisions) and
+    the durable record now holds no such run, or holds it failed (G-500: fail
+    closed when its record is removed or aged out). Only a started row the
+    harness wrote counts: a host row carrying the mark changes nothing. A
+    started row for a call that needed no approval (written before any
+    decision) never counts."""
+    runs: set[str] = set()
+    for row, entry in zip(stored, entries, strict=True):
+        answers = row.get(ANSWERS_STEP)
+        started = row.get(STARTED)
         if (
             entry.run_id is None
             or entry.run_id == run_id
+            or not entry.written_by_harness
             or not isinstance(started, dict)
             or not isinstance(started.get("approval_id"), str)
             or not started.get("approval_id")
@@ -2590,9 +2603,10 @@ def _failed_run_start(
             or answers.get("position") != position
         ):
             continue
-        starts[entry.run_id] = max(starts.get(entry.run_id, -1), index)
-    failed = [at for run, at in starts.items() if session.run_ended_failed(run)]
-    return max(failed) if failed else None
+        runs.add(entry.run_id)
+    return any(
+        not session.run_recorded(run) or session.approvals_ended_failed(run) for run in sorted(runs)
+    )
 
 
 def _never_started(
