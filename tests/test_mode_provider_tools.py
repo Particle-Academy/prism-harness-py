@@ -590,7 +590,7 @@ def test_drops_marks_held_in_a_stored_provider_tool_list_when_the_row_is_read_ba
         ("a" * 10240, "a" * 128),
         ("a" * 127 + "\n" + "b" * 10, "a" * 127 + "\\u000a"),
         ("\u00e9" * 200, "\u00e9" * 128),
-        ("\U0001F600" * 200, "\U0001F600" * 128),
+        ("\U0001f600" * 200, "\U0001f600" * 128),
     ],
     ids=[
         "a newline",

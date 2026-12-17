@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
@@ -50,10 +51,28 @@ def _malformed(mode: str) -> HarnessError:
     )
 
 
+SHOWN_NAME_LIMIT = 128
+"""The most characters of a refused name the message repeats."""
+
+_ESCAPED = re.compile(
+    "[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff\ud800-\udfff]"
+)
+
+
+def shown_name(name: str) -> str:
+    """The name as the message repeats it. The host chose it, so it is capped
+    at 128 characters (code points), then every C0 and C1 control, DEL, line
+    and paragraph separator, bidi control and BOM, and any lone surrogate, is
+    written as ``\\uXXXX`` (lowercase hex): a name can neither forge a log
+    line nor reorder the text around it. The same rule, in the same order, in
+    every language."""
+    return _ESCAPED.sub(lambda match: f"\\u{ord(match.group(0)):04x}", name[:SHOWN_NAME_LIMIT])
+
+
 def undeclared(name: str) -> HarnessError:
     return HarnessError(
         ErrorCode.PROVIDER_TOOL_UNDECLARED,
-        f"The provider tool [{name}] is not declared by this mode. "
+        f"The provider tool [{shown_name(name)}] is not declared by this mode. "
         "A run may narrow its mode's provider tools, never add one.",
     )
 
