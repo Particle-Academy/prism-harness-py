@@ -941,3 +941,36 @@ def test_a_result_at_its_deadline_instant_is_late(clock: FakeClock, seconds: flo
         a_runtime(client).send(session, "go")
     assert raised.value.code == "step_deadline_exceeded"
     assert assistant_rows(session) == []
+
+
+def test_an_early_stop_fails_the_run_through_the_normal_failure_path(clock: FakeClock) -> None:
+    # Not the deadline (it came before it), so not relabelled: the run still
+    # ends as failed, run.failed is emitted once, and the session's run lock
+    # and lease are released, so the next send on it runs.
+    bus = HarnessEvents()
+    seen = collect(bus)
+    calls = {"n": 0}
+
+    def early_then_done(_request: LlmRequest) -> LlmResponse:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            clock.now += 0.25
+            raise StreamStopped("not a deadline")
+        return DONE
+
+    session = a_session().with_step_deadline(0.5)
+    runtime = a_runtime(early_then_done, events=bus)
+    with pytest.raises(StreamStopped):
+        runtime.send(session, "go")
+
+    run = session.run()
+    assert run is not None
+    assert run["status"] == "failed"
+    assert "deadline_failure" not in run
+    assert [event.type for event in seen].count("run.failed") == 1
+    assert "run.finished" not in [event.type for event in seen]
+
+    assert runtime.send(session, "again").text == "done"
+    after = session.run()
+    assert after is not None
+    assert after["status"] != "running"
