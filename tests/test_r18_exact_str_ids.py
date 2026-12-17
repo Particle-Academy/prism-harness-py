@@ -234,3 +234,69 @@ def test_exact_str_ids_are_accepted() -> None:
     )
 
     assert [row.get("type") for row in world.session().thread().rows()] == ["user", "assistant"]
+
+
+# -- the check reads what is STORED, not what the value presents -------------
+
+
+class IteratesClean(list):  # type: ignore[type-arg]
+    """A list whose iteration presents string ids while its storage (what
+    JSON writes) holds the int 7."""
+
+    def __iter__(self) -> Any:
+        return iter([_call()])
+
+    def __len__(self) -> int:
+        return 1
+
+    def __getitem__(self, index: Any) -> Any:
+        return _call()
+
+
+class ItemsDiffer(dict):  # type: ignore[type-arg]
+    """A mapping whose keys and ``[k]`` read clean while ``items()`` (what
+    JSON writes) carries other values."""
+
+    def __init__(self, shown: dict[str, Any], stored: dict[str, Any]) -> None:
+        super().__init__(shown)
+        self._stored = stored
+
+    def items(self) -> Any:
+        return self._stored.items()
+
+
+def test_a_list_that_iterates_clean_ids_but_stores_an_int_id_is_refused() -> None:
+    world = World()
+    calls = IteratesClean([_call(id=7)])
+    row = {"type": "assistant", "content": "", "tool_calls": calls}
+
+    _refused(world, lambda: world.session().thread().record([row]))
+
+
+def test_a_row_whose_stored_form_adds_a_call_with_an_int_id_is_refused() -> None:
+    world = World()
+    row = ItemsDiffer(
+        {"type": "assistant", "content": "", "tool_calls": [_call()]},
+        {"type": "assistant", "content": "", "tool_calls": [_call(), _call(id=7)]},
+    )
+
+    _refused(world, lambda: world.session().thread().record([row]))
+
+
+def test_a_row_whose_stored_form_drops_its_clean_call_for_an_int_id_is_refused() -> None:
+    world = World()
+    row = ItemsDiffer(
+        {"type": "assistant", "content": "", "tool_calls": [_call()]},
+        {"type": "assistant", "content": "", "tool_calls": [_call(id=7)]},
+    )
+
+    _refused(world, lambda: world.session().thread().record([row]))
+
+
+def test_a_tool_result_whose_stored_tool_name_is_an_int_is_refused() -> None:
+    world = World()
+    shown = {"tool_call_id": "c1", "tool_name": "x", "args": {}, "result": "ok"}
+    entry = ItemsDiffer(shown, {**shown, "tool_name": 5})
+    row = {"type": "tool_result", "tool_results": [entry], "tool_approval_responses": []}
+
+    _refused(world, lambda: world.session().thread().record([row]))
