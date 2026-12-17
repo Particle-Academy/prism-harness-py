@@ -387,24 +387,35 @@ available. Explicit lists only: no list, no fallback, and such a run is
 exactly the run it was before.
 
 ```python
-modes = ModeRegistry({
-    "default": "chat",
-    "modes": {"chat": {
-        "tools": ["search"],
-        "fallback": [
-            {"provider": "openai", "model": "gpt-a"},
-            {"provider": "mistral", "model": "mistral-large", "account": "team-b"},
-        ],
-    }},
-})
-runtime = AgentRuntime(client=client, modes=modes, tools=tools, config={
-    "pricing": {"anthropic": {"claude-a": {"inputPerMTok": 3.0, "outputPerMTok": 15.0}},
-                "openai": {"gpt-a": {"inputPerMTok": 1.0, "outputPerMTok": 2.0}},
-                "mistral": {"mistral-large": {"inputPerMTok": 2.0, "outputPerMTok": 6.0}}},
-    "step_retries": 2,          # attempts per step beyond the first (default 2)
-    "fallback_backoff_ms": 0,   # waited between attempts (default 0, at most 5000)
-    "provider_urls": {"openai": "https://api.openai.com/v1"},
-})
+modes = ModeRegistry(
+    {
+        "default": "chat",
+        "modes": {
+            "chat": {
+                "tools": ["search"],
+                "fallback": [
+                    {"provider": "openai", "model": "gpt-a"},
+                    {"provider": "mistral", "model": "mistral-large", "account": "team-b"},
+                ],
+            }
+        },
+    }
+)
+runtime = AgentRuntime(
+    client=client,
+    modes=modes,
+    tools=tools,
+    config={
+        "pricing": {
+            "anthropic": {"claude-a": {"inputPerMTok": 3.0, "outputPerMTok": 15.0}},
+            "openai": {"gpt-a": {"inputPerMTok": 1.0, "outputPerMTok": 2.0}},
+            "mistral": {"mistral-large": {"inputPerMTok": 2.0, "outputPerMTok": 6.0}},
+        },
+        "step_retries": 2,  # attempts per step beyond the first (default 2)
+        "fallback_backoff_ms": 0,  # waited between attempts (default 0, at most 5000)
+        "provider_urls": {"openai": "https://api.openai.com/v1"},
+    },
+)
 ```
 
 - **Only availability failures fall back**: a rate limit (429), an overloaded
@@ -449,15 +460,17 @@ the job first; the error's text is never used.
 ```python
 from prism_harness import CompleteOutcome, pending_tool
 
+
 class WriteDoc:
     name = "write_doc"
 
     def handle(self, args):
         return pending_tool(lambda capability: queue.push("write", args, capability), 1800)
 
+
 response = runtime.send(session, "Write the report.")
-response.finish_reason      # "awaiting_tool"
-response.awaiting_tool      # [{"tool_call_id", "tool_name", "deadline_at", "handle"}]
+response.finish_reason  # "awaiting_tool"
+response.awaiting_tool  # [{"tool_call_id", "tool_name", "deadline_at", "handle"}]
 
 # Later, from the job:
 runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
