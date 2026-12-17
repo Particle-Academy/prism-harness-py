@@ -176,25 +176,28 @@ def rows_for(case: dict[str, Any]) -> list[Any]:
 
     if spec["write"] == "assistant":
         # ``bind`` (0.5.1): the step as the thread stores it, each request
-        # bound to its call (``harness_call``).
+        # bound to its call (``harness_call``). Each call stored as what ran,
+        # in the row and its tool-call items (0.9.0, as the thread writes it).
         bind = bound_step if spec.get("bind") else (lambda row: row)
         return [
             bind(
-                assistant_row(
-                    spec["content"],
-                    [
-                        ToolCallInput(
-                            id=call["id"],
-                            name=call["name"],
-                            arguments=call["arguments"],
-                            result_id=call.get("result_id"),
-                            reasoning_id=call.get("reasoning_id"),
-                            reasoning_summary=call.get("reasoning_summary"),
-                        )
-                        for call in spec["tool_calls"]
-                    ],
-                    spec["additional_content"],
-                    spec["approval_requests"],
+                as_ran(
+                    assistant_row(
+                        spec["content"],
+                        [
+                            ToolCallInput(
+                                id=call["id"],
+                                name=call["name"],
+                                arguments=call["arguments"],
+                                result_id=call.get("result_id"),
+                                reasoning_id=call.get("reasoning_id"),
+                                reasoning_summary=call.get("reasoning_summary"),
+                            )
+                            for call in spec["tool_calls"]
+                        ],
+                        spec["additional_content"],
+                        spec["approval_requests"],
+                    )
                 )
             )
         ]
@@ -218,7 +221,7 @@ def rows_for(case: dict[str, Any]) -> list[Any]:
 
 
 def test_is_the_whole_suite_not_a_subset_someone_trimmed_to_green() -> None:
-    assert len(CORPUS["cases"]) == 56
+    assert len(CORPUS["cases"]) == 69
 
 
 @pytest.mark.parametrize("case", CORPUS["cases"], ids=lambda case: case["id"])

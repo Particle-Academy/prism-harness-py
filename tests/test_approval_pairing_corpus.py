@@ -18,9 +18,12 @@ import json
 import socket
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from prism.providers.openai.maps import map_messages as responses_map
+from prism.value_objects.messages import message_from_dict
 
 from prism_harness import (
     AgentRuntime,
@@ -113,11 +116,40 @@ class Free:
         return "free ok"
 
 
+def wire_answer(sent: list[LlmRequest], call_id: str) -> str | None:
+    """0.9.0 (G-493): the answer the model was SENT for ``call_id``: its
+    ``function_call_output`` in the last request carrying one, read from the
+    OpenAI Responses body, or None."""
+    answer: str | None = None
+    for request in sent:
+        items = responses_map([message_from_dict(m) for m in request.messages])
+        outputs = [
+            item
+            for item in json.loads(json.dumps(items, default=str))
+            if isinstance(item, dict)
+            and item.get("type") == "function_call_output"
+            and item.get("call_id") == call_id
+        ]
+        if outputs:
+            answer = str(outputs[-1]["output"])
+    return answer
+
+
 def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
     ran: list[int] = []
     free = Free()
     echo = Echo(ran)
-    tools = ToolRegistry().register(echo).register(free)
+    # 0.9.0 (G-493): no source supplies echo when the step parks; it is
+    # registered only after the step's approvals are decided.
+    supersede = row.get("supersede")
+    after_copy = supersede == "unsupplied_after_copy_resume"
+    unsupplied = after_copy or supersede in (
+        "unsupplied_at_park_resume",
+        "unsupplied_at_park_new_message",
+    )
+    tools = ToolRegistry().register(free)
+    if not unsupplied:
+        tools.register(echo)
     sent: list[LlmRequest] = []
     modes = ModeRegistry(
         {
@@ -137,7 +169,7 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
     def client(request: LlmRequest) -> LlmResponse:
         sent.append(request)
         steps[0] += 1
-        if steps[0] == 1:
+        if steps[0] == 1 and not unsupplied:
             return LlmResponse(
                 text="",
                 finish_reason="tool_calls",
@@ -149,13 +181,16 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
             raise RuntimeError("provider down")
         return LlmResponse(text="done", finish_reason="stop")
 
+    events = HarnessEvents()
+    runtime = AgentRuntime(client=client, modes=modes, tools=tools, events=events)
+    # The runtime serving the session is registered: a step a host parks
+    # records what it supplies (G-493).
     harness = PrismHarness(
         drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(str(directory))},
         stores={"ephemeral": "memory", "durable": "files"},
+        runtime=runtime,
     )
     session = harness.for_(Participant("User", 1)).session("corpus")
-    events = HarnessEvents()
-    runtime = AgentRuntime(client=client, modes=modes, tools=tools, events=events)
     # 0.7.0 (G-387 round 18, A20): a host records the decision of every
     # pending approval while the parking send stops, before it returns. A
     # parking turn here emits no RunFinished (the reference's hook), so the
@@ -175,20 +210,71 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
 
         events.listen(in_window)
 
-    parked = runtime.send(session, "go")
-    pending = parked.pending_approvals
+    # Python refuses a turn whose mode NAMES a tool no source supplies
+    # (tool_not_available, where the reference offers the rest), so for the
+    # G-493 rows the text-only parking send is not made: what they pin is the
+    # host's step that follows, and its outcome.
+    parked = None if unsupplied else runtime.send(session, "go")
+    pending: list[Any] = [] if parked is None else list(parked.pending_approvals)
+    # 0.9.0 (G-493): a host records the step through the session's thread,
+    # one approval request per call (``apr_<call id>``). apr-0035: first an
+    # answered call to ``free`` (f1, no arguments), and the step carries an
+    # EXACT COPY of it first, which every reader drops.
+    copied = ToolCallInput("f1", "free", {}, result_id="f1")
+    if after_copy:
+        session.thread().record(
+            [
+                {"type": "user", "content": "Free first."},
+                assistant_row("", [copied]),
+                tool_result_row([tool_result_entry(copied, "free ok")]),
+                {"type": "user", "content": "Now echo."},
+            ]
+        )
+    if unsupplied:
+        session.thread().record(
+            [
+                assistant_row(
+                    "",
+                    [
+                        *([copied] if after_copy else []),
+                        *(
+                            ToolCallInput(
+                                call["id"], call["name"], call["args"], result_id=call["id"]
+                            )
+                            for call in row["calls"]
+                        ),
+                    ],
+                    approval_requests=[
+                        {
+                            "approval_id": f"apr_{call['id']}",
+                            "tool_call_id": call["id"],
+                            "arguments_format": ARGUMENTS_AS_SENT,
+                        }
+                        for call in row["calls"]
+                    ],
+                )
+            ]
+        )
+        pending = [
+            SimpleNamespace(id=f"apr_{call['id']}", tool_call_id=call["id"])
+            for call in row["calls"]
+        ]
     if window is not None:
         # BEFORE the turn's post-batch re-read: the decision is in the thread
         # by the time send() returns, and the turn read it (it lists nothing
         # undecided of its own step).
         assert decided, "no decision was recorded in the window"
         assert pending_approval_ids(session.thread().rows()) == []
-    turn = {
-        "awaiting_approval": parked.finish_reason == "awaiting_approval",
-        "pending": len(pending),
-        "decided_awaiting_resume": parked.decided_awaiting_resume,
-        "stopped_because": parked.stopped_because,
-    }
+    turn = (
+        {}
+        if parked is None
+        else {
+            "awaiting_approval": parked.finish_reason == "awaiting_approval",
+            "pending": len(pending),
+            "decided_awaiting_resume": parked.decided_awaiting_resume,
+            "stopped_because": parked.stopped_because,
+        }
+    )
     if window is not None:
         # The approvals the step issued, read from the thread: the turn lists
         # none (every one was decided in the window).
@@ -201,7 +287,6 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
         runtime.send(session, "")
     # DECISION B (0.2.0): a row that supersedes the parked step, recorded by a
     # host (outside the run that owns the step), or a new message.
-    supersede = row.get("supersede")
     if supersede == "assistant_tool_step":
         session.thread().record([assistant_row("", [ToolCallInput("later", "free", {})])])
     elif supersede == "assistant_text":
@@ -210,6 +295,7 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
         session.thread().record([{"type": "user", "content": "A later message."}])
     elif supersede == "user_owning_run_id":
         # A caller passing the parked step's OWN run id: still outside.
+        assert parked is not None
         session.thread().record([{"type": "user", "content": "A later message."}], parked.run_id)
     elif supersede == "new_message":
         runtime.send(session, "Something else.")
@@ -300,6 +386,16 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
                     ],
                 )
             ]
+        )
+    if unsupplied:
+        # 0.9.0 (G-493): every pending approval recorded approved through the
+        # decision path with no resume, echo registered, then one resume or a
+        # new message.
+        for approval in pending:
+            record_approval(session, approval.id, True)
+        tools.register(echo)
+        runtime.send(
+            session, "Something else." if supersede == "unsupplied_at_park_new_message" else ""
         )
     # SEGMENT OWNERSHIP (0.2.0, G-387 round 13b): a later step a host records
     # after the park, each echo call asking its own approval
@@ -398,7 +494,9 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
         # result IN ITS STEP'S SEGMENT (the rows after the step and before the
         # next assistant row with tool calls), or None (G-387 round 13b).
         found = segments(session)
-        outcome["outcomes"] = segment_outcomes(row["calls"], found[0] if found else [])
+        # apr-0035: the parked step is the second with tool calls.
+        at = 1 if after_copy else 0
+        outcome["outcomes"] = segment_outcomes(row["calls"], found[at] if len(found) > at else [])
         if later is not None:
             outcome["later_outcomes"] = segment_outcomes(
                 later["calls"], found[1] if len(found) > 1 else []
@@ -411,6 +509,9 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
         outcome["turn"] = turn
     if supersede in ("concurrent_user", "concurrent_text"):
         outcome["sent"] = answers_every_call(sent)
+    if unsupplied:
+        # 0.9.0: per call, the answer the model was sent (the wire).
+        outcome["wire_outcomes"] = [wire_answer(sent, call["id"]) for call in row["calls"]]
     return outcome
 
 

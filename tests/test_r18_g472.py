@@ -229,7 +229,11 @@ def test_e2_a_listed_tool_nothing_supplies_is_answered_not_offered_and_never_run
     assert sent == [NOT_OFFERED, NOT_OFFERED]
 
 
-def test_e2_a_tool_the_mode_does_not_list_reads_interrupted() -> None:
+def test_e2_a_tool_the_mode_does_not_list_is_not_offered_once_its_step_parks() -> None:
+    """Round 18 (G-493): the park write records the call whose tool the
+    session's offer did not hold, listed by the mode or not, so it is
+    answered not offered and never runs, as the PHP reference answers it
+    (it read interrupted before the park recorded the offer)."""
     session = a_session("guarded")
     counts: dict[str, int] = {}
     runtime = guarded_runtime(
@@ -261,4 +265,4 @@ def test_e2_a_tool_the_mode_does_not_list_reads_interrupted() -> None:
         for entry in row.get("tool_results", [])
     }
     assert counts == {"echo": 1}
-    assert outcomes["h2"] == "Tool call was interrupted, it may have run"
+    assert outcomes["h2"] == NOT_OFFERED

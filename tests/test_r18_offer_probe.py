@@ -227,3 +227,73 @@ def test_a_host_cannot_pass_its_own_flag() -> None:
         e.message for e in world.session().thread().messages() if e.message.get("tool_calls")
     )
     assert step["harness_unsupplied"] == [{"tool_call_id": "c1", "approval_id": "apr_c1"}]
+
+
+def _tampered(entries: Any) -> _World:
+    """Two gated echo calls parked while echo IS supplied (the record names
+    neither), then the stored record replaced by ``entries``, as a store
+    another writer touched would hold it; both approved."""
+    world = _World()
+    world.tools.register(CountingTool("echo", world.counts))
+    world.runtime.send(world.session(), "hi")
+    world.session().thread().record(
+        [
+            _host_step(
+                [
+                    {"id": "c1", "name": "echo", "arguments": {"n": 1}},
+                    {"id": "c2", "name": "echo", "arguments": {"n": 2}},
+                ],
+                {"c1": "apr_c1", "c2": "apr_c2"},
+            )
+        ]
+    )
+    thread = world.session().thread()
+    document = thread._store.get(thread._key)
+    for entry in document["messages"]:
+        if entry["message"].get("tool_calls"):
+            assert entry["message"]["harness_unsupplied"] == []
+            entry["message"]["harness_unsupplied"] = entries
+    thread._store.put(thread._key, document)
+    record_approval(world.session(), "apr_c1", True)
+    record_approval(world.session(), "apr_c2", True)
+    return world
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [{"tool_call_id": "zz", "approval_id": None}],
+        [{"tool_call_id": "c2"}],
+        [{"tool_call_id": "c2", "approval_id": "apr_c1"}],
+        [{"tool_call_id": "c2", "approval_id": "apr_unknown"}],
+        "not a list",
+    ],
+    ids=[
+        "names-no-call",
+        "no-approval-key",
+        "another-calls-approval",
+        "unknown-approval",
+        "not-a-list",
+    ],
+)
+def test_a_record_entry_that_does_not_resolve_fails_closed_for_the_whole_step(
+    entries: Any,
+) -> None:
+    """As the reference reads the record: an entry must name a call of the
+    step as read and, when its approval is not null, an approval asked for
+    that call. One that does not makes every call of the step not offered."""
+    world = _tampered(entries)
+
+    world.runtime.send(world.session(), "")
+
+    assert world.counts == {}
+    assert world.outcomes() == {"c1": [NOT_OFFERED], "c2": [NOT_OFFERED]}
+
+
+def test_a_resolving_entry_names_its_call_only() -> None:
+    world = _tampered([{"tool_call_id": "c2", "approval_id": "apr_c2"}])
+
+    world.runtime.send(world.session(), "")
+
+    assert world.counts == {"echo": 1}
+    assert world.outcomes() == {"c1": ["echo:"], "c2": [NOT_OFFERED]}
