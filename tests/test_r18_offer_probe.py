@@ -173,7 +173,7 @@ def test_a_session_the_runtime_serves_records_the_flag_without_a_registered_runt
 
     step = next(e.message for e in session.thread().messages() if e.message.get("tool_calls"))
     approval = step["tool_approval_requests"][0]["approval_id"]
-    assert step["harness_unsupplied"] == [{"call_id": "m1", "approval_id": approval}]
+    assert step["harness_unsupplied"] == [{"tool_call_id": "m1", "approval_id": approval}]
 
     # The same session object, served by the runtime, can park a host step.
     session.thread().record(
@@ -226,4 +226,4 @@ def test_a_host_cannot_pass_its_own_flag() -> None:
     step = next(
         e.message for e in world.session().thread().messages() if e.message.get("tool_calls")
     )
-    assert step["harness_unsupplied"] == [{"call_id": "c1", "approval_id": "apr_c1"}]
+    assert step["harness_unsupplied"] == [{"tool_call_id": "c1", "approval_id": "apr_c1"}]
