@@ -2894,7 +2894,9 @@ def _record_decision(
         tail = paused_approval_row(rows)
         repeated = tail is not None and repeats_call_ids(tail)
 
-        live.thread().record(
+        # Fenced by the lock's lease (the PHP review's decision shape): a
+        # holder whose lease lapsed after its pending check writes nothing.
+        live.thread()._record_fenced(
             [
                 tool_result_row(
                     [],

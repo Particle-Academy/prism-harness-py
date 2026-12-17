@@ -77,7 +77,7 @@ def test_writes_no_decision_for_a_resumer_whose_lease_lapsed_after_its_pending_c
         else:
             runtime().decide(session, approval, approved, reason)
 
-    original = runtime_module.pending_approval_ids
+    original = runtime_module.pending_approval_ids  # type: ignore[attr-defined]
     holder = threading.get_ident()
     fired: list[bool] = []
     errors: list[str] = []

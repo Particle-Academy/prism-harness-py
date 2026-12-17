@@ -201,6 +201,16 @@ class Thread:
         """
         return self._append(messages, run_id, None)
 
+    def _record_fenced(
+        self, messages: Sequence[dict[str, Any]], run_id: str | None
+    ) -> list[ThreadMessage]:
+        """:meth:`record`, fenced by the lease this context holds on the
+        thread's session (the session lock's, or a live turn's run lease),
+        when it holds one: the check that the lease is still ours and the
+        write are one step, and a lapsed holder writes nothing
+        (``session_lock_lost``). A decision is recorded this way."""
+        return self._append(messages, run_id, None, None, _LEASES.get().get(self._key))
+
     def _append(
         self,
         messages: Sequence[dict[str, Any]],
