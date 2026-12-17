@@ -184,6 +184,8 @@
   `offer_probe_required`; nothing is written and nothing runs. A new message
   still supersedes the step. Before, such a step was judged by what the
   resuming runtime supplied.
+- Upgrade note: a step parked by an earlier version that recorded no offer
+  the harness can verify is refused on resume; send a new message to move on.
 - Behaviour change: a call in a parked step whose tool the mode does not list
   at all, and that needed no approval, is now answered "Tool call was not run
   because its tool is not offered" when the step resumes. It read "Tool call
