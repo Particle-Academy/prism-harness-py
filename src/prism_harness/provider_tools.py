@@ -1,0 +1,174 @@
+"""Provider tools (tools the provider runs itself, such as Anthropic's
+``web_fetch``) on a mode, and a run's narrowing of them.
+
+- OFF unless a mode declares them. The harness has no default provider tool,
+  no version of its own and no list of known types: the mode's declaration is
+  the only allow-list, and its ``type`` reaches the client as declared, for
+  the client, core and the provider to accept or refuse.
+- A declaration is copied to plain data ONCE, when the mode is built. A host's
+  object is read then and never held, so nothing the host changes later
+  reaches a request, and every check reads the copy.
+- A tool is identified by its ``name``, or by its ``type`` when it has none,
+  compared exactly. No stripping and no case folding: a near miss is a
+  different tool, and refused.
+- A run names the tools it keeps, nothing more. It cannot pass a declaration,
+  so it cannot add a tool, change a type or widen an option.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
+from typing import TYPE_CHECKING, Any
+
+from prism_harness.errors import ErrorCode, HarnessError
+
+if TYPE_CHECKING:
+    from prism_harness.modes import AgentMode
+
+__all__ = [
+    "normalise_provider_tools",
+    "provider_tool_identity",
+    "provider_tool_marks",
+    "provider_tools_for_run",
+    "requested_provider_tools",
+]
+
+_KEYS = frozenset({"type", "name", "options"})
+_MAX_DEPTH = 32
+
+
+class _Malformed(Exception):
+    pass
+
+
+def _malformed(mode: str) -> HarnessError:
+    return HarnessError.mode_declaration(
+        f"Harness mode [{mode}] declares a malformed provider_tools list: each entry is a type, "
+        "an optional name and options as a map of plain data."
+    )
+
+
+def undeclared(name: str) -> HarnessError:
+    return HarnessError(
+        ErrorCode.PROVIDER_TOOL_UNDECLARED,
+        f"The provider tool [{name}] is not declared by this mode. "
+        "A run may narrow its mode's provider tools, never add one.",
+    )
+
+
+def malformed_override() -> HarnessError:
+    return HarnessError(
+        ErrorCode.PROVIDER_TOOL_UNDECLARED,
+        "A run names the provider tools it keeps as a list of declared tool names.",
+    )
+
+
+def normalise_provider_tools(mode: str, declared: object) -> list[dict[str, Any]]:
+    """A mode's declared provider tools, as plain data. Malformed is refused,
+    never ignored."""
+    if not isinstance(declared, list):
+        raise _malformed(mode)
+    tools: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in declared:
+        if isinstance(entry, Mapping):
+            if not set(entry.keys()) <= _KEYS:
+                raise _malformed(mode)
+            type_, name, options = entry.get("type"), entry.get("name"), entry.get("options", {})
+        elif hasattr(entry, "type"):
+            type_ = getattr(entry, "type", None)
+            name = getattr(entry, "name", None)
+            options = getattr(entry, "options", {})
+        else:
+            raise _malformed(mode)
+        options = {} if options is None else options
+        if (
+            not isinstance(type_, str)
+            or type_ == ""
+            or (name is not None and (not isinstance(name, str) or name == ""))
+            or not isinstance(options, Mapping)
+            # The options are spread over ``type`` and ``name`` by core:
+            # either key would send a tool other than the one the allow-list
+            # matched.
+            or "type" in options
+            or "name" in options
+        ):
+            raise _malformed(mode)
+        try:
+            copied = _plain(options, 0)
+        except _Malformed:
+            raise _malformed(mode) from None
+        tool = {"type": type_, "name": name, "options": copied}
+        identity = provider_tool_identity(tool)
+        if identity in seen:
+            raise HarnessError.mode_declaration(
+                f"Harness mode [{mode}] declares the provider tool [{identity}] twice."
+            )
+        seen.add(identity)
+        tools.append(tool)
+    return tools
+
+
+def requested_provider_tools(names: object) -> list[str] | None:
+    """A run's override, checked at entry: None, or a list of nonempty names."""
+    if names is None:
+        return None
+    if not isinstance(names, list) or any(not isinstance(n, str) or n == "" for n in names):
+        raise malformed_override()
+    return list(names)
+
+
+def provider_tools_for_run(
+    mode: AgentMode, requested: Sequence[str] | None
+) -> list[dict[str, Any]]:
+    """The provider tools a run in this mode sends: the mode's, narrowed by the
+    run's names. Each name must be one the mode declares. Fresh copies, in the
+    mode's order, each sent once."""
+    declared = mode.provider_tools
+    if requested is not None:
+        identities = [provider_tool_identity(tool) for tool in declared]
+        for name in requested:
+            if name not in identities:
+                raise undeclared(name)
+        declared = [tool for tool in declared if provider_tool_identity(tool) in requested]
+    return deepcopy(list(declared))
+
+
+def provider_tool_identity(tool: Mapping[str, Any]) -> str:
+    name = tool.get("name")
+    return name if isinstance(name, str) else str(tool["type"])
+
+
+def provider_tool_marks(tools: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+    """The cache marks the provider tools carry: a ``cache_control`` in a
+    tool's options is a mark the body sends at the tools level, and counts
+    against the four like any other. Tools render first, so these come first."""
+    marks: list[dict[str, str]] = []
+    for tool in tools:
+        control = tool["options"].get("cache_control")
+        if isinstance(control, Mapping):
+            marks.append({"at": "tools", "ttl": "1h" if control.get("ttl") == "1h" else "5m"})
+    return marks
+
+
+def _plain(value: object, depth: int) -> Any:
+    """A copy holding only plain data: str, int, finite float, bool, None, and
+    lists and string-keyed maps of them. Anything else is refused."""
+    if depth > _MAX_DEPTH:
+        raise _Malformed
+    if isinstance(value, Mapping):
+        copy: dict[str, Any] = {}
+        for key, child in value.items():
+            if not isinstance(key, str):
+                raise _Malformed
+            copy[key] = _plain(child, depth + 1)
+        return copy
+    if isinstance(value, list):
+        return [_plain(child, depth + 1) for child in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        raise _Malformed
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    raise _Malformed

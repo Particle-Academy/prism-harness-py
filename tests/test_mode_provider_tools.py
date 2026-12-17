@@ -168,7 +168,9 @@ def test_puts_the_modes_provider_tools_on_every_request_of_a_run_sent_structured
 
 
 @pytest.mark.parametrize("version", ["web_fetch_20250910", "web_fetch_20260209"])
-def test_passes_a_declared_web_fetch_version_through_unchanged_whichever_it_is(version: str) -> None:
+def test_passes_a_declared_web_fetch_version_through_unchanged_whichever_it_is(
+    version: str,
+) -> None:
     declared = {"type": version, "name": "web_fetch", "options": {"max_uses": 5}}
     rig = Rig({"provider_tools": [declared]})
     rig.runtime.send(rig.session(), "Fetch it.")
@@ -282,9 +284,27 @@ def test_reads_a_stored_override_it_cannot_read_as_the_narrowest_one_no_provider
         [{"type": "web_fetch_20250910", "name": 7}],
         [{"type": "web_fetch_20250910", "name": "web_fetch", "option": {}}],
         [{"type": "web_fetch_20250910", "name": "web_fetch", "options": ["a"]}],
-        [{"type": "web_fetch_20250910", "name": "web_fetch", "options": {"name": "code_execution"}}],
-        [{"type": "web_fetch_20250910", "name": "web_fetch", "options": {"type": "code_execution"}}],
-        [{"type": "web_fetch_20250910", "name": "web_fetch", "options": {"x": HostProviderTool("a", None, {})}}],
+        [
+            {
+                "type": "web_fetch_20250910",
+                "name": "web_fetch",
+                "options": {"name": "code_execution"},
+            }
+        ],
+        [
+            {
+                "type": "web_fetch_20250910",
+                "name": "web_fetch",
+                "options": {"type": "code_execution"},
+            }
+        ],
+        [
+            {
+                "type": "web_fetch_20250910",
+                "name": "web_fetch",
+                "options": {"x": HostProviderTool("a", None, {})},
+            }
+        ],
         [{"type": "web_fetch_20250910", "name": "web_fetch", "options": {"max_uses": math.inf}}],
         [{"type": "web_fetch_20250910", "name": "web_fetch", "options": {"t": ("a",)}}],
         [{"type": "web_fetch_20250910", "name": "web_fetch", "options": {1: "a"}}],
@@ -352,7 +372,11 @@ def test_copies_a_hosts_declarations_to_plain_data_once_at_entry_and_hands_each_
     rig.runtime.send(rig.session(), "hello")
 
     assert mode.provider_tools == [
-        {"type": "web_fetch_20260209", "name": "web_fetch", "options": {"allowed_domains": ["example.com"]}},
+        {
+            "type": "web_fetch_20260209",
+            "name": "web_fetch",
+            "options": {"allowed_domains": ["example.com"]},
+        },
         # No name: identified by its type.
         {"type": "web_search_20250305", "name": None, "options": {}},
     ]
@@ -384,7 +408,9 @@ def test_normalises_a_mode_built_directly_not_only_one_read_from_config() -> Non
         max_steps=1,
         provider_tools=[HostProviderTool("web_fetch_20250910", "web_fetch", {})],
     )
-    assert mode.provider_tools == [{"type": "web_fetch_20250910", "name": "web_fetch", "options": {}}]
+    assert mode.provider_tools == [
+        {"type": "web_fetch_20250910", "name": "web_fetch", "options": {}}
+    ]
 
 
 def test_counts_a_provider_tools_cache_mark_against_the_four_and_leaves_its_own_out() -> None:
@@ -418,9 +444,7 @@ def test_places_its_one_hour_system_mark_after_no_shorter_provider_tool_mark() -
     rig = Rig(
         {
             "cache": {"system": "1h"},
-            "provider_tools": [
-                {**WEB_FETCH, "options": {"cache_control": {"type": "ephemeral"}}}
-            ],
+            "provider_tools": [{**WEB_FETCH, "options": {"cache_control": {"type": "ephemeral"}}}],
         }
     )
     rig.runtime.send(rig.session(), "Hello")
@@ -435,7 +459,9 @@ def marks(value: Any) -> int:
     return json.dumps(value, default=str).count('"cache_control"')
 
 
-def test_stores_a_web_fetch_result_only_through_the_existing_rules_with_no_cache_mark_kept() -> None:
+def test_stores_a_web_fetch_result_only_through_the_existing_rules_with_no_cache_mark_kept() -> (
+    None
+):
     mark = {"type": "ephemeral", "ttl": "1h"}
     use = {
         "type": "server_tool_use",
@@ -452,7 +478,11 @@ def test_stores_a_web_fetch_result_only_through_the_existing_rules_with_no_cache
             "url": "https://example.com/a",
             "content": {
                 "type": "document",
-                "source": {"type": "text", "media_type": "text/plain", "data": "Fetched page text."},
+                "source": {
+                    "type": "text",
+                    "media_type": "text/plain",
+                    "data": "Fetched page text.",
+                },
                 "cache_control": mark,
             },
         },
@@ -465,7 +495,11 @@ def test_stores_a_web_fetch_result_only_through_the_existing_rules_with_no_cache
                 text="The page says hello.",
                 finish_reason="stop",
                 additional_content={
-                    "content_blocks": [use, result, {"type": "text", "text": "The page says hello."}],
+                    "content_blocks": [
+                        use,
+                        result,
+                        {"type": "text", "text": "The page says hello."},
+                    ],
                     "provider_tool_calls": [use, result],
                     "provider_tool_results": [result],
                 },
@@ -516,10 +550,18 @@ def test_drops_marks_held_in_a_stored_provider_tool_list_when_the_row_is_read_ba
                         "tool_approval_requests": [],
                         "additional_content": {
                             "provider_tool_calls": [
-                                {"type": "web_fetch_tool_result", "cache_control": mark, "content": {"cache_control": mark, "url": "u"}}
+                                {
+                                    "type": "web_fetch_tool_result",
+                                    "cache_control": mark,
+                                    "content": {"cache_control": mark, "url": "u"},
+                                }
                             ],
                             "provider_tool_results": [
-                                {"type": "web_fetch_tool_result", "tool_use_id": "s", "content": [{"cache_control": mark}]}
+                                {
+                                    "type": "web_fetch_tool_result",
+                                    "tool_use_id": "s",
+                                    "content": [{"cache_control": mark}],
+                                }
                             ],
                         },
                     },

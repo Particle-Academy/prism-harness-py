@@ -387,7 +387,15 @@ def context_index(layout: Mapping[str, Any], messages: Sequence[Mapping[str, Any
 
 #: The stored provider lists a row replays to the provider (Anthropic's
 #: content and thinking blocks, and the provider-tool results inside them).
-_REPLAYED_PROVIDER_LISTS = ("content_blocks", "thinking_blocks")
+# ``provider_tool_calls`` and ``provider_tool_results`` too: prism core keeps
+# each server tool's use and its raw result block there (a
+# ``web_fetch_tool_result`` with any mark it came back with).
+_REPLAYED_PROVIDER_LISTS = (
+    "content_blocks",
+    "thinking_blocks",
+    "provider_tool_calls",
+    "provider_tool_results",
+)
 
 
 def without_replayed_cache_marks(message: dict[str, Any]) -> dict[str, Any]:
