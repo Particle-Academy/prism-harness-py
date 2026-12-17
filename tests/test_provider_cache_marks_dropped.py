@@ -245,3 +245,40 @@ def test_still_sends_the_request_when_a_listener_raises(shape: str) -> None:
     assert len(rig.sent) == 2
     assert response.finish_reason == "stop"
     assert len(rig.dropped()) == 1
+
+
+@dataclass(frozen=True)
+class OverSharingMark(StandInToolOutputMark):
+    """A mark whose ``to_dict()`` carries a key core's shape does not have."""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**super().to_dict(), "text": "PROMPT-SECRET"}
+
+
+def test_passes_on_only_cores_keys_never_an_extra_one() -> None:
+    rig = Rig("done")
+    session = rig.session("dropped-extra-key")
+    rig.runtime.send(session, "look it up")
+    hook = rig.sent[-1].on_cache_marks_dropped
+    assert hook is not None
+
+    hook([OverSharingMark("tool_result", "toolu_1")])
+
+    events = rig.dropped()
+    assert len(events) == 1
+    assert events[0].marks == [
+        {
+            "origin": "tool_output",
+            "reason": "tool_output",
+            "type": "tool_result",
+            "id": "toolu_1",
+            "step": 0,
+        }
+    ]
+    assert "PROMPT-SECRET" not in json.dumps(HarnessEvents.to_dict(events[0]))
+
+
+def test_a_request_built_without_the_hook_has_none() -> None:
+    request = LlmRequest(system_prompt="", messages=[], tools=[], provider="anthropic", model="m")
+
+    assert request.on_cache_marks_dropped is None
