@@ -22,6 +22,7 @@ import copy
 import json
 import random
 import tempfile
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -63,6 +64,16 @@ SHAPES: dict[str, tuple[list[str], dict[str, Any], set[str]]] = {
     "other-item-type-naming-both": (
         ["v", "m"],
         {"output_items": [{"type": "custom_tool_call", "id": "v", "call_id": "rm", "input": "x"}]},
+        {"v", "m"},
+    ),
+    "call-item-with-no-argument-fields": (
+        ["v", "m"],
+        {"output_items": [{"type": "function_call", "id": "v", "call_id": "rm"}]},
+        {"v", "m"},
+    ),
+    "other-item-with-no-argument-fields": (
+        ["v", "m"],
+        {"output_items": [{"type": "reasoning", "id": "m", "call_id": "rv"}]},
         {"v", "m"},
     ),
     "crossed-via-result-ids": (["v", "m"], {"output_items": [_fc("rm", "rv")]}, {"v", "m"}),
@@ -244,6 +255,10 @@ def test_seeded_the_seal_is_a_fixed_point_and_order_free(seed: int) -> None:
         assert _refused(as_ran(_row(shuffled_calls, shuffled))) == _refused(once)  # P4
 
 
+def _held(store: FileSessionStore) -> Callable[[], FileSessionStore]:
+    return lambda: store
+
+
 @pytest.mark.parametrize("seed", range(2))
 def test_seeded_no_call_runs_unless_stored_usable(seed: int) -> None:
     rng = random.Random(1000 + seed)
@@ -251,8 +266,9 @@ def test_seeded_no_call_runs_unless_stored_usable(seed: int) -> None:
         calls, content = _random_step(rng)
         names = [call["id"] for call in calls]
         directory = tempfile.mkdtemp(prefix="prism-one-seal-p2-")
+        store = FileSessionStore(directory)
         harness = PrismHarness(
-            drivers={"files": lambda d=directory: FileSessionStore(d)},
+            drivers={"files": _held(store)},
             stores={"ephemeral": "files", "durable": "files"},
         )
         session = (
