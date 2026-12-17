@@ -435,14 +435,31 @@ def without_copied_calls(rows: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[
                 if key not in ("output_items", "content_blocks")
             }
         if whole_copy:
-            # Nothing but a copy: no row. It stays in place, empty (no call,
-            # no text, no request), so the rows still match the stored
-            # entries index for index; no reader counts it and it is never
+            # Nothing but a copy: no row. It stays in place as the inert
+            # :data:`COPIED_ROW` (no call, no text, no request, no turn), so
+            # the rows still match the stored entries index for index: no
+            # reader counts it (a row that is not a turn is skipped, as a
+            # system note is), no write is superseded by it, and it is never
             # sent (:func:`_provider_items`).
-            changed["content"] = ""
-            changed["tool_approval_requests"] = []
+            out.append({"type": COPIED_ROW})
+            continue
         out.append(changed)
     return out if any_changed else rows
+
+
+#: The type a host row that is nothing but a copy reads as
+#: (:func:`without_copied_calls`): no row for any reader, never sent.
+COPIED_ROW = "harness_copied_row"
+
+
+def is_only_a_copy(rows: Sequence[Mapping[str, Any]], row: Mapping[str, Any]) -> bool:
+    """Whether ``row``, stored now after ``rows`` (both as read), would be read
+    as NO row: a host assistant row whose every call is a copy
+    (:func:`without_copied_calls`) and that keeps no text of its own (the PHP
+    reference's ``Thread::isOnlyACopy()``)."""
+    if row.get("type") != "assistant" or not _dicts(row.get("tool_calls")):
+        return False
+    return without_copied_calls([*rows, row])[-1].get("type") == COPIED_ROW
 
 
 def _copy_key(call: object) -> tuple[str, str, str] | None:
@@ -497,6 +514,8 @@ def _provider_items(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
             seen.update(_item_ids(row))
     out: list[Mapping[str, Any]] = []
     for row in placed:
+        if row.get("type") == COPIED_ROW:
+            continue  # nothing but a copy: no row, never sent
         if row.get("type") != "assistant" or row.get(HARNESS) is True:
             out.append(row)
             continue
@@ -1330,6 +1349,7 @@ def superseding_denials(
     batch: Sequence[dict[str, Any]],
     run_id: str | None,
     inside: str | None = None,
+    only_a_copy: Callable[[Mapping[str, Any]], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """``batch`` (recorded under ``run_id``) with, before each row of it that
     SUPERSEDES the paused step, that step's denials (DECISION B, G-387 round
@@ -1347,12 +1367,16 @@ def superseding_denials(
     denial, :data:`SUPERSEDED_RESULT`, on one tool result row marked
     :data:`SUPERSEDED` with the approvals those calls were asked under (each
     call's own, :func:`step_requests`), in call order. Applied row by row, so
-    a batch holding several steps denies each one it replaces."""
+    a batch holding several steps denies each one it replaces.
+
+    A row ``only_a_copy`` names (a host row every reader reads as no row at
+    all: :func:`is_only_a_copy`) supersedes nothing."""
     rows: list[Mapping[str, Any]] = [row for row, _ in stored]
     runs: list[str | None] = [run for _, run in stored]
     out: list[dict[str, Any]] = []
     for message in batch:
-        denial = _denial_before(rows, runs, message, inside)
+        copied = only_a_copy is not None and only_a_copy(message)
+        denial = None if copied else _denial_before(rows, runs, message, inside)
         for row in ([] if denial is None else [denial]) + [message]:
             out.append(row)
             rows.append(row)

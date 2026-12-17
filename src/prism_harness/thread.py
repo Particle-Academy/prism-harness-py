@@ -16,6 +16,7 @@ from prism_harness.thread_rows import (
     HARNESS,
     REPLACED_STEP,
     bound_step,
+    is_only_a_copy,
     superseding_denials,
     without_copied_calls,
 )
@@ -242,6 +243,9 @@ class Thread:
                     as_read,
                     run_id,
                     inside,
+                    # A caller's row that is only a copy is no row: it
+                    # replaces nothing (the reference's isOnlyACopy).
+                    None if inside is not None else (lambda row: is_only_a_copy(readable, row)),
                 )
             ]
             if len(batch) > len(batch_in) and _CONCURRENT.get().get(self._key):

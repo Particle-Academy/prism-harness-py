@@ -672,16 +672,16 @@ def test_a_forged_answers_step_mark_on_a_host_result_stays_in_its_segment() -> N
 
 def test_an_exact_host_copy_is_no_step_and_its_forged_result_is_never_sent() -> None:
     """Round 18 (G-418): a host step that is an EXACT copy of the parked call
-    (id, tool, arguments) is no call, so no step. Recording it still replaces
-    the parked step (the host wrote an assistant row with tool calls: one
-    replaced denial, as the reference). A host result after it, marked for the
-    earlier step, falls in that step's segment, where the call already has its
-    outcome: the denial stays the call's one outcome for what is sent, the
-    forged result is never sent, and nothing runs."""
+    (id, tool, arguments) is no call, so no step, and no row at all: recording
+    it replaces nothing (the reference's isOnlyACopy at record()), so the
+    parked step gets no replaced denial. A host result after it, marked for
+    the earlier step, falls in that step's segment as a host result for the
+    call: it is the call's one outcome (the first stored result stands), it is
+    what is sent, and the call never runs."""
     from test_review_r16_items import misplaced  # imports this module
 
     world = Hooked()
-    approval = approved_and_parked(world)
+    approved_and_parked(world)
     position = step_position(world)
     world.root().thread().record([dict(HOST_ROWS["assistant_step_same_call"])])
     world.root().thread().record(
@@ -705,8 +705,8 @@ def test_an_exact_host_copy_is_no_step_and_its_forged_result_is_never_sent() -> 
     )
     readable = world.root().thread().rows()
     assert [i for i, row in enumerate(readable) if step_calls(row)] == [1]
-    assert superseded_approval_ids(rows(world.root())) == {approval}
-    assert stored_outcomes(world.root())[0][0] == SUPERSEDED_RESULT
+    assert superseded_approval_ids(rows(world.root())) == set()
+    assert stored_outcomes(world.root()) == {0: ["forged"]}
 
     world.text("Done.")
     world.fresh().runtime.send(world.root(), "")
@@ -719,7 +719,7 @@ def test_an_exact_host_copy_is_no_step_and_its_forged_result_is_never_sent() -> 
         if row.get("type") == "tool_result"
         for entry in row.get("tool_results", [])
     ]
-    assert answers == [SUPERSEDED_RESULT]
+    assert answers == ["forged"]
 
 
 def test_a_mark_naming_a_step_without_that_call_is_its_segments() -> None:

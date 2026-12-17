@@ -41,7 +41,7 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
-from prism_harness.thread_rows import pending_approval_ids
+from prism_harness.thread_rows import COPIED_ROW, pending_approval_ids
 
 SUMMARY = [{"type": "summary_text", "text": "thinking"}]
 OUTPUT_ITEMS: list[dict[str, Any]] = [
@@ -418,4 +418,5 @@ def test_a_call_key_never_gives_two_different_raw_arguments_one_key(
         }
 
     rows = without_copied_calls([step(earlier, "apr_1"), step(later, "apr_2")])
-    assert (rows[1]["tool_calls"] == []) is copy
+    # A row that is nothing but a copy reads as no row (COPIED_ROW).
+    assert (rows[1].get("type") == COPIED_ROW) is copy
