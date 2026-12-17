@@ -32,6 +32,10 @@
   thinking `signature` are kept byte for byte.
 - The layout is built once per run and each model call gets one copy; a
   layout that cannot be built sends nothing and records nothing.
+- A `CacheMarksDropped` event (`cache.marks_dropped`), once per run that
+  drops any of the harness's own cache marks, with the same `{mark, reason}`
+  codes as `layout["dropped"]` and no prompt text. A run that drops none
+  emits nothing.
 
 ### Changed
 

@@ -431,6 +431,11 @@ the same JSON the PHP reference's `PromptLayout::toArray()` returns:
   are all the harness can see: a mark your client or a custom provider adds
   only inside its own mapping is not counted, so count any mark your client
   adds against the same four.
+- A run that drops any of its own marks emits one `CacheMarksDropped` event
+  (type `cache.marks_dropped`; `session_key`, `run_id`, `provider`, `model`,
+  `dropped`, and `harness_agent` for a named agent): the same
+  `{mark, reason}` codes, never prompt text. A run that drops none emits
+  nothing.
 
 Provider content the harness stores and replays (`content_blocks`,
 `thinking_blocks`, `provider_tool_results`) never keeps a cache mark of its
