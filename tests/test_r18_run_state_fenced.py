@@ -1,0 +1,79 @@
+"""Run-state writes are fenced by the run lease, as thread writes are.
+
+Once another worker has taken the session (the turn's lease lapsed while a
+tool ran), the turn that lost it writes NOTHING more to the session: not its
+rows, and not its run state either (the run's status and completion, from
+the failure path included). A stale turn marking the run failed, or
+completed, would overwrite the state of the worker that now owns it.
+
+Entered at the real seam (``AgentRuntime.send``), with the takeover forced
+inside the tool, so the interleaving is fixed.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from test_r18_g472 import _sessions
+from test_runtime import GUARDED, CountingTool
+
+from prism_harness import (
+    AgentRuntime,
+    HarnessError,
+    LlmResponse,
+    LlmToolCall,
+    ToolRegistry,
+)
+
+
+def test_a_turn_that_lost_its_lease_never_writes_the_run_state_again() -> None:
+    first, open_session = _sessions()
+    lease_key = f"{first.key()}:lease"
+    taken: list[dict[str, Any]] = []
+
+    class TakenOver(CountingTool):
+        """The tool outlives the lease: another worker takes the session and
+        writes the run state as its own."""
+
+        def handle(self, args: dict[str, Any]) -> Any:
+            other = open_session()
+            store = other._lock_store
+            store.with_lock(
+                lease_key,
+                lambda: store.put(lease_key, {"token": "other-worker"}),
+                10,
+                5,
+            )
+            run = other.state().get("run")
+            assert isinstance(run, dict)
+            owned = {**run, "status": "running", "owner": "other-worker"}
+            other._update_state(lambda state: {**state, "run": owned})
+            taken.append(owned)
+            return super().handle(args)
+
+    counts: dict[str, int] = {}
+    replies = iter(
+        [
+            LlmResponse(
+                text="", finish_reason="tool_calls", tool_calls=[LlmToolCall("c1", "shout", {})]
+            ),
+            LlmResponse(text="Done.", finish_reason="stop"),
+        ]
+    )
+    runtime = AgentRuntime(
+        client=lambda request: next(replies),
+        modes=GUARDED,
+        tools=ToolRegistry()
+        .register(CountingTool("echo", counts))
+        .register(TakenOver("shout", counts)),
+    )
+    code = None
+    try:
+        runtime.send(first, "go")
+    except HarnessError as error:
+        code = str(getattr(error.code, "value", error.code))
+
+    assert code == "session_lock_lost"
+    assert taken, "the takeover never ran"
+    # The run state is exactly what the worker that took the session wrote.
+    assert open_session().state().get("run") == taken[0]
