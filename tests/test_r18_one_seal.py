@@ -1,20 +1,26 @@
-"""A step is sealed once, and what is checked is what is stored.
+"""A step is sealed once, and what is checked is what runs and is stored.
 
-The row a step is stored as (:func:`as_ran`) is a fixed point: sealing a
-sealed row changes nothing, so a reader, a host copy of the step or the
-thread's own write never takes a call differently from the step that ran.
-That holds for a usable call and a refused one whose provider items cross
-identities (an item naming one by ``id`` and the other by ``call_id``).
+The row a step is stored as (:func:`as_ran`) is closed over its provider
+items, fail closed: a call whose own arguments cannot be used is refused,
+and then, until nothing changes, every call named by an item that names a
+refused call or carries a deciding field that cannot be used (the seal's own
+marker included). So when an item's identifiers name both a usable call and
+a refused one, both are refused. Properties:
 
-And the runtime decides on the sealed row: a call the stored row records as
-unusable (its provider item carries arguments that cannot be used) never
-runs, and gets the outcome an unusable call gets.
+- P1: sealing a sealed row changes nothing;
+- P2: no call runs unless the stored row records it usable;
+- P3: with no item naming a usable and a refused call, nothing changes;
+- P4: the refused calls do not depend on the order of items or calls.
+
+And the runtime decides on that one sealed row: the call it records as
+unusable never runs, and gets the outcome an unusable call gets.
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import random
 import tempfile
 from typing import Any
 
@@ -35,75 +41,87 @@ from prism_harness.thread_rows import UNUSABLE_ARGUMENTS_RECORD, as_ran
 
 RAW = 'ZQXRAW{"a": '
 USABLE = '{"a": 1}'
-CALLS: list[dict[str, Any]] = [
-    {"id": "v", "result_id": "rv", "name": "t", "arguments": USABLE},
-    {"id": "m", "result_id": "rm", "name": "t", "arguments": RAW},
-]
+NOT_RUN = "Not run: the arguments for t are not a JSON object."
 
-CROSSED: dict[str, dict[str, Any]] = {
-    "id-v-call_id-rm": {
-        "output_items": [{"type": "function_call", "id": "v", "call_id": "rm", "arguments": USABLE}]
-    },
-    "id-m-call_id-rv": {
-        "output_items": [{"type": "function_call", "id": "m", "call_id": "rv", "arguments": USABLE}]
-    },
-    "block-rm-and-block-v": {
-        "content_blocks": [
-            {"type": "tool_use", "id": "rm", "input": {"a": 1}},
-            {"type": "tool_use", "id": "v", "input": {"a": 1}},
-        ]
-    },
-    "both-lists": {
-        "output_items": [{"type": "function_call", "id": "m", "call_id": "rv", "arguments": USABLE}],
-        "content_blocks": [
-            {"type": "tool_use", "id": "rm", "input": {"a": 1}},
-            {"type": "tool_use", "id": "v", "input": {"a": 1}},
-        ],
-    },
-    "item-names-v-raw": {
-        "output_items": [{"type": "function_call", "call_id": "rv", "arguments": RAW}]
-    },
-    "marker-in-item-naming-v-only": {
-        "output_items": [
-            {"type": "function_call", "call_id": "rv", "arguments": UNUSABLE_ARGUMENTS_RECORD}
-        ]
-    },
-    "function-entry-crossed": {
-        "tool_calls": [{"type": "function", "id": "rm", "function": {"arguments": USABLE}}]
-    },
+
+def _calls(*names: str) -> list[dict[str, Any]]:
+    """``m`` is refused in itself; every other call is usable."""
+    return [
+        {"id": n, "result_id": "r" + n, "name": "t", "arguments": RAW if n == "m" else USABLE}
+        for n in names
+    ]
+
+
+def _fc(id_: str, call_id: str, arguments: str = USABLE) -> dict[str, Any]:
+    return {"type": "function_call", "id": id_, "call_id": call_id, "arguments": arguments}
+
+
+#: name -> (calls, provider items, the calls refused).
+SHAPES: dict[str, tuple[list[str], dict[str, Any], set[str]]] = {
+    "crossed": (["v", "m"], {"output_items": [_fc("m", "rv")]}, {"v", "m"}),
+    "mirror": (["v", "m"], {"output_items": [_fc("v", "rm")]}, {"v", "m"}),
+    "other-item-type-naming-both": (
+        ["v", "m"],
+        {"output_items": [{"type": "custom_tool_call", "id": "v", "call_id": "rm", "input": "x"}]},
+        {"v", "m"},
+    ),
+    "crossed-via-result-ids": (["v", "m"], {"output_items": [_fc("rm", "rv")]}, {"v", "m"}),
+    "block-naming-both": (
+        ["v", "m"],
+        {"content_blocks": [{"type": "tool_use", "id": "rm", "input": {"a": 1}}]},
+        {"m"},
+    ),
+    "chain-v-m-w": (
+        ["v", "m", "w"],
+        # The first item names two usable calls; only once the second has
+        # refused v does it refuse w (a second iteration).
+        {"output_items": [_fc("w", "rv"), _fc("v", "rm")]},
+        {"v", "m", "w"},
+    ),
+    "uncrossed-control": (
+        ["v", "m"],
+        {"output_items": [_fc("fc_v", "rv"), _fc("fc_m", "rm", RAW)]},
+        {"m"},
+    ),
+    "item-names-v-raw": (
+        ["v"],
+        {"output_items": [{"type": "function_call", "call_id": "rv", "arguments": RAW}]},
+        {"v"},
+    ),
+    "marker-in-item-naming-v": (
+        ["v"],
+        {"output_items": [_fc("fc_v", "rv", UNUSABLE_ARGUMENTS_RECORD)]},
+        {"v"},
+    ),
 }
 
 
-def _row(content: dict[str, Any]) -> dict[str, Any]:
+def _row(calls: list[dict[str, Any]], content: dict[str, Any]) -> dict[str, Any]:
     return {
         "type": "assistant",
         "content": "",
-        "tool_calls": copy.deepcopy(CALLS),
+        "tool_calls": copy.deepcopy(calls),
         "additional_content": copy.deepcopy(content),
     }
 
 
-@pytest.mark.parametrize("content", list(CROSSED.values()), ids=list(CROSSED))
-def test_sealing_a_sealed_row_changes_nothing(content: dict[str, Any]) -> None:
-    once = as_ran(_row(content))
-    assert as_ran(copy.deepcopy(once)) == once
+def _refused(row: dict[str, Any]) -> set[str]:
+    return {call["id"] for call in row["tool_calls"] if call.get("arguments_malformed") is True}
 
 
-def test_a_usable_call_sharing_a_crossed_item_with_a_refused_one_stays_usable() -> None:
-    """The item names the refused call too, so it is sealed to the marker;
-    the usable call keeps what it ran with, on every pass."""
-    for content in (CROSSED["id-v-call_id-rm"], CROSSED["id-m-call_id-rv"]):
-        once = as_ran(_row(content))
-        twice = as_ran(copy.deepcopy(once))
-        for row in (once, twice):
-            v = row["tool_calls"][0]
-            assert v["arguments"] == {"a": 1}
-            assert "arguments_malformed" not in v
-            assert row["tool_calls"][1]["arguments_malformed"] is True
+@pytest.mark.parametrize("name", list(SHAPES))
+def test_the_seal_refuses_every_call_an_item_ties_to_a_refused_one(name: str) -> None:
+    names, content, refused = SHAPES[name]
+    once = as_ran(_row(_calls(*names), content))
+    assert _refused(once) == refused
+    for call in once["tool_calls"]:
+        if call["id"] not in refused:
+            assert call["arguments"] == {"a": 1}
+    assert as_ran(copy.deepcopy(once)) == once  # P1
 
 
 def _run(
-    calls: list[LlmToolCall], content: dict[str, Any]
+    names: list[str], content: dict[str, Any]
 ) -> tuple[list[str], dict[str, Any], list[dict[str, Any]]]:
     directory = tempfile.mkdtemp(prefix="prism-one-seal-")
     harness = PrismHarness(
@@ -117,9 +135,16 @@ def _run(
         .using_provider("openai")
         .using_model("m")
     )
+    calls = [
+        LlmToolCall(call["id"], "t", call["arguments"], call["result_id"])
+        for call in _calls(*names)
+    ]
     responses = [
         LlmResponse(
-            text="", finish_reason="tool_calls", tool_calls=calls, additional_content=content
+            text="",
+            finish_reason="tool_calls",
+            tool_calls=calls,
+            additional_content=copy.deepcopy(content),
         ),
         LlmResponse(text="done", finish_reason="stop"),
     ]
@@ -156,30 +181,124 @@ def _run(
     return ran, step, results
 
 
-def test_a_call_its_provider_item_marks_unusable_never_runs() -> None:
-    ran, step, results = _run(
-        [LlmToolCall("v", "t", USABLE, "rv")],  # type: ignore[arg-type]
-        CROSSED["item-names-v-raw"],
-    )
-    assert step["tool_calls"][0]["arguments_malformed"] is True
-    assert ran == []
-    assert [entry["result"] for entry in results] == [
-        "Not run: the arguments for t are not a JSON object."
+@pytest.mark.parametrize("name", list(SHAPES))
+def test_the_runtime_runs_exactly_the_calls_the_stored_row_records_usable(name: str) -> None:
+    names, content, refused = SHAPES[name]
+    ran, step, results = _run(names, content)
+    assert _refused(step) == refused
+    assert ran == ['{"a": 1}'] * (len(names) - len(refused))  # P2
+    outcomes = {entry["tool_call_id"]: entry["result"] for entry in results}
+    assert {k for k, v in outcomes.items() if v == NOT_RUN} == refused
+    assert as_ran(copy.deepcopy(step)) == step  # stored as checked: one seal
+
+
+# -- seeded property test: P1, P4 (and P2 at the runtime seam, fewer cases)
+
+
+def _random_step(rng: random.Random) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    n = rng.randint(1, 4)
+    calls = [
+        {
+            "id": f"c{i}",
+            "result_id": f"r{i}",
+            "name": "t",
+            "arguments": rng.choice([USABLE, USABLE, RAW, "{}"]),
+        }
+        for i in range(n)
     ]
-    assert as_ran(copy.deepcopy(step)) == step
+    identities = [f"c{i}" for i in range(n)] + [f"r{i}" for i in range(n)] + ["x1", "x2"]
+    values = [USABLE, "{}", RAW, UNUSABLE_ARGUMENTS_RECORD]
+    content: dict[str, Any] = {}
+    for listed in ("output_items", "content_blocks", "tool_calls"):
+        items: list[dict[str, Any]] = []
+        for _ in range(rng.randint(0, 3)):
+            kind = rng.choice(["function_call", "tool_use", "custom_tool_call", "function"])
+            item: dict[str, Any] = {"type": kind}
+            for field in ("id", "call_id"):
+                if rng.random() < 0.7:
+                    item[field] = rng.choice(identities)
+            if kind == "function_call":
+                item["arguments"] = rng.choice(values)
+            elif kind == "tool_use":
+                item["input"] = rng.choice([{"a": 1}, {}, RAW, UNUSABLE_ARGUMENTS_RECORD])
+            elif kind == "function":
+                item["function"] = {"arguments": rng.choice(values)}
+            else:
+                item["input"] = rng.choice(["free text", RAW])
+            items.append(item)
+        if items:
+            content[listed] = items
+    return calls, content
 
 
-@pytest.mark.parametrize("name", ["id-v-call_id-rm", "id-m-call_id-rv", "both-lists"])
-def test_the_usable_call_of_a_crossed_step_runs_once_as_stored(name: str) -> None:
-    ran, step, results = _run(
-        [
-            LlmToolCall("v", "t", USABLE, "rv"),  # type: ignore[arg-type]
-            LlmToolCall("m", "t", RAW, "rm"),  # type: ignore[arg-type]
-        ],
-        CROSSED[name],
-    )
-    assert ran == ['{"a": 1}']
-    assert step["tool_calls"][0]["arguments"] == {"a": 1}
-    assert step["tool_calls"][1]["arguments_malformed"] is True
-    assert as_ran(copy.deepcopy(step)) == step
-    assert sorted(entry["tool_call_id"] for entry in results) == ["m", "v"]
+@pytest.mark.parametrize("seed", range(4))
+def test_seeded_the_seal_is_a_fixed_point_and_order_free(seed: int) -> None:
+    rng = random.Random(seed)
+    for _ in range(100):
+        calls, content = _random_step(rng)
+        once = as_ran(_row(calls, content))
+        assert as_ran(copy.deepcopy(once)) == once  # P1
+        shuffled_calls = copy.deepcopy(calls)
+        rng.shuffle(shuffled_calls)
+        shuffled = {name: rng.sample(items, len(items)) for name, items in content.items()}
+        assert _refused(as_ran(_row(shuffled_calls, shuffled))) == _refused(once)  # P4
+
+
+@pytest.mark.parametrize("seed", range(2))
+def test_seeded_no_call_runs_unless_stored_usable(seed: int) -> None:
+    rng = random.Random(1000 + seed)
+    for _ in range(12):
+        calls, content = _random_step(rng)
+        names = [call["id"] for call in calls]
+        directory = tempfile.mkdtemp(prefix="prism-one-seal-p2-")
+        harness = PrismHarness(
+            drivers={"files": lambda d=directory: FileSessionStore(d)},
+            stores={"ephemeral": "files", "durable": "files"},
+        )
+        session = (
+            harness.for_(Participant("User", 1))
+            .session("p2")
+            .using_mode("chat")
+            .using_provider("openai")
+            .using_model("m")
+        )
+        responses = [
+            LlmResponse(
+                text="",
+                finish_reason="tool_calls",
+                tool_calls=[
+                    LlmToolCall(c["id"], "t", c["arguments"], c["result_id"]) for c in calls
+                ],
+                additional_content=content,
+            ),
+            LlmResponse(text="done", finish_reason="stop"),
+        ]
+        ran: list[str] = []
+
+        def client(request: LlmRequest, replies: list[LlmResponse] = responses) -> LlmResponse:
+            return replies.pop(0)
+
+        class Tool:
+            name = "t"
+
+            def handle(self, args: dict[str, Any], seen: list[str] = ran) -> str:
+                seen.append(json.dumps(args, sort_keys=True))
+                return "ok"
+
+        AgentRuntime(
+            client=client,
+            tools=ToolRegistry().register(Tool()),
+            modes=ModeRegistry(
+                {
+                    "default": "chat",
+                    "modes": {"chat": {"tools": ["t"], "max_steps": 4, "requires_approval": []}},
+                }
+            ),
+        ).send(session, "go")
+        step = next(
+            record.message
+            for record in session.thread().messages()
+            if record.message.get("type") == "assistant" and record.message.get("tool_calls")
+        )
+        assert len(ran) == len(names) - len(_refused(step))  # P2
+        assert step == as_ran(copy.deepcopy(step))
