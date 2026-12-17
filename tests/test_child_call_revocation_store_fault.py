@@ -220,12 +220,12 @@ def test_a_person_denial_in_the_failed_step_stays_a_person_denial() -> None:
     assert next(r for r in results if r.get("tool_name") == "other")["result"] == "not this one"
 
 
-def test_an_approval_recorded_after_a_run_failed_on_its_ungated_batch_still_runs(
+def test_an_approval_asked_by_a_run_that_failed_on_its_ungated_batch_never_runs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only an approval decided INTO the failed run is refused (G-500): a run
-    that fails writing its ungated batch's results consumed no decision, so a
-    gated call approved after it runs, once (TS review-r16 U2)."""
+    """The run that ASKED the approval ended failed, so the approval ends with
+    it and the gated call never runs (G-500, the reference's rule: fail closed
+    for a top-level run too; TS review-r16 U2). Before G-500 it ran here."""
     from test_concurrent_supersede import Hooked
     from test_repeated_call_ids import say
     from test_review_r15_items import _failing_ungated_write
@@ -243,7 +243,7 @@ def test_an_approval_recorded_after_a_run_failed_on_its_ungated_batch_still_runs
     world.fresh().runtime.send(world.root(), "")
 
     assert world.ran_with.count(("lookup", {"n": 5})) == 1
-    assert world.ran_with.count(("echo", {"n": 1})) == 1
+    assert world.ran_with.count(("echo", {"n": 1})) == 0
 
 
 def test_a_missing_run_record_fails_closed() -> None:
