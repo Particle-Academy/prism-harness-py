@@ -410,9 +410,9 @@ def without_replayed_cache_marks(message: dict[str, Any]) -> dict[str, Any]:
     result (a block carrying ``tool_use_id``, or whose type is
     ``tool_result`` or ends in ``_tool_result``) and in every
     ``provider_tool_results`` entry, whatever it is called; and the same in a
-    list of blocks nested in either list. A ``provider_tool_calls`` entry
-    loses its own mark, and its ``data`` block is read as a replayed block.
-    The key in any ASCII case is a mark
+    list of blocks nested in either list. Every ``provider_tool_calls``
+    entry is cleaned the same way as a ``provider_tool_results`` entry: every
+    mark at any depth, its ``data`` and every other field alike. The key in any ASCII case is a mark
     (a decoder that ignores case reads ``Cache_Control`` as one). Nothing else
     changes, byte for byte: a tool call's ``input`` (a ``*_use`` block's) is
     replayed exactly as the call ran wherever it sits, a thinking block keeps
@@ -433,11 +433,10 @@ def without_replayed_cache_marks(message: dict[str, Any]) -> dict[str, Any]:
         value = content.get(name)
         if not isinstance(value, list):
             continue
-        # Every provider_tool_results entry is a provider's tool result, whatever it is called.
-        cleaned = (
-            _unmarked_calls(value)
-            if name == "provider_tool_calls"
-            else _unmarked(value, "deep" if name == "provider_tool_results" else "block")
+        # Every provider_tool_results entry is a provider's tool result, whatever it is called,
+        # and every provider_tool_calls entry is the provider's own, its data and every other field.
+        cleaned = _unmarked(
+            value, "block" if name in ("content_blocks", "thinking_blocks") else "deep"
         )
         if cleaned is value:
             continue
@@ -512,29 +511,6 @@ class _Frame:
         if isinstance(self.source, list):
             return [value for _, value in self.kept]
         return dict(self.kept)
-
-
-def _unmarked_calls(entries: list[Any]) -> list[Any]:
-    """Each provider-tool call entry without its own mark, its ``data`` block
-    cleaned as a replayed block; the same list when nothing is removed."""
-    cleaned = [_unmarked_call(entry) for entry in entries]
-    return entries if all(a is b for a, b in zip(cleaned, entries, strict=True)) else cleaned
-
-
-def _unmarked_call(entry: Any) -> Any:
-    if not isinstance(entry, dict):
-        return entry
-    kept: dict[Any, Any] = {}
-    changed = False
-    for key, value in entry.items():
-        if _is_mark_key(key):
-            changed = True
-            continue
-        cleaned = _unmarked(value, "block") if key == "data" else value
-        if cleaned is not value:
-            changed = True
-        kept[key] = cleaned
-    return kept if changed else entry
 
 
 def _unmarked(value: Any, way: str) -> Any:
