@@ -1,0 +1,160 @@
+"""A tool result JSON cannot hold exactly fails its own call, and only that call.
+
+Two calls in one step: ``a`` returns a plain string, ``b`` returns a value
+JSON cannot hold exactly: bytes, a set, a frozenset, a cycle, NaN or
+Infinity, or a mapping with a key that is not a string (JSON would write
+``1``, ``None``, ``True`` or ``1.5`` as a different, string key). ``b``'s
+outcome is exactly the fixed refusal, with nothing of the value and no
+exception text; ``a`` keeps its real result. Each call runs once and is
+answered once, in either order, approved or not, and later resumes add
+nothing. A top-level ``None`` is recorded as ``null``, as JSON writes it.
+Entered at the public seam: ``send`` and ``record_approval``.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+from test_runtime import a_session, once
+
+from prism_harness import (
+    AgentRuntime,
+    LlmToolCall,
+    ModeRegistry,
+    Session,
+    ToolRegistry,
+    record_approval,
+)
+
+REFUSED = "The tool's result could not be serialised, so it was not recorded."
+MARK = "MARK-VALUE"
+
+
+class Returns:
+    def __init__(self, name: str, counts: dict[str, int], value: Callable[[], Any]) -> None:
+        self._name = name
+        self._counts = counts
+        self._value = value
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def handle(self, args: dict[str, Any]) -> Any:
+        self._counts[self._name] = self._counts.get(self._name, 0) + 1
+        return self._value()
+
+
+def _cycle() -> Any:
+    looped: dict[str, Any] = {"note": MARK}
+    looped["self"] = looped
+    return looped
+
+
+UNHELD: dict[str, Callable[[], Any]] = {
+    "bytes": lambda: MARK.encode(),
+    "set": lambda: {MARK},
+    "frozenset": lambda: frozenset({MARK}),
+    "cycle": _cycle,
+    "nan": lambda: {"note": MARK, "v": math.nan},
+    "infinity": lambda: [MARK, math.inf],
+    "negative-infinity": lambda: {"note": MARK, "v": -math.inf},
+    "int-key": lambda: {1: MARK},
+    "none-key": lambda: {None: MARK},
+    "bool-key": lambda: {True: MARK},
+    "float-key": lambda: {1.5: MARK},
+    "nested-int-key": lambda: {"rows": [{"ok": 1}, {2: MARK}]},
+    "colliding-keys": lambda: {1: MARK, "1": MARK},
+}
+
+
+def a_runtime(
+    counts: dict[str, int], value: Callable[[], Any], gated: bool, order: str
+) -> AgentRuntime:
+    calls = [LlmToolCall("c1", "a", {}), LlmToolCall("c2", "b", {})]
+    if order == "b-first":
+        calls.reverse()
+    modes = ModeRegistry(
+        {
+            "default": "work",
+            "modes": {
+                "work": {
+                    "system_prompt": "Work.",
+                    "tools": ["a", "b"],
+                    "max_steps": 4,
+                    "requires_approval": ["a", "b"] if gated else [],
+                }
+            },
+        }
+    )
+    return AgentRuntime(
+        client=once(calls),
+        modes=modes,
+        tools=ToolRegistry()
+        .register(Returns("a", counts, lambda: "a-result"))
+        .register(Returns("b", counts, value)),
+    )
+
+
+def outcomes(session: Session) -> list[dict[str, str]]:
+    """Each tool result row's outcomes by call id, row by row."""
+    return [
+        {entry["tool_call_id"]: entry["result"] for entry in m.message["tool_results"]}
+        for m in session.thread().messages()
+        if m.message["type"] == "tool_result" and m.message["tool_results"]
+    ]
+
+
+def drive(value: Callable[[], Any], gated: bool, order: str) -> tuple[Session, dict[str, int]]:
+    """The first send, every approval granted, then two resumes."""
+    session = a_session("work")
+    counts: dict[str, int] = {}
+    runtime = a_runtime(counts, value, gated, order)
+    first = runtime.send(session, "go")
+    if gated:
+        assert len(first.pending_approvals) == 2
+        for pending in first.pending_approvals:
+            record_approval(session, pending.id, True)
+    for _ in range(2):
+        runtime.send(session, "")
+    return session, counts
+
+
+@pytest.mark.parametrize("order", ["a-first", "b-first"])
+@pytest.mark.parametrize("gated", [True, False], ids=["approved", "ungated"])
+@pytest.mark.parametrize("kind", list(UNHELD))
+def test_a_result_json_cannot_hold_exactly_fails_only_its_own_call(
+    kind: str, gated: bool, order: str
+) -> None:
+    session, counts = drive(UNHELD[kind], gated, order)
+
+    assert counts == {"a": 1, "b": 1}
+    assert outcomes(session) == [{"c1": "a-result", "c2": REFUSED}]
+    stored = json.dumps([m.message for m in session.thread().messages()])
+    assert MARK not in stored
+    assert "serializable" not in stored
+    assert "Circular" not in stored
+
+
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [
+        (lambda: None, "null"),
+        (lambda: {"k": [1, 2.5, True, None, "s"]}, '{"k": [1, 2.5, true, null, "s"]}'),
+        (lambda: ("t", 1), '["t", 1]'),
+        (lambda: "plain", "plain"),
+    ],
+    ids=["none", "string-keys", "tuple", "string"],
+)
+@pytest.mark.parametrize("gated", [True, False], ids=["approved", "ungated"])
+def test_a_result_json_holds_exactly_is_recorded(
+    value: Callable[[], Any], text: str, gated: bool
+) -> None:
+    session, counts = drive(value, gated, "a-first")
+
+    assert counts == {"a": 1, "b": 1}
+    assert outcomes(session) == [{"c1": "a-result", "c2": text}]
