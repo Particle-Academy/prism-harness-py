@@ -1407,7 +1407,7 @@ def _held_cancel_runs(world: World) -> dict[str, Any]:
     marks: dict[str, Any] = {}
     for run_id in listed if isinstance(listed, list) else []:
         mark = store.get(f"{key}:held-cancel:{run_id}")
-        if mark == {"run_id": run_id, "held_cancelled": True}:
+        if isinstance(mark, dict) and mark.get("run_id") == run_id and mark.get("held_cancelled"):
             marks[run_id] = True
     return marks
 

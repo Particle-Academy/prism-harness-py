@@ -500,7 +500,8 @@ runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
   under `<session>:held-cancel` and bounded to the last 20 runs), never the
   run row; the two events follow. A settle that raises
   leaves no mark and emits nothing, and a run id begun again never inherits
-  an earlier run's mark. The cancel decides on what it
+  an earlier run's mark: the mark is bound to the run it was written for, and
+  is cleared when a run with that id begins (a runner start: once confirmed). The cancel decides on what it
   re-reads inside that lock: if a completion or a new turn landed first it
   returns False, writes nothing and emits nothing. Cancelling an ended run's
   held tools takes the session lock: while another request holds it, it raises

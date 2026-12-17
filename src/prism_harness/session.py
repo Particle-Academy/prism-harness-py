@@ -824,6 +824,10 @@ class Session:
                 )
 
         self._durable.with_lock(key, change, 10, 5)
+        # Confirmed: a reused run id no longer carries an earlier run's
+        # held-cancel mark (G-391.6 r6). Best effort like the rest of this;
+        # the mark is also bound to the run it was written for.
+        self._forget_held_cancel(run_id)
         state = dict(self.state())
         changed = False
         run = state.get("run")
@@ -1096,19 +1100,28 @@ class Session:
         to the last :data:`HELD_CANCEL_RUNS` runs as the reference bounds it
         to its run history; a mark that falls out is removed. The index is
         only ever written here, under the lock. :meth:`run` reads the mark as
-        ``held_cancelled``."""
+        ``held_cancelled``, and only for the run it was written for (its
+        ``started_at``), so a run id begun again never inherits it even when
+        the clearing write never landed."""
         self._assert_writable()
         runs = [known for known in self._held_cancel_index() if known != run_id]
         runs.append(run_id)
         for dropped in runs[:-HELD_CANCEL_RUNS]:
             self._durable.forget(self._held_cancel_key(dropped))
         kept = runs[-HELD_CANCEL_RUNS:]
-        self._durable.put(self._held_cancel_key(run_id), {"run_id": run_id, "held_cancelled": True})
+        current = self.run()
+        started = current.get("started_at") if isinstance(current, dict) else None
+        self._durable.put(
+            self._held_cancel_key(run_id),
+            {"run_id": run_id, "started_at": started, "held_cancelled": True},
+        )
         self._durable.put(self._held_cancel_index_key(), {"runs": kept})
         return self
 
     def _forget_held_cancel(self, run_id: str) -> None:
-        """A run id begun again never inherits the mark of an earlier run. One
+        """A run id begun again never inherits the mark of an earlier run.
+        Reached only from writers that assert writability first
+        (:meth:`begin_run`, :meth:`confirm_child_start`). One
         delete of that run's own key, never a read-modify-write of the index,
         so it needs no lock and can lose no other run's mark; a stale index
         entry is harmless (pruning it forgets a key already gone)."""
@@ -1135,6 +1148,7 @@ class Session:
         if (
             isinstance(mark, dict)
             and mark.get("run_id") == run_id
+            and mark.get("started_at") == run.get("started_at")
             and mark.get("held_cancelled") is True
         ):
             return {**run, "held_cancelled": True}
