@@ -946,7 +946,21 @@ class Session:
         if provisional:
             member[_PROVISIONAL] = run_id
             marks = {_PROVISIONAL: run_id, _PREVIOUS: deepcopy(self.run())}
-        self._remember_run_tree(run_id, member)
+        # The run this one continues (G-500): the run the slot held, when that
+        # run had stopped. Read when an approval's run has no record left. A
+        # run parked on approvals stays ``running`` in this port, so the
+        # thread's paused step says it stopped.
+        slot = self.state().get("run")
+        held = slot.get("id") if isinstance(slot, dict) else None
+        continues = (
+            held
+            if isinstance(slot, dict)
+            and isinstance(held, str)
+            and held != run_id
+            and (slot.get("status") != "running" or held in self._parked_run_ids())
+            else None
+        )
+        self._remember_run_tree(run_id, member, continues)
         return self._write(
             "run",
             {
@@ -1006,7 +1020,9 @@ class Session:
         binding) another process may change while a run starts."""
         return f"{self.key()}:run-trees"
 
-    def _remember_run_tree(self, run_id: str, member: dict[str, Any]) -> None:
+    def _remember_run_tree(
+        self, run_id: str, member: dict[str, Any], continues: str | None = None
+    ) -> None:
         """Keep a run's tree under the run-trees key, in one locked change:
         the newest runs by an explicit sequence, and always the run the thread
         is parked on, so a retried resume never forgets the tree it belongs
@@ -1030,29 +1046,42 @@ class Session:
             last = stored.get("seq")
             seq = last + 1 if type(last) is int else 1
             # MERGED into a record the run id already has (G-500): a run that
-            # reuses a known id never drops its ``ended`` or ``resolves`` marks.
+            # reuses a known id never drops its ``ended``, ``resolves``,
+            # ``resolved_by`` or ``continues`` marks (a new ``continues``
+            # replaces one).
             known = runs.get(run_id)
             marks = (
-                {name: known[name] for name in ("ended", "resolves") if name in known}
+                {
+                    name: known[name]
+                    for name in ("ended", "resolves", "resolved_by", "continues")
+                    if name in known
+                }
                 if isinstance(known, dict)
                 else {}
             )
-            runs = {**runs, run_id: {**member, "seq": seq, **marks}}
+            runs = {
+                **runs,
+                run_id: {
+                    **marks,
+                    **member,
+                    "seq": seq,
+                    **({"continues": continues} if continues is not None else {}),
+                },
+            }
 
             def order(item: tuple[str, Any]) -> int:
                 at = item[1].get("seq") if isinstance(item[1], dict) else None
                 return at if type(at) is int else 0
 
-            kept: dict[str, Any] = {}
-            # The asking runs one failed resolver is already pinned for.
-            pinned_for: set[str] = set()
-            for held, entry in sorted(runs.items(), key=order, reverse=True):
-                # A run that ended failed while resolving approvals the thread
-                # is still parked on is never dropped either (G-500): its
-                # failed mark is what keeps those approvals from running on a
-                # later resume. ONE is enough, and at most one is pinned per
-                # parked asking run, so a flood of failed resolvers (forged or
-                # not) keeps the record bounded.
+            newest = sorted(runs.items(), key=order, reverse=True)
+            # One run that ended failed while resolving approvals the thread is
+            # still parked on is never dropped either (G-500), the NEWEST, ONE
+            # per parked run however many there are: its failed mark is what
+            # keeps those approvals from running on a later resume, and a
+            # flood of failed resolvers (forged or not) keeps the record
+            # bounded.
+            pinned: dict[str, str] = {}
+            for held, entry in newest:
                 resolves = (
                     entry["resolves"]
                     if isinstance(entry, dict)
@@ -1060,12 +1089,11 @@ class Session:
                     and isinstance(entry.get("resolves"), str)
                     else None
                 )
-                ended_resolving = (
-                    resolves is not None and resolves in parked and resolves not in pinned_for
-                )
-                if len(kept) < _RUN_TREE_HISTORY or held in parked or ended_resolving:
-                    if resolves is not None:
-                        pinned_for.add(resolves)
+                if resolves is not None and resolves in parked and resolves not in pinned.values():
+                    pinned[held] = resolves
+            kept: dict[str, Any] = {}
+            for held, entry in newest:
+                if len(kept) < _RUN_TREE_HISTORY or held in parked or held in pinned:
                     kept[held] = entry
             self._durable.put(key, {"seq": seq, "runs": kept})
 
@@ -1118,8 +1146,12 @@ class Session:
         holds that run.
 
         Internal: read by the runtime before an approved call runs."""
-        slot = self.run()
-        if slot is not None and slot.get("id") == asked_run_id and slot.get("status") == "failed":
+        slot = self.state().get("run")
+        if (
+            isinstance(slot, dict)
+            and slot.get("id") == asked_run_id
+            and slot.get("status") == "failed"
+        ):
             return True
         for held, entry in self._run_records().items():
             if not isinstance(entry, dict) or entry.get("ended") != "failed":
@@ -1128,20 +1160,31 @@ class Session:
                 return True
         return False
 
-    def run_recorded(self, run_id: str) -> bool:
-        """Whether the durable run record holds run ``run_id`` at all (G-500:
-        an approval naming a run the record does not hold is refused).
+    def approvals_unaccounted(self, asked_run_id: str, run_id: str) -> bool:
+        """Whether the approvals asked in run ``asked_run_id`` cannot be
+        accounted for by run ``run_id``, about to run one (G-500), so it must
+        not: the asking run has no record left and is not the run ``run_id``
+        continues, or another run already took them up (and, the step still
+        being open, did not finish them).
 
         Internal: read by the runtime before an approved call runs."""
-        return run_id in self._run_records()
+        runs = self._run_records()
+        asked = runs.get(asked_run_id)
+        if not isinstance(asked, dict):
+            current = runs.get(run_id)
+            return not isinstance(current, dict) or current.get("continues") != asked_run_id
+        by = asked.get("resolved_by")
+        return isinstance(by, str) and by != run_id
 
     def remember_resolving(self, run_id: str, asked_run_id: str) -> None:
         """Record DURABLY, before it runs any of them, that run ``run_id`` is
-        resolving the approvals asked in run ``asked_run_id`` (G-500): if it
-        then ends failed, those approvals end with it.
+        resolving the approvals asked in run ``asked_run_id``, and on the
+        asking run that ``run_id`` took them up (G-500): if it then ends
+        failed, those approvals end with it, and no other run takes them up.
 
         Internal: written by the runtime before an approved call runs."""
         self._update_run_record(run_id, {"resolves": asked_run_id})
+        self._update_run_record(asked_run_id, {"resolved_by": run_id})
 
     def _run_records(self) -> dict[str, Any]:
         runs = (self._durable.get(self._run_trees_key()) or {}).get("runs")

@@ -47,14 +47,12 @@ from prism_harness.subagents import (
 )
 from prism_harness.thread import Thread, ThreadMessage, _record_in_run
 from prism_harness.thread_rows import (
-    ANSWERS_STEP,
     ARGUMENTS_AS_SENT,
     INTERRUPTED_RESULT,
     NOT_STARTED_RESULT,
     NOT_THE_APPROVED_CALL,
     REPEATED_CALL_ID,
     START_DENIED,
-    STARTED,
     SUPERSEDED,
     SUPERSEDED_RESULT,
     ToolCallInput,
@@ -2071,23 +2069,13 @@ class AgentRuntime:
             # asked it (the run that recorded the step), or a run that took up
             # resolving it (remember_resolving, written before its first
             # approved call runs). If either has since ended FAILED, the
-            # step's approvals never run in a later run, whether or not the
-            # failed run's answers were written: approval, then its run, then
-            # that run's status, read from the durable run record. Fail
-            # closed: an asking run the record does not hold (it aged out, or
-            # was written before the record existed) and that is not this run,
-            # or a run that started one of the step's approved calls and whose
-            # record is gone or failed, ends them too.
-            # Only a step the harness wrote names its run: a run id a caller
-            # passed never makes a row a run's (G-387 round 16).
+            # step's approvals never run, whether or not the failed run's
+            # answers were written: read from the durable run record. Only a
+            # step the runtime wrote names its run (the reference's
+            # Thread::stepRunId): a run id a host wrote is never a trust signal
+            # (G-387 round 16), so a host's step or a legacy child's resumes as
+            # before.
             asked = entries[own_at].run_id if harness_step and own_at is not None else None
-            approvals_ended = (
-                asked is not None
-                and (
-                    live.approvals_ended_failed(asked)
-                    or (asked != run_id and not live.run_recorded(asked))
-                )
-            ) or _started_by_ended_run(live, stored, entries, position, run_id)
             resolving = False
 
             unusable = unusable_stored_calls(stored) | {
@@ -2144,16 +2132,28 @@ class AgentRuntime:
                     # run is answered here.
                     self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
                     resolved.append((index, tool_result_entry(call, CHILD_RUN_REVOKED)))
-                elif decision is not None and decision["approved"] and approvals_ended:
-                    self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
-                    resolved.append((index, tool_result_entry(call, FAILED_RUN_APPROVAL)))
                 elif decision is not None and decision["approved"]:
-                    # This run takes the step's approvals up, durably, before
-                    # it runs one of them (G-500): if it then ends failed,
-                    # they end with it.
-                    if asked is not None and asked != run_id and not resolving:
-                        live.remember_resolving(run_id, asked)
-                        resolving = True
+                    # An approval decided into a run that has since ended
+                    # FAILED never runs (G-500); nor one whose run cannot be
+                    # accounted for: its record is lost, trimmed or edited and
+                    # this run does not provably continue the run that asked
+                    # it, or another run took it up. Each is answered and
+                    # never run, with no tool_denied (the reference's).
+                    refused_as: str | None = None
+                    if asked is not None and live.approvals_ended_failed(asked):
+                        refused_as = FAILED_RUN_APPROVAL
+                    elif asked is not None and asked != run_id and not resolving:
+                        # This run takes the step's approvals up, durably,
+                        # before it runs one of them: if it then ends failed,
+                        # they end with it.
+                        if live.approvals_unaccounted(asked, run_id):
+                            refused_as = UNACCOUNTED_APPROVAL
+                        else:
+                            live.remember_resolving(run_id, asked)
+                            resolving = True
+                    if refused_as is not None:
+                        resolved.append((index, tool_result_entry(call, refused_as)))
+                        continue
                     # WRITE-AHEAD (G-387 round 15): the started row first, in
                     # one write with the check that the call is still open. A
                     # superseding row recorded before it has denied the call,
@@ -2573,40 +2573,9 @@ CHILD_RUN_REVOKED = (
 #: language.
 FAILED_RUN_APPROVAL = "Not run: the run this call was approved in ended failed."
 
-
-def _started_by_ended_run(
-    session: Session,
-    stored: Sequence[Mapping[str, Any]],
-    entries: Sequence[ThreadMessage],
-    position: int,
-    run_id: str,
-) -> bool:
-    """Whether a run other than this one wrote a started row for an APPROVED
-    call of the step at ``position`` (it resolved the step's decisions) and
-    the durable record now holds no such run, or holds it failed (G-500: fail
-    closed when its record is removed or aged out). Only a started row the
-    harness wrote counts: a host row carrying the mark changes nothing. A
-    started row for a call that needed no approval (written before any
-    decision) never counts."""
-    runs: set[str] = set()
-    for row, entry in zip(stored, entries, strict=True):
-        answers = row.get(ANSWERS_STEP)
-        started = row.get(STARTED)
-        if (
-            entry.run_id is None
-            or entry.run_id == run_id
-            or not entry.written_by_harness
-            or not isinstance(started, dict)
-            or not isinstance(started.get("approval_id"), str)
-            or not started.get("approval_id")
-            or not isinstance(answers, dict)
-            or answers.get("position") != position
-        ):
-            continue
-        runs.add(entry.run_id)
-    return any(
-        not session.run_recorded(run) or session.approvals_ended_failed(run) for run in sorted(runs)
-    )
+#: The result of an approved call whose run cannot be accounted for (G-500):
+#: never run on it. One fixed text in every language.
+UNACCOUNTED_APPROVAL = "Not run: the run this call was approved in cannot be accounted for."
 
 
 def _never_started(

@@ -259,8 +259,13 @@ def test_a_missing_run_record_fails_closed() -> None:
         pass
 
     assert w.world.handlers == dict.fromkeys(NAMES, 0)
+    # The failed run is still in the slot (it failed), or no run accounts for
+    # the approvals: either refusal, as the reference allows.
     rows = json.dumps([m.message for m in w.child().thread().messages()])
-    assert "Not run: the run this call was approved in ended failed." in rows
+    assert (
+        "Not run: the run this call was approved in ended failed." in rows
+        or "Not run: the run this call was approved in cannot be accounted for." in rows
+    )
 
 
 def test_finding_2_alpha_bravo_charlie_delta() -> None:
