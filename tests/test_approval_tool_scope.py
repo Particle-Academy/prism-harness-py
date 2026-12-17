@@ -131,13 +131,16 @@ def exercise(
             )
             if "scope" in seed:
                 row["harness_tool_names"] = seed["scope"]
-            # As the runtime stores its own paused row (G-387 round 16: a
-            # host-recorded row's harness_tool_names reads as absent).
-            # Seeded in a run the durable run record holds (G-500: a step
-            # naming a run the record does not hold is refused).
+            # As the runtime stores its own paused row (a host-recorded row's
+            # harness_tool_names reads as absent), in a run the durable run
+            # record holds, with the park mark the write gave it kept in that
+            # record, as the runtime's own park keeps it.
             session.begin_run("seeded-run", "chat", "synthetic", "offline", "none", 0)
+            written = _record_in_run(session.thread(), [row], "seeded-run")
+            mark = written[-1].message.get("harness_park_mark")
+            assert isinstance(mark, str)
+            session.remember_park_mark("seeded-run", mark)
             session.complete_run("seeded-run", "awaiting_approval")
-            _record_in_run(session.thread(), [row], "seeded-run")
             pending_id = "approval-1"
         else:
             first = runtime().send(session, "A test turn.", requested)

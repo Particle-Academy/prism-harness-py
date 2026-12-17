@@ -938,6 +938,10 @@ class Session:
         in the thread (G-387 round 9); :meth:`run` reads the run it replaced
         meanwhile."""
         self._assert_writable()
+        # A run id a stored harness step names is never begun again, but for
+        # the parked run continued under its own id.
+        if self._names_run(run_id) and not self._continues_own_parked_run(run_id):
+            raise HarnessError.run_id_taken()
         member: dict[str, Any] = {
             "tree": dict(tree) if isinstance(tree, dict) else tree,
             "depth": depth,
@@ -1014,6 +1018,60 @@ class Session:
             return {entry.run_id} if paused and entry.run_id else set()
         return set()
 
+    def _names_run(self, run_id: str) -> bool:
+        """Whether a row the harness wrote to this session's thread names run
+        ``run_id``."""
+        return any(
+            entry.written_by_harness and entry.run_id == run_id
+            for entry in self.thread().messages()
+        )
+
+    def _continues_own_parked_run(self, run_id: str) -> bool:
+        """Whether beginning ``run_id`` continues the run the slot holds under
+        its own id: that run stopped (or is the thread's parked run) and did
+        not fail."""
+        slot = self.state().get("run")
+        if not isinstance(slot, dict) or slot.get("id") != run_id:
+            return False
+        status = slot.get("status")
+        if status == "failed":
+            return False
+        if status == "running" and run_id not in self._parked_run_ids():
+            return False
+        record = self._run_records().get(run_id)
+        return not (isinstance(record, dict) and record.get("ended") == "failed")
+
+    def remember_park_mark(self, run_id: str, mark: str, stamp: str | None = None) -> None:
+        """Keep the mark run ``run_id`` wrote on the step it parked, in that
+        run's durable record. Only for the live running run the slot holds,
+        and only into a record that run already has: never creates one.
+
+        Internal: written by the runtime after its own park write."""
+        slot = self.state().get("run")
+        if (
+            not isinstance(slot, dict)
+            or slot.get("id") != run_id
+            or slot.get("status") != "running"
+            or not isinstance(self._run_records().get(run_id), dict)
+        ):
+            return
+        self._update_run_record(run_id, {"park_mark": mark, "park_stamp": stamp})
+
+    def park_record(self, asked_run_id: str) -> tuple[str | None, str | None] | None:
+        """The park mark and stamp run ``asked_run_id``'s record keeps, or None
+        with no record.
+
+        Internal: read by the runtime before an approved call runs."""
+        entry = self._run_records().get(asked_run_id)
+        if not isinstance(entry, dict):
+            return None
+        mark = entry.get("park_mark")
+        stamp = entry.get("park_stamp")
+        return (
+            mark if isinstance(mark, str) else None,
+            stamp if isinstance(stamp, str) else None,
+        )
+
     def _run_trees_key(self) -> str:
         """The run trees live under a key of their own, never in the session's
         durable record, where a host keeps state (capabilities, the child
@@ -1045,16 +1103,16 @@ class Session:
                         runs = {name: kept for name, kept in runs.items() if name != held}
             last = stored.get("seq")
             seq = last + 1 if type(last) is int else 1
-            # MERGED into a record the run id already has (G-500): a run that
-            # reuses a known id never drops its ``ended``, ``resolves``,
-            # ``resolved_by`` or ``continues`` marks (a new ``continues``
-            # replaces one).
+            # MERGED into a record the run id already has: a run that reuses a
+            # known id never drops a mark kept on it (``ended``, ``resolves``,
+            # ``resolved_by``, ``continues``, ``park_mark``, ``park_stamp``);
+            # a new ``continues`` replaces one.
             known = runs.get(run_id)
             marks = (
                 {
-                    name: known[name]
-                    for name in ("ended", "resolves", "resolved_by", "continues")
-                    if name in known
+                    name: value
+                    for name, value in known.items()
+                    if name not in ("tree", "depth", "seq", _PROVISIONAL)
                 }
                 if isinstance(known, dict)
                 else {}
@@ -1160,7 +1218,9 @@ class Session:
                 return True
         return False
 
-    def approvals_unaccounted(self, asked_run_id: str, run_id: str) -> bool:
+    def approvals_unaccounted(
+        self, asked_run_id: str, run_id: str, step_mark: str | None = None
+    ) -> bool:
         """Whether the approvals asked in run ``asked_run_id`` cannot be
         accounted for by run ``run_id``, about to run one (G-500), so it must
         not: the asking run has no record left and is not the run ``run_id``
@@ -1170,6 +1230,12 @@ class Session:
         Internal: read by the runtime before an approved call runs."""
         runs = self._run_records()
         asked = runs.get(asked_run_id)
+        # A step the harness marked when it parked resumes only while the
+        # asking run's record keeps that same mark.
+        if step_mark is not None and (
+            not isinstance(asked, dict) or asked.get("park_mark") != step_mark
+        ):
+            return True
         if not isinstance(asked, dict):
             current = runs.get(run_id)
             return not isinstance(current, dict) or current.get("continues") != asked_run_id

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -26,6 +27,27 @@ __all__ = ["Thread", "ThreadMessage"]
 #: honoured (:data:`~prism_harness.thread_rows.ANSWERS_STEP`), and nothing a
 #: caller records can set it.
 WRITTEN_BY_HARNESS = "harness"
+
+#: The mark the harness's own park writes into the step it parks: a fresh
+#: random value, kept also in the parking run's durable record. Only the
+#: harness writes it; a caller's is dropped.
+PARK_MARK_KEY = "harness_park_mark"
+
+
+def _parks(message: Mapping[str, Any]) -> bool:
+    requests = message.get("tool_approval_requests")
+    return isinstance(requests, list) and any(isinstance(r, dict) for r in requests)
+
+
+def _with_park_mark(message: dict[str, Any], harness: bool) -> dict[str, Any]:
+    """The row as stored: never with a caller's park mark, and with a fresh
+    one when the harness itself parks on it."""
+    if PARK_MARK_KEY in message:
+        message = {name: value for name, value in message.items() if name != PARK_MARK_KEY}
+    if harness and message.get("type") == "assistant" and _parks(message):
+        message = {**message, PARK_MARK_KEY: secrets.token_hex(16)}
+    return message
+
 
 #: What a guarded write's guard is handed (the thread's rows, as read, and
 #: each row's stored position) and returns: the rows to write, or None to
@@ -222,7 +244,7 @@ class Thread:
             appended = [
                 {
                     "position": last + index + 1,
-                    "message": message,
+                    "message": _with_park_mark(message, harness),
                     "run_id": run_id,
                     "recorded_at": recorded_at,
                     # The harness's own write, and only that.
@@ -294,6 +316,7 @@ _STEP_MARKS = (
     "harness_tree",
     "harness_plan_ledger",
     "harness_tool_names",
+    PARK_MARK_KEY,
 )
 
 

@@ -29,6 +29,8 @@ class ErrorCode(str, Enum):
     TOOL_NOT_AVAILABLE = "tool_not_available"
     #: A run was refused -- by budget, by depth, or by a cancelled ledger.
     RUN_NOT_PERMITTED = "run_not_permitted"
+    #: A run was begun under an id a stored harness step already names.
+    RUN_ID_TAKEN = "run_id_taken"
     #: A subagent child session has no saved provider and model binding, so it
     #: may not run outside the subagent runner. The same code in prism-harness.
     CHILD_BINDING_MISSING = "child_binding_missing"
@@ -168,6 +170,15 @@ class HarnessError(Exception):
     @classmethod
     def run_not_permitted(cls, reason: str) -> HarnessError:
         return cls(ErrorCode.RUN_NOT_PERMITTED, reason)
+
+    @classmethod
+    def run_id_taken(cls) -> HarnessError:
+        """A run was begun under an id a stored harness step already names,
+        other than the parked run continued under its own id."""
+        return cls(
+            ErrorCode.RUN_ID_TAKEN,
+            "This run may not start (run_id_taken): a stored step already names this run id.",
+        )
 
     @classmethod
     def parked_elsewhere(cls) -> HarnessError:

@@ -20,6 +20,15 @@
   record.
 - A later call of a refused child step that the person denied keeps the
   person's denial and its one `person` event.
+- The runtime's own park writes a random mark (`harness_park_mark`) into the
+  step row and into the parking run's durable record. A step carrying a mark
+  resumes only when the asking run's record carries the same mark; otherwise
+  its approved calls are answered "Not run: the run this call was approved in
+  cannot be accounted for.". A host-written step carries no mark, and a mark a
+  host supplies is dropped.
+- `Session.begin_run()` refuses, with the new code `run_id_taken`, a run id
+  that a step the runtime wrote already names, except the parked run continued
+  under its own id.
 - Each step's results are replayed directly after it, oldest first, past any
   user, assistant text, system or other row written while its calls ran (a
   host's row, a tool's own nested send), then the results given to its calls

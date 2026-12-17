@@ -45,7 +45,7 @@ from prism_harness.subagents import (
     RunContext,
     binding_route,
 )
-from prism_harness.thread import Thread, ThreadMessage, _record_in_run
+from prism_harness.thread import PARK_MARK_KEY, Thread, ThreadMessage, _record_in_run
 from prism_harness.thread_rows import (
     ARGUMENTS_AS_SENT,
     INTERRUPTED_RESULT,
@@ -1669,6 +1669,12 @@ class AgentRuntime:
                         if isinstance(tree, dict):
                             row["harness_tree"] = {"session": tree["session"], "run": tree["run"]}
             written = _record_in_run(thread, [row], run_id)
+            # The park mark this write gave the step, kept in the parking
+            # run's durable record: taken from the write that parked, never
+            # read back from the stored row.
+            park_mark = written[-1].message.get(PARK_MARK_KEY) if written else None
+            if isinstance(park_mark, str):
+                session.remember_park_mark(run_id, park_mark)
             # Where this step sits: its own result row names it (G-387 round
             # 15), so the result answers it wherever another writer's row
             # lands before it.
@@ -2076,6 +2082,14 @@ class AgentRuntime:
             # (G-387 round 16), so a host's step or a legacy child's resumes as
             # before.
             asked = entries[own_at].run_id if harness_step and own_at is not None else None
+            # The mark the harness's park wrote into the step, read from a
+            # harness-written row only.
+            step_mark_value = (
+                entries[own_at].message.get(PARK_MARK_KEY)
+                if harness_step and own_at is not None
+                else None
+            )
+            step_mark = step_mark_value if isinstance(step_mark_value, str) else None
             resolving = False
 
             unusable = unusable_stored_calls(stored) | {
@@ -2146,7 +2160,7 @@ class AgentRuntime:
                         # This run takes the step's approvals up, durably,
                         # before it runs one of them: if it then ends failed,
                         # they end with it.
-                        if live.approvals_unaccounted(asked, run_id):
+                        if live.approvals_unaccounted(asked, run_id, step_mark):
                             refused_as = UNACCOUNTED_APPROVAL
                         else:
                             live.remember_resolving(run_id, asked)
