@@ -13,6 +13,7 @@ from prism_harness.stores.base import SessionStore
 from prism_harness.thread_rows import (
     ANSWERS_STEP,
     CALL_BINDING,
+    COPIED_ROW,
     HARNESS,
     REPLACED_STEP,
     bound_step,
@@ -149,7 +150,10 @@ class Thread:
         result row the harness itself wrote reads with ``"harness": true``
         (:data:`~prism_harness.thread_rows.HARNESS`), and no other row does,
         whatever its stored message holds: only the harness's marks count.
-        Every other row is the stored one."""
+        A host row that is nothing but a copy of earlier calls is no row, so
+        it is not listed (the reference's view drops it; :meth:`messages`
+        keeps the stored history as stored). Every other row is the stored
+        one."""
         stored = self._store.get(self._key)
         entries = stored.get("messages") if stored is not None else None
         listed = [
@@ -157,7 +161,7 @@ class Thread:
             for entry in (entries if isinstance(entries, list) else [])
             if isinstance(entry, dict) and isinstance(entry.get("message"), dict)
         ]
-        return _readable(listed)
+        return _without_copied_rows(_readable(listed))
 
     def snapshot(self) -> tuple[list[dict[str, Any]], list[ThreadMessage]]:
         """:meth:`rows` and :meth:`messages` from ONE read of the store (G-387
@@ -358,6 +362,35 @@ def _readable(listed: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     ]
     # A host's exact copy of a call is no call, for every reader (G-418).
     return [row if isinstance(row, dict) else dict(row) for row in without_copied_calls(flagged)]
+
+
+def _without_copied_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``rows`` (as :func:`_readable` reads them, index for index with the
+    stored entries) without the rows that are nothing but a copy
+    (:data:`~prism_harness.thread_rows.COPIED_ROW`), each mark's place
+    re-mapped to the list it is in: a mark naming a dropped row names
+    nothing (0). Unchanged when there is no such row."""
+    dropped = [index for index, row in enumerate(rows) if row.get("type") == COPIED_ROW]
+    if not dropped:
+        return rows
+    gone = set(dropped)
+    place: dict[int, int] = {}
+    kept = 0
+    for index in range(len(rows)):
+        if index in gone:
+            continue
+        kept += 1
+        place[index + 1] = kept
+    out: list[dict[str, Any]] = []
+    for index, row in enumerate(rows):
+        if index in gone:
+            continue
+        for key in (REPLACED_STEP, ANSWERS_STEP):
+            mark = row.get(key)
+            if isinstance(mark, dict) and type(mark.get("position")) is int:
+                row = {**row, key: {**mark, "position": place.get(mark["position"], 0)}}
+        out.append(row)
+    return out
 
 
 def _flagged(row: dict[str, Any], harness: bool) -> dict[str, Any]:
