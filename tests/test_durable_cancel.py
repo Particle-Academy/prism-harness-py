@@ -1007,8 +1007,18 @@ def test_cancels_a_subagent_child_parked_on_an_approval_when_its_run_tree_is_can
     pending = pending_approval_ids(child.thread().rows())
     assert len(pending) == 1
     assert approval_status(child, pending[0]) == "cancelled"
+    # The child's own run reads cancelled, from another process too, and says
+    # why (R5): the tree's cancel reached a run no process was running.
+    child_run = child.run()
+    assert child_run is not None and isinstance(child_run.get("id"), str)
+    read = world.web_session(scope=CHILD).run()
+    assert read is not None
+    assert read.get("id") == child_run["id"]
+    assert read.get("status") == "cancelled"
+    assert read.get("failure") == "cancelled"
 
     requests = world.requests
+    ran = dict(world.ran)
     world.text("A cancelled child must never be asked for.")
     with pytest.raises(HarnessError) as decided:
         world.worker_runtime.decide(world.worker(scope=CHILD), pending[0], True)
@@ -1017,7 +1027,41 @@ def test_cancels_a_subagent_child_parked_on_an_approval_when_its_run_tree_is_can
         resumed = world.turn("send", prompt, scope=CHILD)
         assert resumed is not None and resumed.code == "run_cancelled"
     assert world.requests == requests
+    # No tool of the tree runs again: none at all after the cancel.
+    assert world.ran == ran
     assert world.ran["weather"] == 0
+    assert world.status(scope=CHILD) == "cancelled"
+
+
+# G-502 (open): a run-tree cancel does not yet announce run.cancelled for a
+# member run parked in ANOTHER session that nothing touches afterwards. Its
+# status reads cancelled (above); the event is the gap. Kept here, skipped, so
+# the gap stays visible until G-502 lands and this is unskipped.
+@pytest.mark.skip(
+    reason="G-502: a run-tree cancel does not yet emit run.cancelled for member runs"
+    " in other sessions that nothing touches; their status reads cancelled"
+)
+def test_announces_run_cancelled_once_for_a_child_parked_when_its_run_tree_is_cancelled(
+    worlds: Callable[..., World],
+) -> None:
+    world = worlds(configure=op_runner(True, ["search"]))
+    outcome: list[str] = []
+    world.during["search"] = lambda: outcome.append(world.cancel(world.run_id()))
+    world.calls(("run_op", {"task": "Run the billing Op"}))
+    world.calls(("weather", {"city": "Detroit"}))
+    world.calls(("search", {"query": "billing"}))
+    world.text("Never asked for.")
+    world.turn("send")
+    assert outcome == ["ok"]
+
+    child_run = world.web_session(scope=CHILD).run()
+    assert child_run is not None
+    cancelled = [
+        event
+        for event in world.events
+        if event.type == "run.cancelled" and getattr(event, "run_id", None) == child_run.get("id")
+    ]
+    assert len(cancelled) == 1
 
 
 def test_cancels_a_parked_root_when_a_child_of_its_tree_is_cancelled(
