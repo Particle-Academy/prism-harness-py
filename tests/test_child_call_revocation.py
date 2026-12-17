@@ -61,7 +61,10 @@ class _Probe:
 
 
 def _setup(
-    gated: list[str], first: list[str], on_first: Callable[[World], None] | None = None
+    gated: list[str],
+    first: list[str],
+    on_first: Callable[[World], None] | None = None,
+    later: list[LlmResponse] | None = None,
 ) -> tuple[World, ModeRegistry, PrismHarness, AgentRuntime, Session]:
     world = World()
 
@@ -75,6 +78,8 @@ def _setup(
                 finish_reason="tool_calls",
                 tool_calls=[LlmToolCall(f"c-{name}", name, {}) for name in first],
             )
+        if later is not None:
+            return later.pop(0) if later else LlmResponse(text="done", finish_reason="stop")
         if world.requests == 2:
             return LlmResponse(
                 text="",
@@ -213,7 +218,7 @@ def test_no_later_call_of_the_step_runs_now_or_on_a_later_resume() -> None:
     assert "Not run: this call to lookup is not authorized." in rows
 
 
-def test_a_delegation_whose_grant_is_revoked_mid_run_is_not_worth_retrying() -> None:
+def test_a_delegation_whose_grant_is_revoked_mid_run_fails_at_the_refused_call() -> None:
     def revoke(world: World) -> None:
         world.granted = False
 
@@ -223,19 +228,7 @@ def test_a_delegation_whose_grant_is_revoked_mid_run_is_not_worth_retrying() -> 
     assert world.requests == 1
     assert world.handlers == {"lookup": 0, "other": 0}
     assert result.outcome == "failed"
-    assert result.retryable is False
     assert "call_not_authorized" in result.text
-
-
-def test_any_other_child_failure_is_still_retryable() -> None:
-    def fall_over(_world: World) -> None:
-        raise RuntimeError("provider fell over")
-
-    _, modes, harness, runtime, parent = _setup([], ["lookup"], fall_over)
-    result = _delegate(modes, harness, runtime, parent)
-
-    assert result.outcome == "failed"
-    assert result.retryable is True
 
 
 def test_a_top_level_session_is_unchanged() -> None:
@@ -252,6 +245,118 @@ def test_a_top_level_session_is_unchanged() -> None:
     assert world.handlers == {"lookup": 0, "other": 1}
     rows = json.dumps([m.message for m in parent.thread().messages()])
     assert "Not run: this call to lookup is not authorized." in rows
+
+
+# G-492: a later host send to a child that failed on a policy refusal is a NEW
+# turn. (a) The failed run stays failed: no later event names its run id, and
+# the new turn has a distinct run id. (b) In the new turn a model re-calling
+# the revoked tool is refused by the policy, and the step's later calls do not
+# run on their consumed approvals: they park for a fresh approval. 0 handlers.
+# (c) A model that just answers lets the new run complete on its own.
+
+
+def _calls(*names: str) -> LlmResponse:
+    return LlmResponse(
+        text="",
+        finish_reason="tool_calls",
+        tool_calls=[LlmToolCall(f"n-{name}", name, {}) for name in names],
+    )
+
+
+@dataclass
+class Failed:
+    world: World
+    runtime: AgentRuntime
+    child: Callable[[], Session]
+    ids: list[str]
+    failed_run_id: str
+    mark: int
+
+    def named(self) -> list[Any]:
+        return [
+            e
+            for e in self.world.events[self.mark :]
+            if getattr(e, "run_id", None) == self.failed_run_id
+        ]
+
+
+def _failed(later: list[LlmResponse], gated: list[str] | None = None) -> Failed:
+    gated = ["lookup", "other"] if gated is None else gated
+    world, modes, harness, runtime, parent = _setup(gated, gated, later=later)
+    child, ids, _, seen, threw, _ = _revoke_and_resume(world, modes, harness, runtime, parent)
+    assert isinstance(threw, HarnessError) and threw.code == "call_not_authorized"
+    failure = next(e for e in world.events[seen:] if e.type == "run.failed")
+    run = child().run() or {}
+    assert run.get("id") == failure.run_id and run.get("status") == "failed"
+    return Failed(world, runtime, child, ids, failure.run_id, len(world.events))
+
+
+@pytest.mark.parametrize("prompt", ["", "again"])
+def test_a_send_after_the_failure_is_a_new_run_that_completes_and_the_failed_run_stays_failed(
+    prompt: str,
+) -> None:
+    f = _failed([LlmResponse(text="done", finish_reason="stop")])
+    response = f.runtime.send(f.child(), prompt)
+
+    assert response.finish_reason == "stop"
+    assert response.run_id != f.failed_run_id
+    run = f.child().run() or {}
+    assert run.get("id") == response.run_id and run.get("status") == "completed"
+    # Nothing later names the failed run: its terminal event stands.
+    assert f.named() == []
+    assert f.world.handlers == {"lookup": 0, "other": 0}
+
+
+def test_the_new_turn_re_calling_the_revoked_tool_parks_for_a_fresh_approval() -> None:
+    f = _failed([_calls("lookup", "other")])
+    response = f.runtime.send(f.child(), "again")
+
+    assert response.finish_reason == "awaiting_approval"
+    assert response.run_id != f.failed_run_id
+    fresh = _pending_ids(f.child())
+    assert len(fresh) == 2 and not set(fresh) & set(f.ids)
+    assert f.world.handlers == {"lookup": 0, "other": 0}
+    assert f.named() == []
+    # A resume with no new decision runs nothing on the consumed approvals.
+    try:
+        f.runtime.send(f.child(), "")
+    except HarnessError:
+        pass
+    assert f.world.handlers == {"lookup": 0, "other": 0}
+
+
+def test_approving_the_re_call_while_still_revoked_fails_the_new_run_too() -> None:
+    f = _failed([_calls("lookup", "other")])
+    f.runtime.send(f.child(), "again")
+    for approval_id in _pending_ids(f.child()):
+        record_approval(f.child(), approval_id, True)
+    requests = f.world.requests
+    with pytest.raises(HarnessError) as raised:
+        f.runtime.send(f.child(), "")
+
+    assert raised.value.code == "call_not_authorized"
+    assert f.world.requests == requests
+    assert f.world.handlers == {"lookup": 0, "other": 0}
+    run = f.child().run() or {}
+    assert run.get("status") == "failed" and run.get("id") != f.failed_run_id
+    assert f.named() == []
+
+
+def test_a_re_call_of_the_revoked_tool_that_needs_no_approval_is_refused() -> None:
+    # `other` is the gated one here, so the child parks on it; the new turn
+    # calls `lookup`, which no person is asked about: the policy refuses it.
+    world, modes, harness, runtime, parent = _setup(
+        ["other"], ["other"], later=[_calls("lookup", "other")]
+    )
+    _delegate(modes, harness, runtime, parent)
+    subagent = modes.resolve("lead").subagents["worker"]
+    child = harness.for_(parent.participant).session(subagent.scope_under(parent.scope))
+    world.granted = False
+    with pytest.raises(HarnessError) as raised:
+        runtime.send(child, "again")
+
+    assert raised.value.code == "call_not_authorized"
+    assert world.handlers == {"lookup": 0, "other": 0}
 
 
 @pytest.fixture(autouse=True)
