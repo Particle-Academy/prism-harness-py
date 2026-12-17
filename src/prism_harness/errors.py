@@ -28,6 +28,10 @@ class ErrorCode(str, Enum):
     #: lease (G-387 round 18, A10). Nothing was written.
     RUN_LIVE = "run_live"
     OFFER_PROBE_REQUIRED = "offer_probe_required"
+    #: A host value (a tool call, an approval request, a tool result or a
+    #: decision) whose own reads disagree with what it serialises to: refused
+    #: before anything is recorded, run or announced.
+    INCONSISTENT_HOST_VALUE = "inconsistent_host_value"
     #: A store that reports itself volatile was configured for durable state.
     UNSAFE_STATE_CONFIGURATION = "unsafe_state_configuration"
     #: A store slot names a driver nothing is registered under.
@@ -157,6 +161,17 @@ class HarnessError(Exception):
             "offer_probe_required: recording a step that asks for approval needs the "
             "runtime that serves the session, to record which of its tools are supplied. "
             "Register it: PrismHarness(runtime=runtime).",
+        )
+
+    @classmethod
+    def inconsistent_host_value(cls, kind: str) -> HarnessError:
+        """A host value of ``kind`` (``tool call``, ``approval request``,
+        ``tool result`` or ``decision``) whose own reads disagree with its
+        stored form: refused before anything happens. Names no value."""
+        return cls(
+            ErrorCode.INCONSISTENT_HOST_VALUE,
+            f"The {kind} passed to the harness does not match its own serialised form, "
+            "so it was refused.",
         )
 
     @classmethod

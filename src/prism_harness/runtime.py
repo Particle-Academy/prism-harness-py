@@ -30,7 +30,14 @@ from prism_harness.events import (
 )
 from prism_harness.failures import class_label, failure_of, harness_code
 from prism_harness.modes import AgentMode, ModeRegistry
-from prism_harness.plain import stored_form
+from prism_harness.plain import (
+    DECISION,
+    TOOL_CALL,
+    TOOL_RESULT,
+    agrees,
+    checked_form,
+    stored_form,
+)
 from prism_harness.plans import budget as plan_budget
 from prism_harness.plans.refusal import PlanRefused
 from prism_harness.plans.service import Plans
@@ -2538,7 +2545,7 @@ class AgentRuntime:
             # recorded is the tool's failure too. Escaping here would leave
             # every call resolved before it unrecorded, to run again on the
             # next resume.
-            text = result if isinstance(result, str) else json.dumps(result)
+            text = _result_text(result)
         except HarnessError as error:
             # A refused call propagates. A refusal fed back to the model reads
             # as a retryable failure, which is the opposite of a guard.
@@ -2688,12 +2695,18 @@ def _plain_response(response: LlmResponse) -> LlmResponse:
     for call in response.tool_calls:
         try:
             arguments = stored_form(call.arguments)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             arguments = UNUSABLE_ARGUMENTS_RECORD
+        else:
+            if not agrees(call.arguments, arguments):
+                raise HarnessError.inconsistent_host_value(TOOL_CALL)
         try:
             summary = stored_form(call.reasoning_summary)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             summary = None
+        else:
+            if not agrees(call.reasoning_summary, summary):
+                raise HarnessError.inconsistent_host_value(TOOL_CALL)
         calls.append(
             replace(
                 call,
@@ -2722,9 +2735,28 @@ def _sealed_step(response: LlmResponse, calls: Sequence[ToolCallInput]) -> dict[
 
 
 def _plain_text(value: Any) -> Any:
-    """A string read once as a plain ``str``; any other value as given (the
+    """A string read once as a plain ``str`` (one whose reads disagree with
+    it refused, ``inconsistent_host_value``); any other value as given (the
     readers already refuse what is not a string)."""
-    return stored_form(value) if isinstance(value, str) else value
+    return checked_form(value, TOOL_CALL) if isinstance(value, str) else value
+
+
+#: A tool's result that JSON cannot hold: the call fails, nothing of it kept.
+UNSERIALISABLE_RESULT = "The tool's result could not be serialised, so it was not recorded."
+
+
+def _result_text(result: Any) -> str:
+    """A tool's result as it is recorded: its stored form, a string as it
+    is and anything else as its JSON text. A result JSON cannot hold, or
+    whose own reads disagree with its stored form, raises, and the call is
+    recorded as the tool failing; the value is never kept."""
+    try:
+        stored = stored_form(result)
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError(UNSERIALISABLE_RESULT) from None
+    if not agrees(result, stored):
+        raise HarnessError.inconsistent_host_value(TOOL_RESULT)
+    return stored if isinstance(stored, str) else json.dumps(stored)
 
 
 #: Whether a paused call (its tool's name, its id, its approval id) is NOT
@@ -2955,9 +2987,9 @@ def record_approval(
         raise TypeError("reason must be a string or None")
     _record_decision(
         session,
-        stored_form(approval_id) if isinstance(approval_id, str) else approval_id,
+        checked_form(approval_id, DECISION) if isinstance(approval_id, str) else approval_id,
         approved,
-        None if reason is None else stored_form(reason),
+        None if reason is None else checked_form(reason, DECISION),
         _RESOLUTION_LOCK_SECONDS,
         _RESOLUTION_WAIT_SECONDS,
     )

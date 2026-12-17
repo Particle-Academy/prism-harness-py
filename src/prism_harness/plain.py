@@ -11,7 +11,10 @@ changes) can make a check see one value while the store keeps another.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
+
+from prism_harness.errors import HarnessError
 
 
 def stored_form(value: Any) -> Any:
@@ -22,3 +25,140 @@ def stored_form(value: Any) -> Any:
     type, read once. A value JSON cannot hold (an object, a set, a ``to_dict``
     or an iterator a host passes) raises ``TypeError``."""
     return json.loads(json.dumps(value))
+
+
+#: The host value kinds a disagreeing value is refused in, by name.
+TOOL_CALL = "tool call"
+APPROVAL_REQUEST = "approval request"
+TOOL_RESULT = "tool result"
+DECISION = "decision"
+
+#: A host row's lists that carry host value objects, and their kind.
+_ROW_VALUES = (
+    ("tool_calls", TOOL_CALL),
+    ("tool_approval_requests", APPROVAL_REQUEST),
+    ("tool_results", TOOL_RESULT),
+)
+
+
+def checked_form(value: Any, kind: str) -> Any:
+    """``value``'s stored form (:func:`stored_form`), once its own reads are
+    shown to agree with it: keys by iteration, values by ``[k]``, items by
+    iteration and by index, and a scalar's ``==``, ``!=``, ``hash``, ``str``
+    and ``format``, compared with what JSON stores. A ``dict``, ``list``,
+    ``str``, ``int`` or ``float`` subclass that reads otherwise raises
+    ``inconsistent_host_value`` naming ``kind``, never a value; an honest
+    subclass (extra attributes, nothing overridden) passes."""
+    stored = stored_form(value)
+    if not agrees(value, stored):
+        raise HarnessError.inconsistent_host_value(kind)
+    return stored
+
+
+def host_row(row: Any) -> Any:
+    """A host row's stored form, once each value object it carries (its
+    tool calls, approval requests and tool results, as JSON reads them) is
+    shown to agree with its own (:func:`checked_form`). The row's other
+    fields follow the copy alone: they are what is stored."""
+    if isinstance(row, dict):
+        fields = dict(row) if type(row) is dict else dict(row.items())
+        for field, kind in _ROW_VALUES:
+            listed = fields.get(field)
+            if isinstance(listed, list | tuple):
+                for value in _as_json_reads(listed):
+                    checked_form(value, kind)
+    return stored_form(row)
+
+
+def _as_json_reads(listed: list[Any] | tuple[Any, ...]) -> list[Any]:
+    """The items JSON writes for a list or tuple: its storage, whatever a
+    subclass's iteration says."""
+    if isinstance(listed, list):
+        return list(list.__iter__(listed))
+    return list(tuple.__iter__(listed))
+
+
+_EXACT = (dict, list, str, int, float, bool, type(None))
+
+
+def agrees(value: Any, stored: Any) -> bool:
+    """Whether ``value``'s own reads agree with ``stored``, its stored form."""
+    try:
+        return _walk(value, stored)
+    except Exception:  # noqa: BLE001 - a read that fails is a read that disagrees
+        return False
+
+
+def _walk(value: Any, stored: Any) -> bool:
+    kind = type(value)
+    if value is None or kind is bool:
+        return value is stored
+    if isinstance(value, dict):
+        if not isinstance(stored, dict):
+            return False
+        keys = list(iter(value))
+        written = [_key(key) for key in keys]
+        if len(set(written)) != len(written) or set(written) != set(stored):
+            return False
+        return all(_walk(value[key], stored[at]) for key, at in zip(keys, written, strict=True))
+    if isinstance(value, list | tuple):
+        if not isinstance(stored, list):
+            return False
+        items = list(iter(value))
+        if len(items) != len(stored) or len(value) != len(stored):
+            return False
+        if kind not in (*_EXACT, tuple) and any(
+            value[at] is not item for at, item in enumerate(items)
+        ):
+            return False
+        return all(_walk(item, at) for item, at in zip(items, stored, strict=True))
+    if isinstance(value, str | int | float):
+        if kind is str or kind is int:
+            return type(stored) is kind and value == stored
+        if kind is float:
+            return type(stored) is float and (
+                value == stored or (math.isnan(float(value)) and math.isnan(stored))
+            )
+        return _scalar(value, stored)
+    return False
+
+
+def _key(key: Any) -> str:
+    """The key JSON writes for ``key``, refusing one whose reads disagree."""
+    if type(key) is str:
+        return key
+    written = next(iter(json.loads(json.dumps({key: 0}))))
+    if isinstance(key, str) and not _scalar(key, written):
+        raise ValueError("a key that reads otherwise")
+    if (
+        isinstance(key, int | float)
+        and type(key) not in (int, float, bool)
+        and not _scalar(key, json.loads(json.dumps(key)))
+    ):
+        raise ValueError("a key that reads otherwise")
+    return str(written)
+
+
+def _scalar(value: Any, stored: Any) -> bool:
+    """A ``str``, ``int`` or ``float`` subclass reads as its stored value: it
+    compares, hashes, prints and formats as the plain value does, and is not
+    equal to what the plain value is not equal to."""
+    base = str if isinstance(value, str) else float if isinstance(value, float) else int
+    if type(stored) is not base and not (base is float and type(stored) is int):
+        return False
+    other = _beside(stored)
+    return (
+        bool(value == stored)
+        and bool(stored == value)
+        and not bool(value != stored)
+        and not bool(value == other)
+        and bool(value != other)
+        and hash(value) == hash(stored)
+        and str(value) == str(stored)
+        and format(value) == format(stored)
+    )
+
+
+def _beside(stored: Any) -> Any:
+    """A plain value the stored one is not equal to."""
+    return stored + chr(0) if isinstance(stored, str) else stored + 1

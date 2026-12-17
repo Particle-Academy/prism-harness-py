@@ -51,6 +51,21 @@
   a string or None, and raises `TypeError` otherwise. A model client's tool
   call arguments that are not JSON data are stored as unusable.
 
+- **BREAKING CHANGE:** `HarnessError` coded `inconsistent_host_value`. A tool
+  call, approval request, tool result or decision a host passes (in a row, from
+  a model client, or to `record_approval`) whose own reads disagree with what
+  it serialises to (a `dict`, `list`, `str`, `int` or `float` subclass that
+  reads otherwise) is refused before anything is recorded, run or announced,
+  with "The {kind} passed to the harness does not match its own serialised
+  form, so it was refused." The message names the kind, never a value. A
+  subclass that only adds attributes is taken as its plain value.
+
+- A tool handler's return value that cannot be serialised (a set, a cycle,
+  bytes), or whose own reads disagree with what it serialises to, is recorded
+  as the tool failing ("The tool failed: The tool's result could not be
+  serialised, so it was not recorded.", or the `inconsistent_host_value`
+  message), and nothing of the value is stored.
+
 - `placed_rows()`: the thread as a reader takes it. It is `placed_view()`
   except that a call of the step at the end of the thread that has no result
   is left open; every request still answers it.

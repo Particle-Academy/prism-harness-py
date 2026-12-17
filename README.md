@@ -600,7 +600,16 @@ Rows passed to `thread().record`, and the decision passed to
 `record_approval` (`approved` a `bool`, `reason` a string or None), are
 copied once to plain JSON data where they enter; every check and the write
 use only that copy. A value that is not JSON data raises `TypeError`, and
-nothing is written.
+nothing is written. A tool call, approval request, tool result or decision
+whose own reads disagree with that copy (a `dict`, `list`, `str`, `int` or
+`float` subclass that reads otherwise) raises `HarnessError` coded
+`inconsistent_host_value` before anything is recorded, run or announced; the
+message names the kind of value, never the value. Rows a host writes that
+carry decisions are history only: a decision takes effect through
+`record_approval` alone. A tool's return value that cannot be serialised, or
+that disagrees with its own serialised form, is recorded as the tool failing,
+and nothing of it is stored.
+
 In what the model is sent, every call of a step that is no longer waiting on
 a person has a result: the one recorded, or (none recorded) "Tool call was
 interrupted, it may have run", so no provider request carries a tool call

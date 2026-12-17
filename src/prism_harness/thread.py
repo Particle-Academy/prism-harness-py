@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from prism_harness.errors import HarnessError
-from prism_harness.plain import stored_form
+from prism_harness.plain import host_row, stored_form
 from prism_harness.stores.base import SessionStore
 from prism_harness.thread_rows import (
     ANSWERS_STEP,
@@ -333,7 +333,9 @@ class Thread:
         # Every row copied ONCE to the plain data a store keeps, here at the
         # entry: every check below, and the write, use only that copy (a
         # value that is not plain data is refused, with nothing written).
-        messages = [stored_form(row) for row in messages]
+        # A tool call, approval request or tool result whose own reads
+        # disagree with that copy is refused here, before anything else.
+        messages = [host_row(row) for row in messages]
         # The session's offer, asked under the write's lock for a step that
         # parks (G-493): what is stored with the step below.
         offered = self._offer_probe
