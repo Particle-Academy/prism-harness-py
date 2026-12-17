@@ -756,6 +756,45 @@ def test_keeps_the_running_calls_own_result_beside_the_refusal_when_a_cancel_rac
     assert world.web_session().state()["run"]["status"] == "cancelled"
 
 
+def test_keeps_cancelled_when_an_earlier_build_writes_a_terminal_state_after_cancel(
+    worlds: Callable[..., World],
+) -> None:
+    # Mixed deploy (G-285, decision D): an earlier build does not read the
+    # cancel flag, so its process can still end the run its own way after a
+    # cancel. The cancel was recorded first, durably, so every read of this
+    # build keeps it cancelled. A new run with no cancel recorded for it reads
+    # exactly what it wrote: the rule cannot hide a genuine outcome.
+    world = worlds()
+    outcome: list[str] = []
+    world.during["search"] = lambda: outcome.append(world.cancel(world.run_id()))
+    world.calls(("search", {"query": "tigers"}), ("weather", {"city": "Detroit"}))
+    assert world.turn("send") is not None
+    assert outcome == ["ok"]
+    run_id = world.run_id()
+    stored = dict(world.web_session().state()["run"])
+
+    for status in ("failed", "completed"):
+        old = {k: v for k, v in stored.items() if k != "failure"}
+        world.web_session()._write("run", {**old, "status": status})
+        assert world.run_id() == run_id
+        assert world.status() == "cancelled"
+        assert world.failure() == "cancelled"
+        assert world.cancel(run_id) == "not-running"
+
+    world.text("Done")
+    assert world.turn("send", "Next question") is None
+    assert world.run_id() != run_id
+    assert world.status() == "completed"
+    assert world.failure() != "cancelled"
+
+    completed = world.run_id()
+    with pytest.raises(AssertionError, match="no response left"):
+        world.turn("send", "And another")
+    assert world.run_id() != completed
+    assert world.status() == "failed"
+    assert world.failure() != "cancelled"
+
+
 def test_keeps_the_tool_calls_it_guards_identical_in_every_other_respect(
     worlds: Callable[..., World],
 ) -> None:
