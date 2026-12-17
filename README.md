@@ -431,23 +431,8 @@ the same JSON the PHP reference's `PromptLayout::toArray()` returns:
   are all the harness can see: a mark your client or a custom provider adds
   only inside its own mapping is not counted, so count any mark your client
   adds against the same four.
-- `on_cache_marks_dropped`: pass it to Prism core's
-  `with_on_cache_marks_dropped()` on the pending request. Anything core drops
-  while it builds a request is then reported in a `ProviderCacheMarksDropped`
-  event (`type` `provider_cache_marks_dropped`), once for each request that
-  dropped something, just before it is sent. This covers marks in tool output,
-  which are data and never a breakpoint, and breakpoints Anthropic's budget
-  gave up. The event carries `session_key`, `run_id`, `provider`, `model`,
-  `step` (the request within the call: 0 for the first), `harness_agent` and
-  `marks`, which are core's marks as core reports them (`to_dict()`):
-  `{origin, reason, type, id, step}` for a mark in tool output, or
-  `{origin, location, reason, step}` for a breakpoint. It holds codes only,
-  never the tool output itself. An empty report sends no event. A listener
-  that raises is warned about like any other, and the request is still sent.
-  The harness stores a tool's result as a JSON string, and core cannot see a
-  mark inside a string: your client must decode JSON-string tool output into
-  its structure before handing it to core, or core neither removes nor
-  reports the marks in it.
+- `on_cache_marks_dropped`: the hook for what core drops from the request;
+  see below.
 
 Provider content the harness stores and replays (`content_blocks`,
 `thinking_blocks`, `provider_tool_results`) never keeps a cache mark of its
@@ -459,6 +444,37 @@ thinking `signature` are kept byte for byte.
 
 Each request carries its own copy of the layout, so a client may change it
 freely. A client that predates the layout reads `system_prompt` and is unchanged.
+
+Anything Prism core drops while it builds a request is reported in a
+`ProviderCacheMarksDropped` event (`type` `provider_cache_marks_dropped`), once
+for each request that dropped something, just before it is sent. This covers
+marks in tool output, which are data and never a breakpoint, and breakpoints
+Anthropic's budget gave up. The report reaches the harness through your client.
+The harness always sets `request.on_cache_marks_dropped`; it defaults to None,
+so a request you build by hand still works. Hand it to prism-py, or call it
+yourself only when it is set:
+
+```python
+from prism import Prism
+
+pending = Prism.text().using(request.provider, request.model)
+if request.on_cache_marks_dropped is not None:
+    pending.with_on_cache_marks_dropped(request.on_cache_marks_dropped)
+```
+
+The harness stores a tool result's output as JSON text, and core looks for
+marks only in structured values, not inside a string. So your client must
+decode JSON-string tool output (`json.loads`) before handing it to core:
+core can only see, and therefore report, a mark in tool output it was given
+as a value. A client that passes the string through sends the mark as
+plain text, and core reports nothing for it. The event carries
+`session_key`, `run_id`, `provider`, `model`, `step` (the request within the
+call: 0 for the first), `marks` and, for a named agent, `harness_agent`. `marks`
+are core's marks as core reports them: `{origin, reason, type, id, step}` for a
+mark in tool output, or `{origin, location, reason, step}` for a breakpoint. It
+holds codes only, never the tool output itself: any other key a client passes
+on is left out. An empty report sends no event. A listener that raises is
+warned about like any other, and the request is still sent.
 
 **Stable context and sensitive modes.** Context is Volatile unless its source
 explicitly declares it Stable; nothing is Stable by default. Stable text

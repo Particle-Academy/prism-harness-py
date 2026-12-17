@@ -4,13 +4,19 @@
 
 ### Added: prompt caching as intent (G-391.2)
 
-- `ProviderCacheMarksDropped` (`provider_cache_marks_dropped`): what Prism
-  core drops from a request before it is sent (marks in tool output, and
-  breakpoints Anthropic's budget gave up), passed on once per core report
-  with the run, and never with the tool output. A client built on
-  prism-ai-core passes `request.on_cache_marks_dropped` to
-  `with_on_cache_marks_dropped()`. A listener that raises does not stop the
-  request.
+- A `provider_cache_marks_dropped` event (`ProviderCacheMarksDropped`): what
+  Prism core left out of a request it was about to send (marks in tool output,
+  breakpoints a provider's budget gave up), once per request that dropped
+  anything and never for an empty report. It carries `session_key`, `run_id`,
+  `provider`, `model`, `step`, `marks` and, for a named agent, `harness_agent`.
+- Every request the harness sends carries `on_cache_marks_dropped` (it
+  defaults to None, so a hand-built request still works); a client built on
+  prism-py hands it to `with_on_cache_marks_dropped()`, and must decode
+  JSON-string tool output before core can see, and report, its marks. Each
+  mark keeps core's keys only, so no tool output reaches a listener whatever a
+  client passes on.
+- A listener that raises is warned about like any other, and the request is
+  still sent.
 
 - `CachePolicy` and the mode keys `cache`, `sensitive` and `context_position`.
   A malformed declaration is refused (`mode_malformed`); a session may narrow
