@@ -83,7 +83,7 @@ def test_w2b_no_worker_takes_the_lease_between_the_check_and_the_write() -> None
 
         store.with_lock(lease_key, steal, 10, 5)
 
-    durable.put = put  # type: ignore[method-assign]
+    durable.put = put
 
     class Racing(CountingTool):
         def handle(self, args: dict[str, Any]) -> Any:
