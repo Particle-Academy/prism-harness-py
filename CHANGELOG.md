@@ -31,9 +31,10 @@
   with `run_cancelled`.
 - `HarnessError` code `run_cancelled`.
 - Upgrading: drain every process on an earlier prism-harness-py release before
-  relying on cancel. An earlier build does not read the cancel flag, so during
-  a mixed deploy its run continues to its own end and announces it after the
-  cancel. `session.run()` keeps reading `cancelled` for that run, because the
+  relying on cancel. Until every older harness process is drained, cancel does
+  not stop runs on those processes: their tools keep running to the run's own
+  end. An earlier build does not read the cancel flag, so during a mixed deploy
+  its run continues to its own end and announces it after the cancel. `session.run()` keeps reading `cancelled` for that run, because the
   cancel was recorded first; listeners should treat the first terminal event
   for a run id as final.
 
