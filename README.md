@@ -431,6 +431,19 @@ the same JSON the PHP reference's `PromptLayout::toArray()` returns:
   are all the harness can see: a mark your client or a custom provider adds
   only inside its own mapping is not counted, so count any mark your client
   adds against the same four.
+- `on_cache_marks_dropped`: pass it to Prism core's
+  `with_on_cache_marks_dropped()` on the pending request. Anything core drops
+  while it builds a request is then reported in a `ProviderCacheMarksDropped`
+  event (`type` `provider_cache_marks_dropped`), once for each request that
+  dropped something, just before it is sent. This covers marks in tool output,
+  which are data and never a breakpoint, and breakpoints Anthropic's budget
+  gave up. The event carries `session_key`, `run_id`, `provider`, `model`,
+  `step` (the request within the call: 0 for the first), `harness_agent` and
+  `marks`, which are core's marks as core reports them (`to_dict()`):
+  `{origin, reason, type, id, step}` for a mark in tool output, or
+  `{origin, location, reason, step}` for a breakpoint. It holds codes only,
+  never the tool output itself. An empty report sends no event. A listener
+  that raises is warned about like any other, and the request is still sent.
 
 Provider content the harness stores and replays (`content_blocks`,
 `thinking_blocks`, `provider_tool_results`) never keeps a cache mark of its

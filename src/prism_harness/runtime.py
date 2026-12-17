@@ -20,6 +20,7 @@ from prism_harness.errors import HarnessError
 from prism_harness.events import (
     HarnessEvent,
     HarnessEvents,
+    ProviderCacheMarksDropped,
     RunFailed,
     RunFinished,
     RunStarted,
@@ -177,6 +178,16 @@ class LlmRequest:
     #: Where ``layout['contextMessages']`` go in ``messages``: after the last
     #: user message. None when there are none to insert there.
     context_index: int | None = None
+    #: What Prism core drops from this request before it is sent, heard by
+    #: the harness. A client built on prism-ai-core passes it to the pending
+    #: request's ``with_on_cache_marks_dropped()``; each report becomes one
+    #: :class:`~prism_harness.events.ProviderCacheMarksDropped`. It never
+    #: raises for a listener, so it never stops the request. A client that
+    #: ignores it is unchanged. None only for a request built outside the
+    #: runtime.
+    on_cache_marks_dropped: Callable[[Sequence[Any]], None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     @property
     def max_output_tokens(self) -> int | None:
@@ -1556,6 +1567,7 @@ class AgentRuntime:
         gates = plan_gates or {}
         text = ""
         finish_reason = "stop"
+        dropped_marks = self._provider_drops(session, run_id, provider, model)
 
         while True:
             # BEFORE the step, never after. Checking afterwards means the step
@@ -1607,6 +1619,7 @@ class AgentRuntime:
                 # was handed never changes a later step of the same run.
                 layout=None if layout is None else deepcopy(layout),
                 context_index=None if layout is None else context_index(layout, messages),
+                on_cache_marks_dropped=dropped_marks,
             )
             if run.budget.max_output_tokens_per_call is not None:
                 object.__setattr__(
@@ -2496,6 +2509,36 @@ class AgentRuntime:
             logging.getLogger(__name__).warning(
                 "A child step count update failed: %s.", class_label(failure)
             )
+
+    def _provider_drops(
+        self, session: Session, run_id: str, provider: str, model: str
+    ) -> Callable[[Sequence[Any]], None]:
+        """What core drops from each request of this run, passed on to the host
+        (:class:`ProviderCacheMarksDropped`): core's report, as it gives it,
+        once per report, and nothing for an empty one. Core calls this before
+        the request is sent and a hook that raises would stop the send, so a
+        listener's failure is warned about by :meth:`HarnessEvents.emit` and
+        the request goes on."""
+        session_key = session.key()
+        agent = session.agent
+
+        def heard(dropped: Sequence[Any]) -> None:
+            marks = [dict(mark.to_dict()) for mark in dropped]
+            if not marks:
+                return
+            self._emit(
+                ProviderCacheMarksDropped(
+                    run_id=run_id,
+                    session_key=session_key,
+                    provider=provider,
+                    model=model,
+                    step=int(dropped[0].step),
+                    marks=marks,
+                    harness_agent=agent,
+                )
+            )
+
+        return heard
 
     def _emit(self, event: HarnessEvent) -> None:
         if self._events is not None:

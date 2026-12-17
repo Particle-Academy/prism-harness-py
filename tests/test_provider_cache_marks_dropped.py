@@ -231,9 +231,10 @@ def test_still_sends_the_request_when_a_listener_raises(shape: str) -> None:
     raised: list[HarnessEvent] = []
 
     def listener(event: HarnessEvent) -> None:
-        if isinstance(event, ProviderCacheMarksDropped):
-            raised.append(event)
-            raise RuntimeError("listener failed")
+        if not isinstance(event, ProviderCacheMarksDropped):
+            return
+        raised.append(event)
+        raise RuntimeError("listener failed")
 
     rig.events.listen(listener)
 
