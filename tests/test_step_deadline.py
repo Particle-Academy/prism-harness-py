@@ -114,7 +114,9 @@ def streams_until_deadline(clock: FakeClock, received: str) -> Callable[[LlmRequ
 
     def client(request: LlmRequest) -> LlmResponse:
         assert request.step_deadline is not None
-        clock.now += request.step_deadline
+        # Just past it, as a real client stops: the fake clock is a float, and
+        # (1000.0 + d) - 1000.0 can come out a hair below d.
+        clock.now += request.step_deadline + 0.001
         raise StreamStopped(received)
 
     return client
@@ -578,7 +580,7 @@ def test_a_child_stopped_by_its_deadline_leaks_no_partial_text_and_the_cost_cap_
     def client(request: LlmRequest) -> LlmResponse:
         if request.system_prompt.startswith("You research."):
             assert request.step_deadline is not None
-            clock.now += request.step_deadline
+            clock.now += request.step_deadline + 0.001
             raise StreamStopped(secret)
         parent_requests.append(request)
         return LlmResponse(
