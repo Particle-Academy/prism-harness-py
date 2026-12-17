@@ -47,12 +47,14 @@ from prism_harness.subagents import (
 )
 from prism_harness.thread import Thread, ThreadMessage, _record_in_run
 from prism_harness.thread_rows import (
+    ANSWERS_STEP,
     ARGUMENTS_AS_SENT,
     INTERRUPTED_RESULT,
     NOT_STARTED_RESULT,
     NOT_THE_APPROVED_CALL,
     REPEATED_CALL_ID,
     START_DENIED,
+    STARTED,
     SUPERSEDED,
     SUPERSEDED_RESULT,
     ToolCallInput,
@@ -2065,6 +2067,14 @@ class AgentRuntime:
             # grant from the parent, and a refusal withdraws it (G-479).
             child = live.is_linked_child()
             revoked: HarnessError | None = None
+            # The runs this step's approvals were already decided into
+            # (G-500): a run that began resolving the step writes a started
+            # row, under its own run id, before any call of it runs. If one of
+            # them has since ended FAILED, the approvals it consumed never run
+            # in a later run, whether or not that run managed to write the
+            # step's answers: approval, then its run, then that run's status,
+            # read from the durable record.
+            consumed_by_failed_run = _consumed_by_failed_run(live, entries, position, run_id)
             unusable = unusable_stored_calls(stored) | {
                 row["id"] for row in calls if not _digestible(row["arguments"])
             }
@@ -2079,13 +2089,7 @@ class AgentRuntime:
                 decision = decisions.get(approval_id) if approval_id is not None else None
 
                 declared = _offered(bounded, call.name)
-                if revoked is not None:
-                    # The child's run ends at the refused call (G-479): no
-                    # later call of the step runs, now or on a later resume,
-                    # and each is answered so none stays open to be resumed.
-                    self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
-                    resolved.append((index, tool_result_entry(call, CHILD_RUN_REVOKED)))
-                elif superseded:
+                if superseded:
                     self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
                     resolved.append((index, tool_result_entry(call, SUPERSEDED_RESULT)))
                 elif repeated:
@@ -2116,6 +2120,18 @@ class AgentRuntime:
                     resolved.append(
                         (index, tool_result_entry(cleared, _approval_expired(call.name)))
                     )
+                elif decision is not None and decision["approved"] and revoked is not None:
+                    # The child's run ends at the refused call (G-479): no
+                    # later approved call of the step runs, now or on a later
+                    # resume, and each is answered so none stays open. A call
+                    # the person denied keeps that denial, and its one event,
+                    # as the person's (G-500): only a call that would otherwise
+                    # run is answered here.
+                    self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
+                    resolved.append((index, tool_result_entry(call, CHILD_RUN_REVOKED)))
+                elif decision is not None and decision["approved"] and consumed_by_failed_run:
+                    self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
+                    resolved.append((index, tool_result_entry(call, FAILED_RUN_APPROVAL)))
                 elif decision is not None and decision["approved"]:
                     # WRITE-AHEAD (G-387 round 15): the started row first, in
                     # one write with the check that the call is still open. A
@@ -2529,6 +2545,34 @@ CHILD_RUN_REVOKED = (
     "Not run: an earlier call in this step was refused by the tool authorization policy,"
     " and the subagent run ended."
 )
+
+
+#: The result of an approved call whose approval was decided into a run that
+#: has since ended failed (G-500): never run on it. One fixed text in every
+#: language.
+FAILED_RUN_APPROVAL = "Not run: the run this approval was decided into ended failed."
+
+
+def _consumed_by_failed_run(
+    session: Session, entries: Sequence[ThreadMessage], position: int, run_id: str
+) -> bool:
+    """Whether an earlier run that began resolving the step at ``position``
+    (it wrote a started row for one of its calls) has since ended failed, by
+    the durable record (G-500). The current run's own rows never count."""
+    runs: list[str] = []
+    for entry in entries:
+        answers = entry.message.get(ANSWERS_STEP)
+        if (
+            entry.run_id is None
+            or entry.run_id == run_id
+            or STARTED not in entry.message
+            or not isinstance(answers, dict)
+            or answers.get("position") != position
+        ):
+            continue
+        if entry.run_id not in runs:
+            runs.append(entry.run_id)
+    return any(session.run_ended_failed(run) for run in runs)
 
 
 def _never_started(

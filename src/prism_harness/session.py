@@ -1073,7 +1073,49 @@ class Session:
         )
 
     def fail_run(self, run_id: str, failure: str) -> Session:
-        return self._finish_run(run_id, "failed", {"failure": failure})
+        # Kept DURABLY too, and first (G-500): whether an approval this run
+        # consumed may still run is read from it (run_ended_failed), never
+        # from the run slot a later run replaces, nor from answers the run may
+        # have failed to write.
+        try:
+            self._remember_failed_run(run_id)
+        finally:
+            self._finish_run(run_id, "failed", {"failure": failure})
+        return self
+
+    def run_ended_failed(self, run_id: str) -> bool:
+        """Whether the run ``run_id`` ended failed, by the durable record
+        :meth:`fail_run` keeps (G-500). The newest runs are kept.
+
+        Internal: read by the runtime."""
+        stored = self._durable.get(self._failed_runs_key()) or {}
+        runs = stored.get("runs")
+        return isinstance(runs, dict) and run_id in runs
+
+    def _failed_runs_key(self) -> str:
+        return f"{self.key()}:failed-runs"
+
+    def _remember_failed_run(self, run_id: str) -> None:
+        self._assert_writable()
+        key = self._failed_runs_key()
+
+        def change() -> None:
+            stored = self._durable.get(key) or {}
+            held = stored.get("runs")
+            runs: dict[str, int] = (
+                {name: at for name, at in held.items() if type(at) is int}
+                if isinstance(held, dict)
+                else {}
+            )
+            last = stored.get("seq")
+            seq = last + 1 if type(last) is int else 1
+            runs[run_id] = seq
+            kept = dict(
+                sorted(runs.items(), key=lambda item: item[1], reverse=True)[:_RUN_TREE_HISTORY]
+            )
+            self._durable.put(key, {"seq": seq, "runs": kept})
+
+        self._durable.with_lock(key, change, 10, 5)
 
     def lock(
         self,

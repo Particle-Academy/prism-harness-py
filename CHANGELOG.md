@@ -8,6 +8,10 @@
   refuses (the grant was revoked while it waited) fails with
   `call_not_authorized` instead of continuing: no further provider request, and
   no other tool runs. Top-level sessions are unchanged (G-479).
+- An approval decided into a run that has since ended failed never runs in a
+  later run, even when that run failed before writing the step's answers; the
+  failure is kept durably for this check. A later call of the step that the
+  person denied keeps the person's denial and its one `person` event (G-500).
 - Each step's results are replayed directly after it, oldest first, past any
   user, assistant text, system or other row written while its calls ran (a
   host's row, a tool's own nested send), then the results given to its calls
