@@ -1,0 +1,246 @@
+"""What core drops from a request it is about to send reaches the host as one
+event per report: core's marks as core gives them, with the run, and never the
+tool output they were in. Entered where a host enters (``runtime.send`` and
+``runtime.send_structured``), with a model client that stands in for one built
+on prism-ai-core: it hands ``request.on_cache_marks_dropped`` to core's
+``with_on_cache_marks_dropped()``, so it calls the hook exactly as core does,
+once per request that dropped anything, before the request is sent, and never
+with an empty list. Mirrors prism-harness's ProviderCacheMarksDroppedTest.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import tempfile
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+
+from prism_harness import (
+    AgentResponse,
+    AgentRuntime,
+    FileSessionStore,
+    HarnessEvent,
+    HarnessEvents,
+    LlmRequest,
+    LlmResponse,
+    LlmToolCall,
+    MemorySessionStore,
+    ModeRegistry,
+    Participant,
+    PrismHarness,
+    ProviderCacheMarksDropped,
+    RunBudget,
+    RunContext,
+    Session,
+    ToolRegistry,
+)
+
+SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"answer": {"type": "string"}},
+    "required": ["answer"],
+}
+
+MARKED_OUTPUT: dict[str, Any] = {
+    "rows": [{"note": "SECRET-OUTPUT", "cache_control": {"type": "ephemeral"}}]
+}
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    def refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("A test tried to use the network.")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    yield
+
+
+@dataclass(frozen=True)
+class StandInToolOutputMark:
+    """Stands in for prism-ai-core's ``StrippedToolOutputMark``: the harness
+    reads only ``step`` and ``to_dict()``."""
+
+    type: str
+    id: str
+    step: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "origin": "tool_output",
+            "reason": "tool_output",
+            "type": self.type,
+            "id": self.id,
+            "step": self.step,
+        }
+
+
+class Tick:
+    def __init__(self, output: Any) -> None:
+        self._output = output
+
+    @property
+    def name(self) -> str:
+        return "tick"
+
+    def handle(self, args: dict[str, Any]) -> Any:
+        return self._output
+
+
+class Rig:
+    """One tool call, then an answer: the second request holds the tool result."""
+
+    def __init__(self, output: Any) -> None:
+        self.sent: list[LlmRequest] = []
+        self.events = HarnessEvents()
+        self.heard: list[HarnessEvent] = []
+        self.events.listen(self.heard.append)
+        modes = ModeRegistry(
+            {
+                "default": "chat",
+                "modes": {
+                    "chat": {
+                        "system_prompt": "You are the support persona.",
+                        "tools": ["tick"],
+                        "max_steps": 4,
+                    }
+                },
+            }
+        )
+        self.runtime = AgentRuntime(
+            client=self._core,
+            modes=modes,
+            tools=ToolRegistry().register(Tick(output)),
+            events=self.events,
+        )
+        directory = tempfile.mkdtemp(prefix="prism-harness-dropped-")
+        self._harness = PrismHarness(
+            drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
+            stores={"ephemeral": "memory", "durable": "files"},
+        )
+
+    def _core(self, request: LlmRequest) -> LlmResponse:
+        # What core takes out of tool output, one mark per tool result.
+        marks = [
+            StandInToolOutputMark("tool_result", str(result["tool_call_id"]))
+            for message in request.messages
+            if message.get("type") == "tool_result"
+            for result in message.get("tool_results", [])
+            if "cache_control" in json.dumps(result.get("result"))
+        ]
+        hook = request.on_cache_marks_dropped
+        if marks and hook is not None:
+            # Core calls the hook before the request is sent; one that
+            # raises stops the request.
+            hook(marks)
+        self.sent.append(request)
+        if len(self.sent) == 1:
+            return LlmResponse(
+                text="",
+                finish_reason="tool_calls",
+                tool_calls=[LlmToolCall("toolu_1", "tick", {})],
+            )
+        if request.schema is not None:
+            return LlmResponse(
+                text='{"answer": "found it"}',
+                finish_reason="stop",
+                structured={"answer": "found it"},
+            )
+        return LlmResponse(text="found it", finish_reason="stop")
+
+    def session(self, scope: str) -> Session:
+        session = self._harness.for_(Participant("Dropped", 1)).session(scope)
+        session.using_mode("chat").using_provider("anthropic").using_model("budget-model")
+        return session
+
+    def dropped(self) -> list[ProviderCacheMarksDropped]:
+        return [event for event in self.heard if isinstance(event, ProviderCacheMarksDropped)]
+
+
+def _run(rig: Rig, shape: str, session: Session, capped: bool) -> AgentResponse:
+    context = RunContext.root("dropped", RunBudget(10, None, None, 10)) if capped else None
+    if shape == "structured":
+        return rig.runtime.send_structured(session, "look it up", SCHEMA, context=context)
+    return rig.runtime.send(session, "look it up", context=context)
+
+
+@pytest.mark.parametrize("capped", [False, True])
+@pytest.mark.parametrize("shape", ["send", "structured"])
+def test_passes_on_what_core_drops_once_with_the_run_and_without_the_tool_output(
+    shape: str, capped: bool
+) -> None:
+    rig = Rig(MARKED_OUTPUT)
+    session = rig.session(f"dropped-{shape}{'-capped' if capped else ''}")
+
+    response = _run(rig, shape, session, capped)
+
+    assert response.text in ("found it", '{"answer": "found it"}')
+    assert len(rig.sent) == 2
+    assert [request.max_output_tokens for request in rig.sent] == (
+        [10, 10] if capped else [None, None]
+    )
+    events = rig.dropped()
+    assert len(events) == 1
+    assert HarnessEvents.to_dict(events[0]) == {
+        "type": "provider_cache_marks_dropped",
+        "run_id": response.run_id,
+        "session_key": session.key(),
+        "provider": "anthropic",
+        "model": "budget-model",
+        "step": 0,
+        "marks": [
+            {
+                "origin": "tool_output",
+                "reason": "tool_output",
+                "type": "tool_result",
+                "id": "toolu_1",
+                "step": 0,
+            }
+        ],
+    }
+    assert events[0].harness_agent is None
+    assert response.run_id != ""
+    assert "SECRET-OUTPUT" not in json.dumps(HarnessEvents.to_dict(events[0]))
+    assert "SECRET-OUTPUT" not in repr(events[0])
+
+
+@pytest.mark.parametrize("shape", ["send", "structured"])
+def test_sends_no_event_when_core_drops_nothing(shape: str) -> None:
+    rig = Rig("done")
+    session = rig.session(f"dropped-none-{shape}")
+
+    _run(rig, shape, session, False)
+    hook = rig.sent[-1].on_cache_marks_dropped
+    assert hook is not None
+    # An empty report, from a client that passes on whatever it hears.
+    hook([])
+
+    assert len(rig.sent) == 2
+    assert rig.dropped() == []
+
+
+@pytest.mark.parametrize("shape", ["send", "structured"])
+def test_still_sends_the_request_when_a_listener_raises(shape: str) -> None:
+    rig = Rig(MARKED_OUTPUT)
+    session = rig.session(f"dropped-raises-{shape}")
+    raised: list[HarnessEvent] = []
+
+    def listener(event: HarnessEvent) -> None:
+        if isinstance(event, ProviderCacheMarksDropped):
+            raised.append(event)
+            raise RuntimeError("listener failed")
+
+    rig.events.listen(listener)
+
+    with pytest.warns(UserWarning, match=r"\[provider_cache_marks_dropped\]: RuntimeError"):
+        response = _run(rig, shape, session, False)
+
+    assert len(raised) == 1
+    assert len(rig.sent) == 2
+    assert response.finish_reason == "stop"
+    assert len(rig.dropped()) == 1
