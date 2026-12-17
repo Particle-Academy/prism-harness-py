@@ -1188,20 +1188,32 @@ class Session:
 
         wrote: list[bool] = []
 
-        def fence(write: Callable[[], Any]) -> Any:
+        def fenced(write: Callable[[], Any], thread: bool) -> Any:
             # Every write the runtime makes as this turn's own, run under the
             # lease key's lock with the check that the lease is still ours
             # (G-472 W2b): no worker can take it between the two.
             def checked() -> Any:
-                wrote.append(True)
+                if thread:
+                    wrote.append(True)
                 if not ours():
                     raise HarnessError.session_lock_lost()
                 return write()
 
             return store.with_lock(key, checked, 10, 5)
 
+        def fence(write: Callable[[], Any]) -> Any:
+            return fenced(write, True)
+
+        def state_fence(write: Callable[[], Any]) -> Any:
+            # The run state: fenced the same way, but not a write of the
+            # turn's thread (a resume that wrote no row still hands the
+            # lease back as it found it).
+            return fenced(write, False)
+
         leases = _TURN_LEASES.set({**held, self.key(): lease})
-        fences = _LEASES.set({**_LEASES.get(), thread_key: fence})
+        fences = _LEASES.set(
+            {**_LEASES.get(), thread_key: fence, f"{self.key()}:state": state_fence}
+        )
         try:
             yield
         finally:
@@ -1299,7 +1311,14 @@ class Session:
                 return self._lock_store.with_lock(lease_key, checked, 10, 5)
 
             entered = _LEASES.set(
-                {**_LEASES.get(), **({f"{self.key()}:thread": held} if fence is not None else {})}
+                {
+                    **_LEASES.get(),
+                    **(
+                        {f"{self.key()}:thread": held, f"{self.key()}:state": held}
+                        if fence is not None
+                        else {}
+                    ),
+                }
             )
             try:
                 return callback(self)
@@ -1357,7 +1376,7 @@ class Session:
         # key's lock in the same step. A turn that lost the session (another
         # worker took it) writes no run state, its failure path included:
         # ``session_lock_lost``, and nothing is written.
-        fence = _LEASES.get().get(f"{self.key()}:thread")
+        fence = _LEASES.get().get(f"{self.key()}:state")
 
         def locked() -> dict[str, Any]:
             written: dict[str, Any] = self._lock_store.with_lock(f"{key}:write", write, 10, 5)
