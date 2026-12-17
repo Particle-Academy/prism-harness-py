@@ -46,6 +46,10 @@ class SubagentResult:
     #: completed / exhausted / cancelled / denied / failed.
     outcome: str
     text: str
+    #: Whether running it again could end differently: a failure, unless it is
+    #: a policy refusal (call_not_authorized, G-479), which a retry cannot
+    #: change. The reference's ``retryable``.
+    retryable: bool = False
 
     def to_tool_result(self) -> str:
         """What to hand back to the model as the tool's result."""
@@ -161,8 +165,8 @@ class SubagentRunner:
             # Tearing down the parent run would discard work it has already
             # done, and "that subagent failed" is something the parent can act
             # on.
-            outcome, reason = _framed(error)
-            return _refused(subagent.name, run_id, parent_run_id, outcome, reason)
+            outcome, reason, retryable = _framed(error)
+            return _refused(subagent.name, run_id, parent_run_id, outcome, reason, retryable)
 
     def _run(
         self,
@@ -296,32 +300,36 @@ def _lower_int(a: int | None, b: int | None) -> int | None:
     return b if a is None else a if b is None else min(a, b)
 
 
-def _framed(error: BaseException) -> tuple[str, str]:
-    """The outcome and reason a start that raised is framed with, from fixed
+def _framed(error: BaseException) -> tuple[str, str, bool]:
+    """The outcome, reason and retryable flag a start that raised is framed with, from fixed
     sets only. Every attribute is read once, guarded: one that raises, or
     holds anything but a value the harness itself writes, frames ``failed``."""
     if isinstance(error, StartRefused):
         try:
             refusal, outcome = error.refusal, error.outcome
         except Exception:  # noqa: BLE001 - a forged refusal fails closed
-            return "failed", named(error)
+            return "failed", named(error), True
         reason = (
             REASONS[refusal] if type(refusal) is str and refusal in REASONS else "it was refused"
         )
-        return (
-            outcome if type(outcome) is str and outcome in OUTCOMES else "failed",
-            reason.format(depth=MAX_DEPTH),
-        )
+        framed = outcome if type(outcome) is str and outcome in OUTCOMES else "failed"
+        return framed, reason.format(depth=MAX_DEPTH), framed == "failed"
     code = harness_code(error)
     if code is not None and code in CEILINGS:
         # Its agent's ceiling ran out while it ran: a gate on the tree, not
         # the child's failure, and only that agent stops.
-        return "exhausted", CEILINGS[code]
-    return "failed", named(error, code)
+        return "exhausted", CEILINGS[code], False
+    # A policy refusal is the same on a retry (G-479); the code is read once.
+    return "failed", named(error, code), code != "call_not_authorized"
 
 
 def _refused(
-    subagent: str, run_id: str, parent_run_id: str, outcome: str, reason: str
+    subagent: str,
+    run_id: str,
+    parent_run_id: str,
+    outcome: str,
+    reason: str,
+    retryable: bool | None = None,
 ) -> SubagentResult:
     return SubagentResult(
         subagent=subagent,
@@ -329,4 +337,5 @@ def _refused(
         parent_run_id=parent_run_id,
         outcome=outcome,
         text=f"The [{subagent}] subagent did not run: {reason}.",
+        retryable=outcome == "failed" if retryable is None else retryable,
     )

@@ -2060,6 +2060,11 @@ class AgentRuntime:
                 )
             bounded = [tool for tool in offered if scope is not None and tool.name in scope[0]]
             resolved: list[tuple[int, dict[str, Any]]] = []
+            # A linked CHILD, by its durable link and never by a run context
+            # (a host resuming a parked child supplies none): its tools are a
+            # grant from the parent, and a refusal withdraws it (G-479).
+            child = live.is_linked_child()
+            revoked: HarnessError | None = None
             unusable = unusable_stored_calls(stored) | {
                 row["id"] for row in calls if not _digestible(row["arguments"])
             }
@@ -2074,7 +2079,13 @@ class AgentRuntime:
                 decision = decisions.get(approval_id) if approval_id is not None else None
 
                 declared = _offered(bounded, call.name)
-                if superseded:
+                if revoked is not None:
+                    # The child's run ends at the refused call (G-479): no
+                    # later call of the step runs, now or on a later resume,
+                    # and each is answered so none stays open to be resumed.
+                    self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
+                    resolved.append((index, tool_result_entry(call, CHILD_RUN_REVOKED)))
+                elif superseded:
                     self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
                     resolved.append((index, tool_result_entry(call, SUPERSEDED_RESULT)))
                 elif repeated:
@@ -2123,7 +2134,10 @@ class AgentRuntime:
                         continue
                     self._tool_decision(ToolApproved, live, run_id, call, declared, "person")
                     called.append(call.name)
-                    resolved.append((index, self._run_approved(bounded, call)))
+                    entry, refusal = self._run_approved(bounded, call, child)
+                    resolved.append((index, entry))
+                    if refusal is not None:
+                        revoked = refusal
                 elif decision is None:
                     self._tool_decision(ToolDenied, live, run_id, call, declared, "person")
                     resolved.append(
@@ -2166,6 +2180,11 @@ class AgentRuntime:
                 return [answering_step(row, position) if row["tool_results"] else row]
 
             _record_in_run(thread, [], run_id, answer_row)
+            # Raised only once the step's outcomes are recorded (G-479): the
+            # calls that ran keep their results, and nothing is left open. The
+            # run fails here, before any further provider request.
+            if revoked is not None:
+                raise revoked
             return bounded
 
         wait = options.get("lock_wait", _RESOLUTION_WAIT_SECONDS)
@@ -2322,7 +2341,9 @@ class AgentRuntime:
         )
 
     @classmethod
-    def _run_approved(cls, offered: Sequence[HarnessTool], call: ToolCallInput) -> dict[str, Any]:
+    def _run_approved(
+        cls, offered: Sequence[HarnessTool], call: ToolCallInput, child: bool
+    ) -> tuple[dict[str, Any], HarnessError | None]:
         """Run a call a person approved, or record why it could not run.
 
         Recorded rather than raised. Resolution runs at the start of every
@@ -2330,17 +2351,26 @@ class AgentRuntime:
         offered to this run or the authorizer now refuses it, would raise again
         on every later send(), and the session could never move on. The approval
         stands, but the call does not run.
+
+        In a linked CHILD (``child``) a refusal also ends the run (G-479): it
+        is recorded the same way, and handed back for the caller to raise once
+        the step's outcomes are written. The parent granted the child its
+        tools; the refusal withdraws that grant, and is not a per-call decision
+        the child's model may route around. A top-level run is unchanged.
         """
         if not any(tool.name == call.name for tool in offered):
-            return tool_result_entry(call, f"Not run: {call.name} is not available to this run.")
+            return tool_result_entry(
+                call, f"Not run: {call.name} is not available to this run."
+            ), None
 
         try:
-            return cls._invoke(offered, call)
+            return cls._invoke(offered, call), None
         except HarnessError as error:
             if harness_code(error) == "call_not_authorized":
-                return tool_result_entry(
+                entry = tool_result_entry(
                     call, f"Not run: this call to {call.name} is not authorized."
                 )
+                return entry, error if child else None
             raise
 
     @staticmethod
@@ -2490,6 +2520,15 @@ def _at_position(
         if stored == position and index < len(rows):
             return index if step_calls(rows[index]) else None
     return None
+
+
+#: The result of each call of a step after a linked child's refused approved
+#: call (G-479): not run, because the child's run ended at that refusal. One
+#: fixed text in every language.
+CHILD_RUN_REVOKED = (
+    "Not run: an earlier call in this step was refused by the tool authorization policy,"
+    " and the subagent run ended."
+)
 
 
 def _never_started(

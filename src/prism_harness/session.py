@@ -313,6 +313,21 @@ class Session:
             else None
         )
 
+    def is_linked_child(self) -> bool:
+        """Whether this session is a subagent CHILD, linked beneath a parent:
+        the runner's address for a child, whatever was or was not saved with it
+        (an earlier release saved less), else its DURABLE child records. Never
+        a run context or a run slot: a host resuming a parked child supplies
+        none, and is still resuming a child (G-479, the reference's
+        ``Session::isLinkedChild()``).
+
+        Internal: read by the runtime."""
+        return (
+            "::sub::" in self.scope
+            or self.child_binding() is not None
+            or self.child_refs() is not None
+        )
+
     def child_refs(self) -> dict[str, dict[str, str] | None] | None:
         """The run tree and shared plan budget this session was last started
         under as a subagent child, or None for a session the runner never

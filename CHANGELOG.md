@@ -4,6 +4,11 @@
 
 ### Changed
 
+- A linked subagent child whose approved call the tool authorization policy now
+  refuses (the grant was revoked while it waited) fails with
+  `call_not_authorized` instead of continuing: no further provider request, no
+  other tool runs, and its result reports `retryable: False`. Top-level sessions
+  are unchanged (G-479).
 - Each step's results are replayed directly after it, oldest first, past any
   user, assistant text, system or other row written while its calls ran (a
   host's row, a tool's own nested send), then the results given to its calls
