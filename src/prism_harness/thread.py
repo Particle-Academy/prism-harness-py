@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from prism_harness.errors import HarnessError
+from prism_harness.prompt_cache import without_replayed_cache_marks
 from prism_harness.stores.base import SessionStore
 from prism_harness.thread_rows import (
     ANSWERS_STEP,
@@ -222,7 +223,7 @@ class Thread:
             appended = [
                 {
                     "position": last + index + 1,
-                    "message": message,
+                    "message": without_replayed_cache_marks(message),
                     "run_id": run_id,
                     "recorded_at": recorded_at,
                     # The harness's own write, and only that.
@@ -266,7 +267,7 @@ class Thread:
 
         return ThreadMessage(
             position=position if isinstance(position, int) else 0,
-            message=message,
+            message=without_replayed_cache_marks(message),
             run_id=run_id if isinstance(run_id, str) else None,
             recorded_at=recorded_at if isinstance(recorded_at, str) else "",
             written_by_harness=entry.get(WRITTEN_BY_HARNESS) is True,
@@ -306,7 +307,10 @@ def _readable(listed: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     request's binding,
     :data:`~prism_harness.thread_rows.CALL_BINDING`) read as absent: a request
     with no binding binds its own step's call by position."""
-    rows = _indexed([entry["message"] for entry in listed], [_position(e) for e in listed])
+    rows = _indexed(
+        [without_replayed_cache_marks(entry["message"]) for entry in listed],
+        [_position(e) for e in listed],
+    )
     return [
         _flagged(row, entry.get(WRITTEN_BY_HARNESS) is True)
         for row, entry in zip(rows, listed, strict=True)

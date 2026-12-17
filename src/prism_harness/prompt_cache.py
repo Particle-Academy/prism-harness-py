@@ -179,9 +179,14 @@ def plan_breakpoints(
 
 
 def host_marks_from_options(options: Mapping[str, Any]) -> list[dict[str, str]]:
-    """The marks a mode's provider options already ask for. This port has no
-    request objects: the client that builds the body must count any mark of its
-    own against the same four."""
+    """The marks a mode's provider options already ask for:
+    ``tool_result_cache_type`` (counted whether or not the request holds a tool
+    result, so the count never falls short of the wire) and a top-level
+    ``cache_control``. This port has no request objects and no provider
+    mapping: it cannot see a mark the client or a custom provider adds only
+    inside its own mapping, and the client that builds the body must count any
+    such mark against the same four. Replayed provider content carries none
+    (:func:`without_replayed_cache_marks`)."""
     marks: list[dict[str, str]] = []
     tool_result = options.get("tool_result_cache_type")
     if isinstance(tool_result, str) and tool_result != "":
@@ -378,3 +383,48 @@ def context_index(layout: Mapping[str, Any], messages: Sequence[Mapping[str, Any
             return index + 1
 
     return None
+
+
+#: The stored provider lists a row replays to the provider (Anthropic's
+#: content and thinking blocks, and the provider-tool results inside them).
+_REPLAYED_PROVIDER_LISTS = ("content_blocks", "thinking_blocks")
+
+
+def without_replayed_cache_marks(message: dict[str, Any]) -> dict[str, Any]:
+    """A stored row without any ``cache_control`` in the provider content it
+    replays. A provider's own answer never needs a mark, and one kept there is
+    sent back on every later request: a mark nobody placed, counted by no
+    reader, that can take a request past the provider's limit or put a
+    sensitive mode's conversation before a cache mark. Applied when a row is
+    written and whenever one is read, so rows stored earlier are cleaned too.
+    The row is returned as it is when there is nothing to remove."""
+    content = message.get("additional_content")
+    if not isinstance(content, dict):
+        return message
+    changed: dict[str, Any] | None = None
+    for name in _REPLAYED_PROVIDER_LISTS:
+        value = content.get(name)
+        if not isinstance(value, list) or not _has_cache_mark(value):
+            continue
+        if changed is None:
+            changed = dict(content)
+        changed[name] = _without_cache_marks(value)
+    return message if changed is None else {**message, "additional_content": changed}
+
+
+def _has_cache_mark(value: Any) -> bool:
+    if isinstance(value, list):
+        return any(_has_cache_mark(item) for item in value)
+    if isinstance(value, dict):
+        return "cache_control" in value or any(_has_cache_mark(item) for item in value.values())
+    return False
+
+
+def _without_cache_marks(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_without_cache_marks(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _without_cache_marks(item) for key, item in value.items() if key != "cache_control"
+        }
+    return value
