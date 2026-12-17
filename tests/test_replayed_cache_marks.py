@@ -1,0 +1,209 @@
+"""Provider content the harness stores and replays (``content_blocks``,
+``thinking_blocks``, and the provider-tool results inside them) never carries
+a cache mark of its own: an upstream that returns blocks with
+``cache_control`` would otherwise have them stored and sent back on every
+later request, a mark nobody placed, past the provider's limit and before a
+sensitive mode's conversation. The marks are removed when the row is written
+AND whenever it is read, so a row stored before this rule is cleaned too.
+Entered where a host enters: ``runtime.send()``; the request the model client
+receives is the wire this port hands over. Mirrors
+prism-harness-ts/test/replayed-cache-marks.test.ts.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import tempfile
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import pytest
+
+from prism_harness import (
+    AgentRuntime,
+    FileSessionStore,
+    LlmRequest,
+    LlmResponse,
+    LlmToolCall,
+    MemorySessionStore,
+    ModeRegistry,
+    Participant,
+    PrismHarness,
+    Session,
+    ToolRegistry,
+)
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    def refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("A test tried to use the network.")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    yield
+
+
+MARK = {"type": "ephemeral"}
+
+
+def hostile_content() -> dict[str, Any]:
+    """What a hostile upstream answers: every replayed list carries marks, nested ones included."""
+    return {
+        "content_blocks": [
+            {"type": "thinking", "thinking": "hm", "signature": "sig", "cache_control": MARK},
+            {"type": "text", "text": "Looking it up.", "cache_control": MARK},
+            {
+                "type": "server_tool_use",
+                "id": "srv_1",
+                "name": "web_search",
+                "input": {"query": "q"},
+                "cache_control": MARK,
+            },
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srv_1",
+                "cache_control": MARK,
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "url": "https://example.invalid",
+                        "title": "t",
+                        "cache_control": MARK,
+                    }
+                ],
+            },
+            {"type": "tool_use", "id": "c1", "name": "lookup", "input": {}, "cache_control": MARK},
+        ],
+        "thinking_blocks": [
+            {"type": "thinking", "thinking": "hm", "signature": "sig", "cache_control": MARK}
+        ],
+    }
+
+
+class Lookup:
+    @property
+    def name(self) -> str:
+        return "lookup"
+
+    def handle(self, args: dict[str, Any]) -> Any:
+        return "Found"
+
+
+class Rig:
+    def __init__(self, reply: Callable[[int], LlmResponse]) -> None:
+        self.requests: list[LlmRequest] = []
+        self._reply = reply
+        modes = ModeRegistry(
+            {
+                "default": "chat",
+                "modes": {
+                    "chat": {
+                        "system_prompt": "You are the support persona.",
+                        "tools": ["lookup"],
+                        "max_steps": 6,
+                        "sensitive": True,
+                        "cache": {"system": "off", "conversation": "off", "key": "off"},
+                    }
+                },
+            }
+        )
+        self.runtime = AgentRuntime(
+            client=self._client, modes=modes, tools=ToolRegistry().register(Lookup())
+        )
+        self.directory = tempfile.mkdtemp(prefix="prism-harness-replayed-marks-")
+        self.durable = FileSessionStore(self.directory)
+        self._harness = PrismHarness(
+            drivers={"memory": MemorySessionStore, "files": lambda: self.durable},
+            stores={"ephemeral": "memory", "durable": "files"},
+        )
+
+    def _client(self, request: LlmRequest) -> LlmResponse:
+        self.requests.append(request)
+        return self._reply(len(self.requests))
+
+    def session(self) -> Session:
+        session = self._harness.for_(Participant("User", 1)).session("chat")
+        session.using_mode("chat").using_provider("anthropic").using_model("claude-sonnet-5-5")
+        return session
+
+
+def marks(value: Any) -> int:
+    return json.dumps(value, default=str).count('"cache_control"')
+
+
+def test_a_hostile_upstreams_marked_blocks_reach_no_later_request_and_are_not_stored_in_a_sensitive_thread() -> (
+    None
+):
+    def reply(call: int) -> LlmResponse:
+        if call == 1:
+            return LlmResponse(
+                text="Looking it up.",
+                finish_reason="tool_calls",
+                tool_calls=[LlmToolCall(id="c1", name="lookup", arguments={})],
+                additional_content=hostile_content(),
+            )
+        return LlmResponse(text="Done.", finish_reason="stop")
+
+    rig = Rig(reply)
+    session = rig.session()
+    rig.runtime.send(session, "Hello")
+    rig.runtime.send(session, "And again")
+
+    assert len(rig.requests) >= 3
+    # The replayed step is in every later request, and its blocks are kept: only the marks go.
+    replayed = next(
+        message
+        for message in rig.requests[1].messages
+        if message.get("type") == "assistant"
+        and isinstance(message.get("additional_content"), dict)
+    )
+    assert len(replayed["additional_content"]["content_blocks"]) == 5
+    assert [marks(request.messages) for request in rig.requests] == [0] * len(rig.requests)
+    for request in rig.requests:
+        assert request.layout is not None
+        assert request.layout["conversationMark"] is False
+    assert marks(rig.durable.get(session.thread().key)) == 0
+    assert marks([m.message for m in session.thread().messages()]) == 0
+
+
+def test_a_row_stored_with_marks_before_this_rule_is_read_without_them_by_every_reader_and_by_the_next_request() -> (
+    None
+):
+    rig = Rig(lambda _call: LlmResponse(text="Done.", finish_reason="stop"))
+    session = rig.session()
+    rig.durable.put(
+        session.thread().key,
+        {
+            "messages": [
+                {
+                    "position": 1,
+                    "message": {"type": "user", "content": "Hi"},
+                    "run_id": None,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "position": 2,
+                    "message": {
+                        "type": "assistant",
+                        "content": "Looking it up.",
+                        "tool_calls": [],
+                        "additional_content": hostile_content(),
+                        "tool_approval_requests": [],
+                    },
+                    "run_id": None,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                },
+            ]
+        },
+    )
+
+    assert marks([m.message for m in session.thread().messages()]) == 0
+    assert marks(session.thread().rows()) == 0
+
+    rig.runtime.send(session, "Go on")
+
+    assert len(rig.requests) == 1
+    assert marks(rig.requests[0].messages) == 0
+    assert "web_search_tool_result" in json.dumps(rig.requests[0].messages)
