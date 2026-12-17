@@ -69,6 +69,14 @@
   the response's `tool_calls` or the run record's.
 - Two resumes of one session at once: the second is refused `run_live`
   instead of waiting for the first.
+- An open call of a resumed step to a tool the mode does not offer is
+  answered "Tool call was not run because its tool is not offered"; it never
+  runs.
+- The run lease's check and each write it fences are one step: no worker can
+  take the lease between them.
+- The session's mode, model, provider and run record are changed from what
+  is stored at that moment, never from a copy a worker read earlier, so a
+  change another worker made meanwhile is not written over.
 
 - Each step's results are replayed directly after it, oldest first, past any
   user, assistant text, system or other row written while its calls ran (a
