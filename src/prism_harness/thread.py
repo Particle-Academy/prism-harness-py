@@ -21,6 +21,7 @@ from prism_harness.thread_rows import (
     as_ran,
     bound_step,
     is_only_a_copy,
+    is_tool_step,
     paired_requests,
     superseding_denials,
     without_copied_calls,
@@ -163,14 +164,22 @@ class ThreadMessage:
     written_by_harness: bool = False
 
 
+def _json_shaped(value: Any) -> Any:
+    """``value`` with every tuple a list, as a JSON store reads it back: a
+    row is judged as it will be read, whatever store holds it."""
+    if isinstance(value, dict):
+        return {key: _json_shaped(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_shaped(item) for item in value]
+    return value
+
+
 def _parks(row: Mapping[str, Any]) -> bool:
-    """Whether ``row`` is a step that asks a person about a call."""
-    requests = row.get("tool_approval_requests")
-    return (
-        row.get("type") == "assistant"
-        and isinstance(requests, list)
-        and len(requests) > 0
-        and isinstance(row.get("tool_calls"), list)
+    """Whether ``row`` (JSON-shaped) is a step that asks a person about a
+    call, by the readers' own rule: a step (:func:`is_tool_step`) with at
+    least one approval request object."""
+    return is_tool_step(row) and bool(
+        [r for r in row.get("tool_approval_requests") or [] if isinstance(r, dict)]
     )
 
 
@@ -323,6 +332,9 @@ class Thread:
     ) -> list[ThreadMessage]:
         if not messages and guard is None:
             return []
+        # Every row as it will be read (G-493): whether a write parks a step is
+        # decided on the same shape the readers select the paused step by.
+        messages = [_json_shaped(row) for row in messages]
         # The session's offer, read BEFORE the write's lock, for a write that
         # may park a step (G-493): what is stored with the step below.
         offered = (
@@ -347,7 +359,7 @@ class Thread:
                 allowed = guard(readable, positions)
                 if allowed is None:
                     return []
-                given = list(allowed)
+                given = [_json_shaped(row) for row in allowed]
             # Every stored step's approval requests carry their binding (G-387
             # round 15), whoever records it: computed here, never taken as
             # given.

@@ -682,30 +682,18 @@ def unsupplied_at_park(
     """The calls of the paused step whose tool no source supplied when it
     parked, as ``(call id, approval id or None)``: None for a step stored
     without the record (an earlier build: judged by the offer at the resume),
-    :data:`EVERY_CALL_UNSUPPLIED` for a record that cannot be read."""
-    view = thread_view(rows)
-    at = requested_step(view)
+    :data:`EVERY_CALL_UNSUPPLIED` for a record that cannot be read.
+
+    The record is read on THE paused step's own stored row, the one
+    :func:`requested_step` selects (never a row found by its approval ids,
+    which a later copy of the step shares), its requests the objects among
+    them as every reader takes them."""
+    at = requested_step(rows)
     if at is None:
         return None
-    requests = view[at].get("tool_approval_requests", [])
-    if not requests:
-        return None
-    ids = {request.get("approval_id") for request in requests if isinstance(request, dict)}
-    stored = next(
-        (
-            candidate
-            for candidate in reversed(rows)
-            if candidate.get("type") == "assistant"
-            and isinstance(candidate.get("tool_approval_requests"), list)
-            and len(candidate["tool_approval_requests"]) == len(requests)
-            and all(
-                isinstance(request, dict) and request.get("approval_id") in ids
-                for request in candidate["tool_approval_requests"]
-            )
-        ),
-        None,
-    )
-    if stored is None or UNSUPPLIED_AT_PARK not in stored:
+    stored = rows[at]
+    requests = _dicts(stored.get("tool_approval_requests"))
+    if not requests or UNSUPPLIED_AT_PARK not in stored:
         return None
     flag = stored[UNSUPPLIED_AT_PARK]
     if not isinstance(flag, list):
@@ -713,11 +701,7 @@ def unsupplied_at_park(
     # As the PHP reference reads it (``UnsuppliedAtPark::named``): an entry
     # must name a call of the step as read, and its approval, when not null,
     # must be one asked for that call; any entry that does not fails closed.
-    calls = {
-        call.get("id")
-        for call in view[at].get("tool_calls", [])
-        if isinstance(call, dict) and isinstance(call.get("id"), str)
-    }
+    calls = {call.get("id") for call in step_calls(stored) if isinstance(call.get("id"), str)}
     asked: dict[str, set[str]] = {}
     for request in requests:
         if (
