@@ -38,7 +38,61 @@ _ROW_VALUES = (
     ("tool_calls", TOOL_CALL),
     ("tool_approval_requests", APPROVAL_REQUEST),
     ("tool_results", TOOL_RESULT),
+    ("tool_approval_responses", DECISION),
 )
+
+#: The identifier fields of each host value kind: each one present (not
+#: None) must be an exact ``str`` (:func:`exact_text`).
+_ID_FIELDS = {
+    TOOL_CALL: ("id", "name", "result_id", "reasoning_id"),
+    APPROVAL_REQUEST: ("approval_id", "tool_call_id"),
+    TOOL_RESULT: ("tool_call_id", "tool_name", "tool_call_result_id"),
+    DECISION: ("approval_id",),
+}
+
+
+def exact_text(value: Any, kind: str) -> str:
+    """An identifier as it is accepted: exactly a ``str`` (``type(value) is
+    str``). Anything else -- bytes, a number, a bool, another object, or a
+    ``str`` subclass, which can present one value to ``==``, ``hash`` or
+    ``str`` while serialising another -- raises ``inconsistent_host_value``
+    naming ``kind``, before anything is written."""
+    if type(value) is not str:
+        raise HarnessError.inconsistent_host_value(kind)
+    return value
+
+
+def stored_ids_exact(row: Any) -> None:
+    """The ONE check on what is written: each identifier field of every
+    value object a STORED row carries (its tool calls, approval requests,
+    tool results and decisions, as the store keeps them), when present, is
+    exactly a ``str``; else ``inconsistent_host_value`` naming the kind, and
+    nothing is written. Run on the stored form right before the write, so
+    no value that presents one thing and serialises another passes."""
+    if not isinstance(row, dict):
+        return
+    for field, kind in _ROW_VALUES:
+        listed = row.get(field)
+        if isinstance(listed, list):
+            for value in listed:
+                _exact_ids(value, kind)
+    single = row.get("tool_approval_response")
+    if isinstance(single, dict):
+        _exact_ids(single, DECISION)
+
+
+def _exact_ids(value: Any, kind: str) -> None:
+    """Each identifier field ``value`` carries for ``kind``, as JSON reads
+    it, checked by :func:`exact_text` when present."""
+    if not isinstance(value, dict):
+        return
+    try:
+        fields = dict(value) if type(value) is dict else dict(value.items())
+    except (TypeError, ValueError):
+        raise HarnessError.unserialisable_value() from None
+    for field in _ID_FIELDS.get(kind, ()):
+        if fields.get(field) is not None:
+            exact_text(fields[field], kind)
 
 
 def checked_form(value: Any, kind: str) -> Any:
@@ -48,7 +102,9 @@ def checked_form(value: Any, kind: str) -> Any:
     and ``format``, compared with what JSON stores. A ``dict``, ``list``,
     ``str``, ``int`` or ``float`` subclass that reads otherwise raises
     ``inconsistent_host_value`` naming ``kind``, never a value; an honest
-    subclass (extra attributes, nothing overridden) passes."""
+    subclass (extra attributes, nothing overridden) passes. Its identifier
+    fields are checked first: each present one must be an exact ``str``."""
+    _exact_ids(value, kind)
     stored = entry_form(value)
     if not agrees(value, stored):
         raise HarnessError.inconsistent_host_value(kind)

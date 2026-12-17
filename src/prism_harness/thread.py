@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from prism_harness.errors import HarnessError
-from prism_harness.plain import host_row, stored_form
+from prism_harness.plain import host_row, stored_form, stored_ids_exact
 from prism_harness.stores.base import SessionStore
 from prism_harness.thread_rows import (
     ANSWERS_STEP,
@@ -382,6 +382,9 @@ class Thread:
                 batch_in.append(_with_offer(shaped, read, offered))
             if not batch_in:
                 return []
+            # Every identifier as it is STORED, right before the write.
+            for row in batch_in:
+                stored_ids_exact(row)
             as_read = [_flagged(row, inside is not None) for row in _indexed(batch_in, positions)]
             original = {id(read): given for read, given in zip(as_read, batch_in, strict=True)}
             # Each row with whether the HARNESS wrote it: the runtime's own

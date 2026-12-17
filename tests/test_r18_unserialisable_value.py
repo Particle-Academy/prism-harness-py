@@ -118,9 +118,11 @@ def test_a_host_row_holding_a_value_json_cannot_store_is_refused(row: str, value
     assert thread._store.get(thread._key) == before
 
 
-@pytest.mark.parametrize("field", ["id", "name", "result_id", "reasoning_summary"])
+# An id-like field that is not an exact str (a set included) is refused
+# inconsistent_host_value: test_r18_exact_str_ids.py.
+@pytest.mark.parametrize("field", ["reasoning_summary"])
 def test_a_client_tool_call_field_json_cannot_store_is_refused(field: str) -> None:
-    bad: Any = {"a"} if field != "reasoning_summary" else [float("nan")]
+    bad: Any = [float("nan")]
     fields: dict[str, Any] = {"id": "c1", "name": "free", "arguments": {}, field: bad}
     call = LlmToolCall(**fields)
     harness, runtime, counts, _ = _world(

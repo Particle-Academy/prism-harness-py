@@ -383,9 +383,11 @@ def test_honest_subclasses_pass_and_are_stored_plain() -> None:
                 text="",
                 finish_reason="tool_calls",
                 tool_calls=[
+                    # Identifiers are exact str (test_r18_exact_str_ids.py);
+                    # every other value may be an honest subclass.
                     LlmToolCall(
-                        HonestText("c1"),
-                        HonestText("free"),
+                        "c1",
+                        "free",
                         HonestMap(value=HonestText("v"), n=HonestList([HonestInt(1)])),
                     ),
                     LlmToolCall("c2", "ret", {}),
@@ -398,7 +400,7 @@ def test_honest_subclasses_pass_and_are_stored_plain() -> None:
     _session(harness).thread().record(
         [
             _step(
-                call=HonestMap(id=HonestText("h1"), name="x", arguments=HonestMap()),
+                call=HonestMap(id="h1", name="x", arguments=HonestMap()),
                 request=HonestMap(approval_id="ha", tool_call_id="h1", arguments_format=1),
             )
         ]

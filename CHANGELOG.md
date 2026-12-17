@@ -64,12 +64,21 @@
   with "The {kind} passed to the harness does not match its own serialised
   form, so it was refused." The message names the kind, never a value. A
   subclass that only adds attributes is taken as its plain value.
+  Identifiers are stricter: each present id-like field (a tool call's id,
+  name, result id and reasoning id; an approval request's approval id and
+  tool call id; a tool result's tool call id, tool name and result id; a
+  decision's approval id, in a row, from a model client, or passed to
+  `record_approval` or `AgentRuntime.decide`) must be exactly a `str`.
+  Bytes, a number, a bool, another object or any `str` subclass is refused
+  with `inconsistent_host_value` before anything is written.
+  `AgentRuntime.decide` now checks `approved` and `reason` as
+  `record_approval` does.
 
 - A tool handler's return value that cannot be serialised (a set, a cycle,
   bytes), or whose own reads disagree with what it serialises to, is recorded
-  as the tool failing ("The tool failed: The tool's result could not be
-  serialised, so it was not recorded.", or the `inconsistent_host_value`
-  message), and nothing of the value is stored.
+  as the tool failing, with exactly "The tool's result could not be
+  serialised, so it was not recorded." or the `inconsistent_host_value`
+  message, and nothing of the value is stored.
 
 - `placed_rows()`: the thread as a reader takes it. It is `placed_view()`
   except that a call of the step at the end of the thread that has no result

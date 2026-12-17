@@ -37,6 +37,7 @@ from prism_harness.plain import (
     agrees,
     checked_form,
     entry_form,
+    exact_text,
     stored_form,
 )
 from prism_harness.plans import budget as plan_budget
@@ -407,12 +408,16 @@ class AgentRuntime:
         Nothing runs until the next resume (``send(session, "")``). Who may decide is the
         application's decision: authorize before calling.
         """
+        if type(approved) is not bool:
+            raise TypeError("approved must be a bool")
+        if reason is not None and not isinstance(reason, str):
+            raise TypeError("reason must be a string or None")
         options = self._settings(session)
         _record_decision(
             session,
-            approval_id,
+            exact_text(approval_id, DECISION),
             approved,
-            reason,
+            None if reason is None else checked_form(reason, DECISION),
             options.get("lock_ttl", _RESOLUTION_LOCK_SECONDS),
             options.get("lock_wait", _RESOLUTION_WAIT_SECONDS),
         )
@@ -2793,13 +2798,12 @@ def _sealed_step(response: LlmResponse, calls: Sequence[ToolCallInput]) -> dict[
 
 
 def _plain_text(value: Any) -> Any:
-    """A string read once as a plain ``str`` (one whose reads disagree with
-    it refused, ``inconsistent_host_value``); any other value as given (the
-    readers already refuse what is not a string)."""
-    if isinstance(value, str):
-        return checked_form(value, TOOL_CALL)
-    entry_form(value)  # refused when strict JSON cannot store it
-    return value
+    """A model client's identifier: None as given, else exactly a ``str``
+    (anything else, a ``str`` subclass included, refused
+    ``inconsistent_host_value``)."""
+    if value is None:
+        return None
+    return exact_text(value, TOOL_CALL)
 
 
 #: A tool's result that JSON cannot hold: the call fails, nothing of it kept.
@@ -3057,7 +3061,7 @@ def record_approval(
         raise TypeError("reason must be a string or None")
     _record_decision(
         session,
-        checked_form(approval_id, DECISION) if isinstance(approval_id, str) else approval_id,
+        exact_text(approval_id, DECISION),
         approved,
         None if reason is None else checked_form(reason, DECISION),
         _RESOLUTION_LOCK_SECONDS,

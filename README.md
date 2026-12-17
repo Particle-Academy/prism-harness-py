@@ -626,7 +626,12 @@ bytes, a cycle, NaN or Infinity) raises `HarnessError` coded
 whose own reads disagree with that copy (a `dict`, `list`, `str`, `int` or
 `float` subclass that reads otherwise) raises `HarnessError` coded
 `inconsistent_host_value` before anything is recorded, run or announced; the
-message names the kind of value, never the value. Rows a host writes that
+message names the kind of value, never the value. Every identifier (a
+call's id, name, result id and reasoning id, an approval id, a tool call
+id, a tool name, a result id), in a row, from a model client or in a
+decision, must be exactly a `str`: anything else, a `str` subclass
+included, raises `inconsistent_host_value` before anything is written.
+Rows a host writes that
 carry decisions are history only: a decision takes effect through
 `record_approval` alone. A tool's return value that cannot be serialised, or
 that disagrees with its own serialised form, is recorded as the tool failing,
