@@ -46,6 +46,10 @@ from prism_harness import (
 from prism_harness.failures import harness_code
 
 NOT_OFFERED = "Tool call was not run because its tool is not offered"
+RESUME_REFUSED = (
+    "This run may not resume (offer_probe_required): the step it resumes has no offer "
+    "record the harness can verify, so none of its calls may run."
+)
 MODES = ModeRegistry(
     {"default": "m", "modes": {"m": {"tools": ["*"], "max_steps": 6, "requires_approval": ["x"]}}}
 )
@@ -143,6 +147,7 @@ def _refused_resume(world: World, counts: dict[str, int], approvals: list[str]) 
     with pytest.raises(HarnessError) as error:
         _runtime(counts, "free", "x").send(world.session(), "")
     assert harness_code(error.value) == "offer_probe_required"
+    assert str(error.value) == RESUME_REFUSED
     assert world.document()["messages"] == before["messages"]
     assert counts.get("x", 0) == 0
 
