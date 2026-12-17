@@ -256,12 +256,15 @@ def test_a_later_host_copy_of_a_host_call_still_open_is_no_call_and_its_other_ca
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
-def test_a_host_repeat_of_an_answered_call_under_a_reused_id_is_a_call(provider: str) -> None:
-    """Fourth edition: the earlier h1 shout {} WAS answered, and the later
-    row re-carries no approval id and no provider item id, so the repeat is
-    the model asking again under an id it reuses (Gemini names a call by its
-    function): both of the later row's calls stay, each answered once with
-    its own result."""
+def test_a_host_repeat_of_an_answered_call_under_its_id_is_a_copy_and_its_other_call_stays(
+    provider: str,
+) -> None:
+    """The earlier h1 shout {} WAS answered; a later host row carries the
+    exact copy h1 shout {} and h1 shout {value: b}. A call with an earlier
+    call's id, tool and arguments is a copy whether that call is open or
+    answered (sent again, its id would appear twice and a provider requiring
+    unique ids refuses the request), so only the second stays, answered once
+    with its own result."""
     session, runtime, requests, _ = parked(provider)
     record_approval(
         session, session.thread().rows()[1]["tool_approval_requests"][0]["approval_id"], True
@@ -276,7 +279,7 @@ def test_a_host_repeat_of_an_answered_call_under_a_reused_id_is_a_call(provider:
     request = requests[-1]
     assert misplaced(list(request.messages)) == []
     steps = [m for m in request.messages if m["type"] == "assistant" and m["tool_calls"]]
-    assert [c["arguments"] for c in steps[-1]["tool_calls"]] == [{}, {"value": "b"}]
+    assert [c["arguments"] for c in steps[-1]["tool_calls"]] == [{"value": "b"}]
     answers = [
         e["result"]
         for m in request.messages
@@ -284,7 +287,7 @@ def test_a_host_repeat_of_an_answered_call_under_a_reused_id_is_a_call(provider:
         for e in m["tool_results"]
         if e["tool_call_id"] == "h1"
     ]
-    assert answers == ["r:{}", "r:{}", 'r:{"value": "b"}']
+    assert answers == ["r:{}", 'r:{"value": "b"}']
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
@@ -342,15 +345,10 @@ def test_a_host_copy_of_a_harness_text_row_sends_its_message_item_once(provider:
     assert ids.count("msg_1") == 1
 
 
-def test_a_host_step_asking_the_same_call_again_after_its_answer_is_a_step_run_only_by_a_person() -> (
-    None
-):
-    """Fourth edition (the PHP reference's seam test "keeps a host step that
-    asks the same call again after its answer (a Gemini-style id), and runs
-    it only with a person"): the model asks the same thing again under the
-    same id, after the first was answered: its own step, with its own
-    request, run only when a person approves it. A copy of that answered
-    step re-carrying its approval id is no step."""
+def test_a_host_step_asking_the_same_call_again_after_its_answer_is_a_copy_never_a_step() -> None:
+    """The host asks the same call again under the same id, after the first
+    was answered: a copy (its id would be sent twice), never a step. Its own
+    request goes with it, nothing waits on a person, and it never runs."""
     session = a_session("guarded")
     counts: dict[str, int] = {}
 
@@ -380,14 +378,11 @@ def test_a_host_step_asking_the_same_call_again_after_its_answer_is_a_step_run_o
     assert counts == {"echo": 1}
 
     thread.record([{"type": "user", "content": "And now?"}, ask("apr_g2")])
-    assert pending_approval_ids(session.thread().rows()) == ["apr_g2"]
-    assert counts == {"echo": 1}
-    record_approval(session, "apr_g2", True)
-    runtime.send(session, "")
-    assert counts == {"echo": 2}
-
-    thread.record([ask("apr_g2")])
     assert pending_approval_ids(session.thread().rows()) == []
+    with pytest.raises(HarnessError):
+        record_approval(session, "apr_g2", True)
+    runtime.send(session, "")
+    assert counts == {"echo": 1}
 
 
 @pytest.mark.parametrize(
