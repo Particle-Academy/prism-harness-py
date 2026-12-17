@@ -39,8 +39,17 @@
   the runtime that serves the session, to record which of the step's calls no
   source supplies. A host that records approval steps on a harness without a
   runtime gets `HarnessError` coded `offer_probe_required`, and nothing is
-  written. Register the runtime with `PrismHarness(runtime=runtime)`. A
-  session the runtime has served carries it too.
+  written. Register the runtime with `PrismHarness(runtime=runtime)`. The
+  registered runtime is the one asked, whichever runtime later sends on the
+  session; with none registered, the first runtime to serve the session is.
+
+- **BREAKING CHANGE:** what a host hands the harness is copied once, where it
+  enters, to the plain JSON data a store keeps, and every check and the write
+  use only that copy. A row passed to `thread().record` must be JSON data
+  (tuples are taken as lists); anything else raises `TypeError` and nothing
+  is written. `record_approval` takes `approved` as a `bool` and `reason` as
+  a string or None, and raises `TypeError` otherwise. A model client's tool
+  call arguments that are not JSON data are stored as unusable.
 
 - `placed_rows()`: the thread as a reader takes it. It is `placed_view()`
   except that a call of the step at the end of the thread that has no result

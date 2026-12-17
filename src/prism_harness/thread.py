@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from prism_harness.errors import HarnessError
+from prism_harness.plain import stored_form
 from prism_harness.stores.base import SessionStore
 from prism_harness.thread_rows import (
     ANSWERS_STEP,
@@ -23,6 +24,7 @@ from prism_harness.thread_rows import (
     is_only_a_copy,
     is_tool_step,
     paired_requests,
+    step_calls,
     superseding_denials,
     without_copied_calls,
 )
@@ -164,16 +166,6 @@ class ThreadMessage:
     written_by_harness: bool = False
 
 
-def _json_shaped(value: Any) -> Any:
-    """``value`` with every tuple a list, as a JSON store reads it back: a
-    row is judged as it will be read, whatever store holds it."""
-    if isinstance(value, dict):
-        return {key: _json_shaped(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_shaped(item) for item in value]
-    return value
-
-
 def _parks(row: Mapping[str, Any]) -> bool:
     """Whether ``row`` (JSON-shaped) is a step that asks a person about a
     call, by the readers' own rule: a step (:func:`is_tool_step`) with at
@@ -183,25 +175,31 @@ def _parks(row: Mapping[str, Any]) -> bool:
     )
 
 
-def _with_offer(row: dict[str, Any], offered: frozenset[str] | None) -> dict[str, Any]:
-    """``row`` as stored: a step that parks carries the calls whose tool
-    ``offered`` does not hold (refused ``offer_probe_required`` when there is
-    no offer to ask); any other row carries no such key."""
-    if not _parks(row):
+def _with_offer(
+    row: dict[str, Any], read: Mapping[str, Any], offered: Callable[[], frozenset[str]] | None
+) -> dict[str, Any]:
+    """``row`` as stored, judged on ``read``, the row as every reader will
+    take it (its copied calls dropped): a step that parks carries the calls
+    of the step AS READ whose tool the offer does not hold, each by its id
+    and the approval asked for it (refused ``offer_probe_required`` when
+    there is no offer to ask); any other row carries no such key. The offer
+    is asked here, under the write's lock."""
+    if not _parks(read):
         if UNSUPPLIED_AT_PARK in row:
             return {key: value for key, value in row.items() if key != UNSUPPLIED_AT_PARK}
         return row
     if offered is None:
         raise HarnessError.offer_probe_required()
+    held = offered()
     asked: dict[int, str] = {
         index: request["approval_id"]
-        for request, index in paired_requests(row)
+        for request, index in paired_requests(read)
         if index is not None and isinstance(request.get("approval_id"), str)
     }
     unsupplied = [
         {"tool_call_id": call.get("id"), "approval_id": asked.get(index)}
-        for index, call in enumerate(row["tool_calls"])
-        if isinstance(call, dict) and call.get("name") not in offered
+        for index, call in enumerate(step_calls(read))
+        if call.get("name") not in held
     ]
     return {**row, UNSUPPLIED_AT_PARK: unsupplied}
 
@@ -332,17 +330,13 @@ class Thread:
     ) -> list[ThreadMessage]:
         if not messages and guard is None:
             return []
-        # Every row as it will be read (G-493): whether a write parks a step is
-        # decided on the same shape the readers select the paused step by.
-        messages = [_json_shaped(row) for row in messages]
-        # The session's offer, read BEFORE the write's lock, for a write that
-        # may park a step (G-493): what is stored with the step below.
-        offered = (
-            self._offer_probe()
-            if self._offer_probe is not None
-            and (guard is not None or any(_parks(row) for row in messages))
-            else None
-        )
+        # Every row copied ONCE to the plain data a store keeps, here at the
+        # entry: every check below, and the write, use only that copy (a
+        # value that is not plain data is refused, with nothing written).
+        messages = [stored_form(row) for row in messages]
+        # The session's offer, asked under the write's lock for a step that
+        # parks (G-493): what is stored with the step below.
+        offered = self._offer_probe
 
         def append() -> list[ThreadMessage]:
             stored = self._store.get(self._key) or {}
@@ -359,13 +353,25 @@ class Thread:
                 allowed = guard(readable, positions)
                 if allowed is None:
                     return []
-                given = [_json_shaped(row) for row in allowed]
+                given = [stored_form(row) for row in allowed]
             # Every stored step's approval requests carry their binding (G-387
             # round 15), whoever records it: computed here, never taken as
             # given.
             # And each call stored as what ran, in the row and its tool-call
             # items (thr-0056, G-494): normalised here, at write time.
-            batch_in = [_with_offer(bound_step(as_ran(row)), offered) for row in given]
+            # And the offer recorded against each step as every reader will
+            # take it: a copied call is no call of the step (G-493).
+            batch_in: list[dict[str, Any]] = []
+            for row in given:
+                shaped = bound_step(as_ran(row))
+                read = without_copied_calls(
+                    [
+                        *readable,
+                        *(_flagged(done, inside is not None) for done in batch_in),
+                        _flagged(shaped, inside is not None),
+                    ]
+                )[-1]
+                batch_in.append(_with_offer(shaped, read, offered))
             if not batch_in:
                 return []
             as_read = [_flagged(row, inside is not None) for row in _indexed(batch_in, positions)]

@@ -309,8 +309,12 @@ class Session:
 
     def _served_by(self, source: OfferSource) -> Session:
         """Internal: the runtime serving this session, asked for its offer by
-        a write that parks a step (G-493)."""
-        self._offer_source = source
+        a write that parks a step (G-493). The first one bound stays: the
+        runtime the harness was given binds it as the session is handed
+        out, and a runtime that later sends on the session never replaces
+        it. With none registered, the first runtime to serve it answers."""
+        if self._offer_source is None:
+            self._offer_source = source
         return self
 
     def find_thread(self) -> Thread | None:

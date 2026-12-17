@@ -30,6 +30,7 @@ from prism_harness.events import (
 )
 from prism_harness.failures import class_label, failure_of, harness_code
 from prism_harness.modes import AgentMode, ModeRegistry
+from prism_harness.plain import stored_form
 from prism_harness.plans import budget as plan_budget
 from prism_harness.plans.refusal import PlanRefused
 from prism_harness.plans.service import Plans
@@ -56,6 +57,7 @@ from prism_harness.thread_rows import (
     START_DENIED,
     SUPERSEDED,
     SUPERSEDED_RESULT,
+    UNUSABLE_ARGUMENTS_RECORD,
     ToolCallInput,
     ambiguous_calls,
     answering_step,
@@ -685,8 +687,15 @@ class AgentRuntime:
         # ``run_live``, and every row this turn writes as its own is fenced by
         # it (G-414).
         # The session this runtime serves asks it which tools a step it parks
-        # is supplied (G-387 round 18, G-493).
+        # is supplied (G-387 round 18, G-493), unless the harness registered
+        # a runtime for it: that one stays (Session._served_by).
         session._served_by(self)
+        # The caller's tool names, copied once to plain data: every check
+        # uses only the copy (round 18).
+        if tool_names is not None:
+            tool_names = stored_form(list(tool_names))
+        if isinstance(prompt, str):
+            prompt = stored_form(prompt)
         with outside_any_start(), session.run_lease(self.lock_ttl(session), prompt != ""):
             return self._run_turn(session, prompt, tool_names, context, additional_content, schema)
 
@@ -1650,7 +1659,9 @@ class AgentRuntime:
                 object.__setattr__(
                     request, "_max_output_tokens", run.budget.max_output_tokens_per_call
                 )
-            response = self._client(request)
+            # The client's calls, copied once to plain data: every check, the
+            # run and the write use only the copy (round 18).
+            response = _plain_response(self._client(request))
 
             run.ledger.record_steps(1)
             run.ledger.record_cost(response.cost_usd, run.agent)
@@ -2661,6 +2672,43 @@ def _at_position(
 #: text): it could never have run, and it never will.
 NOT_OFFERED_RESULT = "Tool call was not run because its tool is not offered"
 
+
+def _plain_response(response: LlmResponse) -> LlmResponse:
+    """``response`` with each tool call copied once to plain data, as a store
+    keeps it: arguments no store can hold are the unusable marker (the call
+    asks nobody and runs nothing)."""
+    if not response.tool_calls:
+        return response
+    calls: list[LlmToolCall] = []
+    for call in response.tool_calls:
+        try:
+            arguments = stored_form(call.arguments)
+        except (TypeError, ValueError):
+            arguments = UNUSABLE_ARGUMENTS_RECORD
+        try:
+            summary = stored_form(call.reasoning_summary)
+        except (TypeError, ValueError):
+            summary = None
+        calls.append(
+            replace(
+                call,
+                id=_plain_text(call.id),
+                name=_plain_text(call.name),
+                arguments=arguments,
+                result_id=_plain_text(call.result_id),
+                reasoning_id=_plain_text(call.reasoning_id),
+                reasoning_summary=summary,
+            )
+        )
+    return replace(response, tool_calls=calls)
+
+
+def _plain_text(value: Any) -> Any:
+    """A string read once as a plain ``str``; any other value as given (the
+    readers already refuse what is not a string)."""
+    return stored_form(value) if isinstance(value, str) else value
+
+
 #: Whether a paused call (its tool's name, its id, its approval id) is NOT
 #: OFFERED: its tool unsupplied when its step parked, or now (G-472 E2, G-493).
 Unsupplied = Callable[[str, "str | None", "str | None"], bool]
@@ -2858,6 +2906,10 @@ def record_approval(
 ) -> None:
     """Answer a pending approval, durably.
 
+    ``approved`` must be a ``bool`` and ``reason`` a string or None: each is
+    copied once to plain data here, and every check and the write use only
+    that copy (any other value raises ``TypeError``, with nothing written).
+
     The decision is RECORDED IN THE THREAD, not held anywhere else. Who may
     approve is the APPLICATION's decision, not this package's: the session is
     already scoped to a participant, so nobody can answer another participant's
@@ -2879,11 +2931,15 @@ def record_approval(
     never issued, or one already answered, raises ``approval_not_pending``
     before anything is written.
     """
+    if type(approved) is not bool:
+        raise TypeError("approved must be a bool")
+    if reason is not None and not isinstance(reason, str):
+        raise TypeError("reason must be a string or None")
     _record_decision(
         session,
-        approval_id,
+        stored_form(approval_id) if isinstance(approval_id, str) else approval_id,
         approved,
-        reason,
+        None if reason is None else stored_form(reason),
         _RESOLUTION_LOCK_SECONDS,
         _RESOLUTION_WAIT_SECONDS,
     )

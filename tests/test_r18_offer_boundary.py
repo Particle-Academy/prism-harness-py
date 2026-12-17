@@ -185,7 +185,7 @@ def test_the_offer_is_read_under_the_writes_lock() -> None:
             tools._tools.pop("x", None)
         return real_lock(key, callback, *args, **kwargs)
 
-    store.with_lock = with_lock  # type: ignore[method-assign]
+    store.with_lock = with_lock
     session.thread().record(
         [
             {
@@ -198,7 +198,7 @@ def test_the_offer_is_read_under_the_writes_lock() -> None:
             }
         ]
     )
-    store.with_lock = real_lock  # type: ignore[method-assign]
+    store.with_lock = real_lock
     assert withdrawn
     assert _records(_session(harness))[-1] == [{"tool_call_id": "c1", "approval_id": "a1"}]
 

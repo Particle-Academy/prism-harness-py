@@ -585,11 +585,22 @@ calls no source supplies. It keys them by call id and approval id, and
 replaces any value the writer passed.
 
 **To do that it needs the runtime.** Register it on the harness with
-`PrismHarness(runtime=runtime)`. A session the runtime has served also has it.
+`PrismHarness(runtime=runtime)`. The registered runtime is the one asked, for
+every session the harness hands out, whichever runtime later sends on the
+session. With none registered, the first runtime that serves the session is
+asked. The offer is read under the same lock as the write that stores it, and
+only the calls of the step as every reader takes it are recorded: an exact
+copy of an earlier call is not one of them.
 
 A step that asks for approval and is recorded with neither is refused with
 `HarnessError` coded `offer_probe_required`, and nothing is written. A step
 stored before this rule existed is judged by what is supplied at the resume.
+
+Rows passed to `thread().record`, and the decision passed to
+`record_approval` (`approved` a `bool`, `reason` a string or None), are
+copied once to plain JSON data where they enter; every check and the write
+use only that copy. A value that is not JSON data raises `TypeError`, and
+nothing is written.
 In what the model is sent, every call of a step that is no longer waiting on
 a person has a result: the one recorded, or (none recorded) "Tool call was
 interrupted, it may have run", so no provider request carries a tool call
