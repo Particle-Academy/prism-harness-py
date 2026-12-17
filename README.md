@@ -546,8 +546,9 @@ never ran, and is answered "Not run: the call could not be started.". A call
 with neither a started row nor an outcome (a worker that died before writing
 either, or a step a 0.5.x worker wrote, which recorded no started row for a
 call that needed nobody) reads "Tool call was interrupted, it may have run",
-never "not run". The one exception is a call to a tool the mode does not offer
-(not registered, or not the mode's), which could never have run: a resume
+never "not run". The one exception is a call to a tool the mode lists (by
+name or under "*") that no source supplies or the authorizer refuses, which
+could never have run: a resume
 answers it "Tool call was not run because its tool is not offered", and it
 never runs, whatever a person decides about it.
 In what the model is sent, every call of a step that is no longer waiting on

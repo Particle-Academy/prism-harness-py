@@ -69,7 +69,8 @@
   the response's `tool_calls` or the run record's.
 - Two resumes of one session at once: the second is refused `run_live`
   instead of waiting for the first.
-- An open call of a resumed step to a tool the mode does not offer is
+- An open call of a resumed step to a tool the mode lists (by name or under
+  "*") that no source supplies, or the authorizer refuses, is
   answered "Tool call was not run because its tool is not offered"; it never
   runs.
 - The run lease's check and each write it fences are one step: no worker can
