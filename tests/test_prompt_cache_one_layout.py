@@ -54,7 +54,9 @@ class Lookup:
 
 
 class Rig:
-    def __init__(self, reply: Callable[[int], LlmResponse]) -> None:
+    def __init__(
+        self, reply: Callable[[int], LlmResponse], provider_options: dict[str, Any] | None = None
+    ) -> None:
         self.requests: list[LlmRequest] = []
         self._reply = reply
         modes = ModeRegistry(
@@ -65,6 +67,7 @@ class Rig:
                         "system_prompt": "You are the support persona.",
                         "tools": ["lookup"],
                         "max_steps": 6,
+                        "provider_options": provider_options or {},
                     }
                 },
             }
@@ -102,22 +105,44 @@ def counting(monkeypatch: pytest.MonkeyPatch, fail: Exception | None = None) -> 
     return calls
 
 
+SHAPES = ["send", "structured"]
+SCHEMA: dict[str, Any] = {
+    "name": "answer",
+    "type": "object",
+    "properties": {"ok": {"type": "boolean"}},
+    "required": ["ok"],
+}
+
+
+def run(shape: str, rig: Rig, session: Session) -> None:
+    """One turn through the entry point a host uses for that shape (this port has no streaming entry)."""
+    if shape == "send":
+        rig.runtime.send(session, "Hello")
+    else:
+        rig.runtime.send_structured(session, "Hello", SCHEMA)
+
+
+def final_for(shape: str) -> LlmResponse:
+    if shape == "structured":
+        return LlmResponse(text='{"ok":true}', finish_reason="stop", structured={"ok": True})
+    return LlmResponse(text="Done.", finish_reason="stop")
+
+
+def calling(call: int) -> LlmResponse:
+    return LlmResponse(
+        text="",
+        finish_reason="tool_calls",
+        tool_calls=[LlmToolCall(id=f"c{call}", name="lookup", arguments={})],
+    )
+
+
+@pytest.mark.parametrize("shape", SHAPES)
 def test_builds_the_layout_once_for_a_run_of_three_model_calls_and_hands_each_call_one_copy(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, shape: str
 ) -> None:
     calls = counting(monkeypatch)
-
-    def reply(call: int) -> LlmResponse:
-        if call < 3:
-            return LlmResponse(
-                text="",
-                finish_reason="tool_calls",
-                tool_calls=[LlmToolCall(id=f"c{call}", name="lookup", arguments={})],
-            )
-        return LlmResponse(text="Done.", finish_reason="stop")
-
-    rig = Rig(reply)
-    rig.runtime.send(rig.session(), "Hello")
+    rig = Rig(lambda call: calling(call) if call < 3 else final_for(shape))
+    run(shape, rig, rig.session())
 
     assert len(rig.requests) == 3
     assert len(calls) == 1
@@ -126,18 +151,40 @@ def test_builds_the_layout_once_for_a_run_of_three_model_calls_and_hands_each_ca
     assert len({id(request.layout) for request in rig.requests}) == 3
 
 
+@pytest.mark.parametrize("shape", SHAPES)
 def test_a_layout_that_throws_while_being_built_sends_nothing_records_nothing_and_the_error_surfaces(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, shape: str
 ) -> None:
     failure = RuntimeError("layout could not be built")
     calls = counting(monkeypatch, failure)
-    rig = Rig(lambda _call: LlmResponse(text="Should never be asked.", finish_reason="stop"))
+    rig = Rig(lambda _call: final_for(shape))
     session = rig.session()
 
     with pytest.raises(RuntimeError) as raised:
-        rig.runtime.send(session, "Hello")
+        run(shape, rig, session)
 
     assert raised.value is failure
     assert len(calls) == 1
     assert rig.requests == []
     assert [m for m in session.thread().messages() if m.message.get("type") == "assistant"] == []
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_the_host_mark_count_comes_from_the_request_options_themselves_with_no_second_layout(
+    monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    # tool_result_cache_type and a top-level cache_control: the two marks the
+    # reader can see, both counted; the harness gives up its own moving mark.
+    calls = counting(monkeypatch)
+    rig = Rig(
+        lambda call: calling(call) if call == 1 else final_for(shape),
+        {"tool_result_cache_type": "ephemeral", "cache_control": {"type": "ephemeral"}},
+    )
+    run(shape, rig, rig.session())
+
+    assert len(calls) == 1
+    assert len(rig.requests) == 2
+    for request in rig.requests:
+        assert request.layout is not None
+        assert request.layout["conversationMark"] is False
+        assert request.layout["dropped"] == [{"mark": "conversation", "reason": "host_automatic"}]
