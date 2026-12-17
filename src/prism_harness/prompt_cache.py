@@ -399,7 +399,9 @@ def without_replayed_cache_marks(message: dict[str, Any]) -> dict[str, Any]:
     written and whenever one is read, so rows stored earlier are cleaned too.
 
     Only marks are removed: a block's own ``cache_control``, and that of each
-    block inside a provider-tool result's ``content``. Nothing inside a
+    block in its ``content`` list (a result's blocks: a provider-tool result,
+    a ``tool_result``, any entry of ``provider_tool_results``, whatever its
+    type is called; the position decides, not the type). Nothing inside a
     block's other fields is touched: a tool call's ``input`` is what the model
     sent and what ran, and an argument named ``cache_control`` there is kept
     byte for byte, as is every other field (a thinking ``signature``
@@ -419,9 +421,9 @@ def without_replayed_cache_marks(message: dict[str, Any]) -> dict[str, Any]:
 
 
 def _is_tool_result_block(block: dict[str, Any]) -> bool:
-    """A provider-tool result block: its ``content`` holds blocks of their own."""
-    kind = block.get("type")
-    return isinstance(kind, str) and kind.endswith("_tool_result")
+    """A block whose ``content`` is a list of blocks: a result of any type. A
+    tool call keeps its arguments in ``input``, which is never read here."""
+    return isinstance(block.get("content"), list)
 
 
 def _marked_block(value: Any) -> bool:
