@@ -484,13 +484,15 @@ core can only see, and therefore report, a mark in tool output it was given
 as a value. A client that passes the string through sends the mark as
 plain text, and core reports nothing for it. The event carries
 `session_key`, `run_id`, `provider`, `model`, `step` (the request within the
-call: 0 for the first), `marks` and, for a named agent, `harness_agent`. `marks`
-are core's marks as core reports them: `{origin, reason, type, id, step}` for a
-mark in tool output, or `{origin, location, reason, step}` for a breakpoint. It
-holds codes only, never the tool output itself: any other key a client passes
-on is left out, and so is a mark that is not core's shape (each text a `str`,
-`step` a whole number of zero or more). A report with no mark of core's shape
-sends no event, and `step` is the first mark passed on. A listener that raises
+call: 0 for the first; the lowest step among its marks), `marks` and, for a
+named agent, `harness_agent`. `marks` are core's marks as core reports them:
+`{origin, reason, type, id, step}` for a mark in tool output, or
+`{origin, location, reason, step}` for a breakpoint. It holds codes only, never
+the tool output itself: any other key a client passes on is left out, and so is
+a mark that is not core's shape (`step` a whole number of zero or more). A code
+is letters, digits and `_ . : -`, 1 to 128 of them. A `type`, `id` or
+`location` that is not one is None, and a mark whose `origin` or `reason` is
+not one is dropped. A report with no mark of core's shape sends no event. A listener that raises
 is warned about like any other, and the request is still sent, with warnings
 turned into errors too. The hook reports nothing once the model call has
 returned.

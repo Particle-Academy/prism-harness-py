@@ -217,7 +217,12 @@ class ProviderCacheMarksDropped:
     tool result (``type`` is the result block's type, ``id`` its tool call id),
     or ``{origin: derived|automatic, location, reason, step}`` for a breakpoint
     the budget dropped. ``step`` is the request the marks were dropped from
-    within the provider call: 0 for its first request.
+    within the provider call: 0 for its first request; the event's ``step`` is
+    the lowest of its marks'.
+
+    CODES ONLY: a code is letters, digits and ``_ . : -``, 1 to 128 of them.
+    A ``type``, ``id`` or ``location`` that is not one is None, and a mark
+    whose ``origin`` or ``reason`` is not one is left out.
 
     OBSERVATION ONLY: a listener that raises is warned about like any other,
     and the request is still sent.

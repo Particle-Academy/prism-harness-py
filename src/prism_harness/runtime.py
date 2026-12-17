@@ -6,6 +6,7 @@ import functools
 import json
 import logging
 import math
+import re
 import uuid
 import warnings
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -278,6 +279,16 @@ _TURN_RUN: ContextVar[tuple[str, RunContext, str] | None] = ContextVar(
 )
 
 
+#: A code: letters, digits and ``_ . : -``, 1 to 128 of them, as a block type
+#: or a tool call id is. The same pattern in every language.
+_DROP_CODE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+
+def _drop_code(value: object) -> str | None:
+    """``value`` when it is a ``str`` that is a code, otherwise None."""
+    return value if type(value) is str and _DROP_CODE.fullmatch(value) else None
+
+
 def _core_mark(mark: object) -> dict[str, Any] | None:
     """One mark core reported dropping, as the event carries it, or None when
     it is not core's shape.
@@ -285,10 +296,15 @@ def _core_mark(mark: object) -> dict[str, Any] | None:
     Core's keys only, in core's order for the kind: ``{origin, reason, type,
     id, step}`` for a mark from tool output, ``{origin, location, reason,
     step}`` for a breakpoint. So nothing else a client passes on, tool output
-    included, reaches a listener. Each text is a ``str`` and ``step`` an
-    ``int`` of zero or more, exactly (a subclass, a bool included, is not
-    core's); a missing ``step`` is 0, as core delivers it. Never raises: it
-    runs inside core's send, where a raise would stop the request.
+    included, reaches a listener.
+
+    Codes only, as the reference does (:func:`_drop_code`): ``type``, ``id``
+    and ``location`` come from a replayed row, so each is kept only when it is
+    a code and is None otherwise; a mark whose ``origin`` or ``reason`` is not
+    a code is left out. ``step`` is an ``int`` of zero or more, exactly (a
+    subclass, a bool included, is not core's); a missing ``step`` is 0, as
+    core delivers it. Never raises: it runs inside core's send, where a raise
+    would stop the request.
     """
     try:
         to_dict = getattr(mark, "to_dict", None)
@@ -298,21 +314,15 @@ def _core_mark(mark: object) -> dict[str, Any] | None:
         if not isinstance(given, Mapping):
             return None
         step = given.get("step", 0)
-        origin = given.get("origin")
-        reason = given.get("reason")
-        if type(step) is not int or step < 0 or type(origin) is not str:
-            return None
-        if type(reason) is not str:
+        origin = _drop_code(given.get("origin"))
+        reason = _drop_code(given.get("reason"))
+        if type(step) is not int or step < 0 or origin is None or reason is None:
             return None
         if origin == "tool_output":
-            kind = given.get("type")
-            call = given.get("id")
-            if type(kind) is not str or type(call) is not str:
-                return None
+            kind = _drop_code(given.get("type"))
+            call = _drop_code(given.get("id"))
             return {"origin": origin, "reason": reason, "type": kind, "id": call, "step": step}
-        location = given.get("location")
-        if type(location) is not str:
-            return None
+        location = _drop_code(given.get("location"))
         return {"origin": origin, "location": location, "reason": reason, "step": step}
     except Exception:  # noqa: BLE001 - a value whose reads raise is not core's mark
         return None
@@ -2581,7 +2591,7 @@ class AgentRuntime:
 
         Core's report, once per report: each mark of core's shape
         (:func:`_core_mark`), the rest left out, and nothing when none is left.
-        The event's ``step`` is the first mark passed on. Core calls this
+        The event's ``step`` is the lowest step among the marks passed on. Core calls this
         before the request is sent and a hook that raises would stop the send,
         so nothing here raises: a failure is warned about by class name only,
         and a listener's by :meth:`HarnessEvents.emit`. Once closed, after the
@@ -2605,7 +2615,7 @@ class AgentRuntime:
                         session_key=session_key,
                         provider=provider,
                         model=model,
-                        step=marks[0]["step"],
+                        step=min(mark["step"] for mark in marks),
                         marks=marks,
                         harness_agent=agent,
                     )
