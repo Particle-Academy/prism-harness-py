@@ -287,18 +287,24 @@ def _tampered(entries: Any) -> _World:
         "not-a-list",
     ],
 )
-def test_a_record_entry_that_does_not_resolve_fails_closed_for_the_whole_step(
+def test_a_record_entry_that_does_not_resolve_refuses_the_resume(
     entries: Any,
 ) -> None:
     """As the reference reads the record: an entry must name a call of the
     step as read and, when its approval is not null, an approval asked for
-    that call. One that does not makes every call of the step not offered."""
+    that call. A record with one that does not cannot judge the step, so the
+    resume is refused ``offer_probe_required``, nothing written, nothing
+    run."""
     world = _tampered(entries)
+    thread = world.session().thread()
+    before = thread._store.get(thread._key)
 
-    world.runtime.send(world.session(), "")
+    with pytest.raises(HarnessError) as error:
+        world.runtime.send(world.session(), "")
 
+    assert str(getattr(error.value.code, "value", error.value.code)) == "offer_probe_required"
     assert world.counts == {}
-    assert world.outcomes() == {"c1": [NOT_OFFERED], "c2": [NOT_OFFERED]}
+    assert thread._store.get(thread._key)["messages"] == before["messages"]
 
 
 def test_a_resolving_entry_names_its_call_only() -> None:

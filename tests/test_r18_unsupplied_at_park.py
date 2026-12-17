@@ -194,24 +194,38 @@ def _without_offer(world: _World) -> None:
     store.put(key, document)
 
 
-def test_a_step_with_no_stored_offer_keeps_its_rule_when_the_tool_is_supplied() -> None:
+@pytest.mark.parametrize("supplied", [("echo", "lookup"), ("echo",)], ids=["supplied", "not"])
+def test_a_step_with_no_stored_offer_and_no_names_refuses_the_resume(
+    supplied: tuple[str, ...],
+) -> None:
+    """Neither a record nor recorded names: the step cannot be judged by what
+    it recorded at the park, and the resuming runtime's offer never grants,
+    so the resume is refused, whatever that runtime supplies."""
     world = _World()
     approval = world.park("echo")
     _without_offer(world)
+    record_approval(world.session(), approval, True)
+
+    with pytest.raises(HarnessError) as error:
+        world.runtime(*supplied).send(world.session(), "")
+
+    assert str(getattr(error.value.code, "value", error.value.code)) == "offer_probe_required"
+    assert world.counts == {}
+
+
+def test_a_step_with_no_record_but_its_names_resumes_within_them() -> None:
+    world = _World()
+    approval = world.park("echo")
+    session = world.session()
+    store = session.thread()._store
+    key = session.thread()._key
+    document = store.get(key)
+    for entry in document["messages"]:
+        entry["message"].pop("harness_unsupplied", None)
+    store.put(key, document)
     record_approval(world.session(), approval, True)
 
     world.runtime("echo", "lookup").send(world.session(), "")
-
-    assert world.counts == {"lookup": 1}
-
-
-def test_a_step_with_no_stored_offer_fails_closed_when_the_tool_is_not_supplied() -> None:
-    world = _World()
-    approval = world.park("echo")
-    _without_offer(world)
-    record_approval(world.session(), approval, True)
-
-    world.runtime("echo").send(world.session(), "")
 
     assert world.counts == {}
     assert world.outcomes() == {"c1": [NOT_OFFERED]}
