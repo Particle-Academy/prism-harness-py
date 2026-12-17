@@ -125,3 +125,38 @@ def test_usable_duplicates_store_what_ran() -> None:
     )
     items = out["additional_content"]["output_items"]
     assert [item["arguments"] for item in items] == ['{"a":1}', '{"a":1}']
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"content_blocks": [{"type": "tool_use", "id": "r1", "input": {"q": "ZQXRAW-1"}}]},
+        {
+            "output_items": [
+                {"type": "function_call", "call_id": "c1", "arguments": '{"q":"ZQXRAW-2"}'}
+            ]
+        },
+        {
+            "tool_calls": [
+                {"type": "function", "id": "r1", "function": {"arguments": '{"q":"ZQXRAW-3"}'}}
+            ]
+        },
+    ],
+    ids=["tool_use-id-is-result-id", "function_call-call_id-is-id", "function-id-is-result-id"],
+)
+def test_a_call_item_naming_a_malformed_call_by_a_crossed_identity_is_sealed(
+    content: dict[str, Any],
+) -> None:
+    """Ownership for a usable call is never crossed, but identity beats the
+    type label for a malformed one: a call item whose id or call_id is the
+    malformed call's id or result id, either way round, is sealed."""
+    out = _sealed(MALFORMED, content)
+    assert "ZQXRAW" not in json.dumps(out)
+
+
+def test_a_usable_call_is_never_owned_through_a_crossed_identity() -> None:
+    out = _sealed(
+        [{"id": "c1", "result_id": "r1", "name": "t", "arguments": '{"a": 1}'}],
+        {"content_blocks": [{"type": "tool_use", "id": "r1", "input": {"q": "own"}}]},
+    )
+    assert out["additional_content"]["content_blocks"][0]["input"] == {"q": "own"}
