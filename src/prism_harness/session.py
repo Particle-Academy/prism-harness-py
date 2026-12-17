@@ -1041,7 +1041,7 @@ class Session:
         record = self._run_records().get(run_id)
         return not (isinstance(record, dict) and record.get("ended") == "failed")
 
-    def remember_park_mark(self, run_id: str, mark: str, stamp: str | None = None) -> None:
+    def remember_park_mark(self, run_id: str, mark: str, offer: str | None = None) -> None:
         """Keep the mark run ``run_id`` wrote on the step it parked, in that
         run's durable record. Only for the live running run the slot holds,
         and only into a record that run already has: never creates one.
@@ -1055,10 +1055,12 @@ class Session:
             or not isinstance(self._run_records().get(run_id), dict)
         ):
             return
-        self._update_run_record(run_id, {"park_mark": mark, "park_stamp": stamp})
+        self._update_run_record(
+            run_id, {"park_mark": mark, **({"park_offer": offer} if offer is not None else {})}
+        )
 
     def park_record(self, asked_run_id: str) -> tuple[str | None, str | None] | None:
-        """The park mark and stamp run ``asked_run_id``'s record keeps, or None
+        """The park mark and offer digest run ``asked_run_id``'s record keeps, or None
         with no record.
 
         Internal: read by the runtime before an approved call runs."""
@@ -1066,10 +1068,10 @@ class Session:
         if not isinstance(entry, dict):
             return None
         mark = entry.get("park_mark")
-        stamp = entry.get("park_stamp")
+        offer = entry.get("park_offer")
         return (
             mark if isinstance(mark, str) else None,
-            stamp if isinstance(stamp, str) else None,
+            offer if isinstance(offer, str) else None,
         )
 
     def _run_trees_key(self) -> str:
@@ -1105,7 +1107,7 @@ class Session:
             seq = last + 1 if type(last) is int else 1
             # MERGED into a record the run id already has: a run that reuses a
             # known id never drops a mark kept on it (``ended``, ``resolves``,
-            # ``resolved_by``, ``continues``, ``park_mark``, ``park_stamp``);
+            # ``resolved_by``, ``continues``, ``park_mark``, ``park_offer``);
             # a new ``continues`` replaces one.
             known = runs.get(run_id)
             marks = (

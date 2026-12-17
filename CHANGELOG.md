@@ -21,7 +21,8 @@
 - A later call of a refused child step that the person denied keeps the
   person's denial and its one `person` event.
 - The runtime's own park writes a random mark (`harness_park_mark`) into the
-  step row and into the parking run's durable record. A step carrying a mark
+  step row and into the parking run's durable record, with a digest of the
+  offer the park stored (`park_offer`). A step carrying a mark
   resumes only when the asking run's record carries the same mark; otherwise
   its approved calls are answered "Not run: the run this call was approved in
   cannot be accounted for.". A host-written step carries no mark, and a mark a

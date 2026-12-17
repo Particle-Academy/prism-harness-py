@@ -69,6 +69,7 @@ from prism_harness.thread_rows import (
     first_decisions,
     last_tool_step,
     new_results,
+    offer_digest,
     owned_rows,
     paired_requests,
     paused_approval_row,
@@ -1674,7 +1675,7 @@ class AgentRuntime:
             # read back from the stored row.
             park_mark = written[-1].message.get(PARK_MARK_KEY) if written else None
             if isinstance(park_mark, str):
-                session.remember_park_mark(run_id, park_mark)
+                session.remember_park_mark(run_id, park_mark, offer_digest(written[-1].message))
             # Where this step sits: its own result row names it (G-387 round
             # 15), so the result answers it wherever another writer's row
             # lands before it.
