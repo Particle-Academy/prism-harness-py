@@ -84,6 +84,33 @@ def _content(shape: str) -> dict[str, Any]:
             ],
             "meta": dict(UNRELATED),
         }
+    if shape == "responses_nested":
+        # A Responses item carrying ``function: {name, arguments}``.
+        return {
+            "output_items": [
+                {
+                    "type": "function_call",
+                    "id": f"fc_{n}",
+                    "call_id": f"call-{n}",
+                    "function": {"name": name, "arguments": arguments},
+                }
+                for n, name, arguments in (
+                    (1, "lookup", RAW),
+                    (2, "lookup", ACCEPTED_RAW),
+                    (3, "ping", "{}"),
+                )
+            ]
+            + [
+                {
+                    "type": "custom_tool_call",
+                    "id": "ct_1",
+                    "call_id": "custom-1",
+                    "name": "note",
+                    "input": FREE_TEXT,
+                },
+            ],
+            "meta": dict(UNRELATED),
+        }
     if shape == "anthropic":
         # The block id differs from the call id (it is the call's result id).
         return {
@@ -141,8 +168,8 @@ def _run(shape: str) -> tuple[Any, list[LlmRequest], list[str]]:
             text="",
             finish_reason="tool_calls",
             tool_calls=[
-                LlmToolCall("call-1", "lookup", RAW, _result_id(shape, 1)),  # type: ignore[arg-type]
-                LlmToolCall("call-2", "lookup", ACCEPTED_RAW, _result_id(shape, 2)),  # type: ignore[arg-type]
+                LlmToolCall("call-1", "lookup", RAW, _result_id(shape, 1)),
+                LlmToolCall("call-2", "lookup", ACCEPTED_RAW, _result_id(shape, 2)),
                 LlmToolCall("call-3", "ping", {}, _result_id(shape, 3)),
             ],
             additional_content=_content(shape),
@@ -220,7 +247,11 @@ def _step(session: Any) -> dict[str, Any]:
 
 
 def _items(content: dict[str, Any], shape: str) -> list[dict[str, Any]]:
-    key = {"responses": "output_items", "anthropic": "content_blocks"}.get(shape, "tool_calls")
+    key = {
+        "responses": "output_items",
+        "responses_nested": "output_items",
+        "anthropic": "content_blocks",
+    }.get(shape, "tool_calls")
     return [item for item in content[key] if isinstance(item, dict)]
 
 
@@ -228,7 +259,7 @@ def _sent_step(request: LlmRequest) -> dict[str, Any]:
     return next(m for m in request.messages if m.get("tool_calls"))
 
 
-SHAPES = ["responses", "anthropic", "chat"]
+SHAPES = ["responses", "responses_nested", "anthropic", "chat"]
 
 
 @pytest.mark.parametrize("shape", SHAPES)
@@ -257,12 +288,12 @@ def test_each_call_item_is_sealed_to_what_ran(shape: str) -> None:
             assert items[2]["input"] == {}
         elif shape == "responses":
             assert items[0]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
-            assert json.loads(items[1]["arguments"]) == {"city": "SECRET-OK-TEXT"}
-            assert items[2]["arguments"] == "{}"
+            assert items[1]["arguments"] == {"city": "SECRET-OK-TEXT"}
+            assert items[2]["arguments"] == {}
         else:
             assert items[0]["function"]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
-            assert json.loads(items[1]["function"]["arguments"]) == {"city": "SECRET-OK-TEXT"}
-            assert items[2]["function"]["arguments"] == "{}"
+            assert items[1]["function"]["arguments"] == {"city": "SECRET-OK-TEXT"}
+            assert items[2]["function"]["arguments"] == {}
 
 
 @pytest.mark.parametrize("shape", SHAPES)
@@ -286,7 +317,7 @@ def test_an_unrelated_empty_object_and_free_text_input_round_trip_unchanged(shap
         _sent_step(sent[1])["additional_content"],
     ):
         assert content["meta"] == UNRELATED
-        if shape == "responses":
+        if shape in ("responses", "responses_nested"):
             assert content["output_items"][3] == expected["output_items"][3]
         elif shape == "anthropic":
             assert content["content_blocks"][3] == expected["content_blocks"][3]
