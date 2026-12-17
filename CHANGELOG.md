@@ -48,12 +48,24 @@
   yet acted on, is settled at once: its approvals read `cancelled`
   (`session.approval_status()`), deciding one raises `approval_not_pending`,
   and an empty-prompt resume raises `run_cancelled` with no provider call.
+- An empty-prompt resume of any cancelled run (parked, stopped while running,
+  or in a tree cancelled later) is refused before it begins: no run, no row,
+  no event. `session.run()` reads `failure: "cancelled"` wherever it reads
+  `status: "cancelled"`. A turn refused for continuing a cancelled run tree
+  ends `cancelled` with `run.cancelled` and no `run.started`.
 - Cancelling a run marks the run tree it began in: every run of that tree
   (children, a subagent child parked on an approval, a root parked on its own
   approval) stops, and no later turn continues it. A plan whose step turn was
   cancelled, or whose step is held on approvals of a cancelled run, blocks
   with `run_cancelled`.
 - `HarnessError` code `run_cancelled`.
+- Upgrading: drain every process on an earlier prism-harness-py release before
+  relying on cancel. Until every older harness process is drained, cancel does
+  not stop runs on those processes: their tools keep running to the run's own
+  end. An earlier build does not read the cancel flag, so during a mixed deploy
+  its run continues to its own end and announces it after the cancel. `session.run()` keeps reading `cancelled` for that run, because the
+  cancel was recorded first; listeners should treat the first terminal event
+  for a run id as final.
 
 ### Changed
 

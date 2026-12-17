@@ -987,15 +987,19 @@ class Session:
         return None if run is None else self._with_cancel(run)
 
     def _with_cancel(self, run: dict[str, Any]) -> dict[str, Any]:
+        # A cancelled run says why it ended wherever it reads cancelled (R5):
+        # failure ``cancelled``, as for a run a cancel stopped while running.
         status, run_id = run.get("status"), run.get("id")
-        if status == "cancelled" or not isinstance(run_id, str):
+        if status == "cancelled":
+            return run if run.get("failure") == "cancelled" else {**run, "failure": "cancelled"}
+        if not isinstance(run_id, str):
             return run
         if status != "running" and self.cancel_requested_for(run_id):
-            return {**run, "status": "cancelled"}
+            return {**run, "status": "cancelled", "failure": "cancelled"}
         # A run parked on a person stays ``running`` in its slot in this port:
         # one parked in a tree a person cancelled reads cancelled too.
         if status == "running" and self.cancel_requested_for(run_id) and self._parked_on(run_id):
-            return {**run, "status": "cancelled"}
+            return {**run, "status": "cancelled", "failure": "cancelled"}
         return run
 
     def _current_run(self) -> dict[str, Any] | None:
@@ -1577,15 +1581,23 @@ class Session:
         return _tree_cancelled(self._durable, tree)
 
     def resumes_cancelled_run(self, prompt: str) -> bool:
-        """Whether an empty-prompt turn would continue a run parked on
-        approvals that a person cancelled (G-285). Such a turn is refused: a
-        cancelled run never resumes. Internal."""
+        """Whether an empty-prompt turn would continue a cancelled run
+        (G-285): one parked on approvals of a cancelled run, or a current run
+        a person cancelled, while it ran or by cancelling its run tree later.
+        Such a turn is refused before anything begins: a cancelled run never
+        resumes, and a new message is a new turn. Internal."""
         if prompt != "":
             return False
         rows, entries = self._read_thread().snapshot()
         at = requested_step(rows)
         run_id = entries[at].run_id if at is not None else None
-        return bool(run_id) and self.cancel_requested_for(str(run_id))
+        if run_id and self.cancel_requested_for(str(run_id)):
+            return True
+        # ONE rule for every cancelled run (R1'): an empty prompt continues
+        # the current run, and a run a person cancelled is never continued.
+        current = self._current_run()
+        current_id = current.get("id") if current is not None else None
+        return isinstance(current_id, str) and self.cancel_requested_for(current_id)
 
     def _parked_on(self, run_id: str) -> bool:
         """Whether the thread's paused step was asked by this run and is still

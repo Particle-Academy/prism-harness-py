@@ -288,6 +288,10 @@ class World:
         run = self.web_session(name, scope).run()
         return None if run is None else run.get("status")
 
+    def failure(self, name: str = "ada", scope: str = "chat") -> object:
+        run = self.web_session(name, scope).run()
+        return None if run is None else run.get("failure")
+
     def tree_cancelled(self, tree: dict[str, str]) -> bool:
         """Read the durable mark straight from the store, as any process would."""
         stored = FileSessionStore(self.directory).get(
@@ -665,6 +669,8 @@ def test_settles_a_run_parked_on_an_approval_as_cancelled_and_it_never_resumes(
     assert getattr(world.events[1], "run_id", None) == run_id
     assert approval_status(world.web_session(), pending.id) == "cancelled"
     assert world.status() == "cancelled"
+    # R5: why it ended, as for a run a cancel stopped while running.
+    assert world.failure() == "cancelled"
     assert world.cancel(run_id) == "not-running"
 
     requests = world.requests
@@ -750,6 +756,45 @@ def test_keeps_the_running_calls_own_result_beside_the_refusal_when_a_cancel_rac
     assert world.web_session().state()["run"]["status"] == "cancelled"
 
 
+def test_keeps_cancelled_when_an_earlier_build_writes_a_terminal_state_after_cancel(
+    worlds: Callable[..., World],
+) -> None:
+    # Mixed deploy (G-285, decision D): an earlier build does not read the
+    # cancel flag, so its process can still end the run its own way after a
+    # cancel. The cancel was recorded first, durably, so every read of this
+    # build keeps it cancelled. A new run with no cancel recorded for it reads
+    # exactly what it wrote: the rule cannot hide a genuine outcome.
+    world = worlds()
+    outcome: list[str] = []
+    world.during["search"] = lambda: outcome.append(world.cancel(world.run_id()))
+    world.calls(("search", {"query": "tigers"}), ("weather", {"city": "Detroit"}))
+    assert world.turn("send") is not None
+    assert outcome == ["ok"]
+    run_id = world.run_id()
+    stored = dict(world.web_session().state()["run"])
+
+    for status in ("failed", "completed"):
+        old = {k: v for k, v in stored.items() if k != "failure"}
+        world.web_session()._write("run", {**old, "status": status})
+        assert world.run_id() == run_id
+        assert world.status() == "cancelled"
+        assert world.failure() == "cancelled"
+        assert world.cancel(run_id) == "not-running"
+
+    world.text("Done")
+    assert world.turn("send", "Next question") is None
+    assert world.run_id() != run_id
+    assert world.status() == "completed"
+    assert world.failure() != "cancelled"
+
+    completed = world.run_id()
+    with pytest.raises(AssertionError, match="no response left"):
+        world.turn("send", "And another")
+    assert world.run_id() != completed
+    assert world.status() == "failed"
+    assert world.failure() != "cancelled"
+
+
 def test_keeps_the_tool_calls_it_guards_identical_in_every_other_respect(
     worlds: Callable[..., World],
 ) -> None:
@@ -798,6 +843,47 @@ def test_an_empty_prompt_after_a_cancelled_run_is_refused_before_it_begins(
     assert world.status() == "completed"
     assert world.names() == ["run.finished"]
     assert world.ran == {"search": 1, "weather": 0}
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_refuses_an_empty_prompt_resume_of_a_run_cancelled_while_running_beginning_nothing(
+    worlds: Callable[..., World], path: str
+) -> None:
+    # R1' (READY section 8): one rule for every cancelled run. An
+    # empty-prompt resume of a run cancelled while it ran is refused before
+    # it begins: no run, no row, no event, no provider call.
+    world = worlds()
+
+    def cancel_it() -> None:
+        world.cancel(world.run_id())
+
+    world.during["search"] = cancel_it
+    world.calls(("search", {"query": "tigers"}), ("weather", {"city": "Detroit"}))
+    first = world.turn("send")
+    assert first is not None and first.code == "run_cancelled"
+    run_id = world.run_id()
+    rows = world.thread_text()
+    requests = world.requests
+    before = world.web_session().state()
+    seen: list[str] = []
+    world.listeners.append(lambda event: seen.append(event.type))
+    world.text("A resumed run must never be asked for.")
+
+    resumed = world.turn(path, "")
+
+    assert resumed is not None and resumed.code == "run_cancelled"
+    assert world.run_id() == run_id
+    assert world.status() == "cancelled"
+    assert world.failure() == "cancelled"
+    assert world.thread_text() == rows
+    assert world.web_session().state() == before
+    assert world.requests == requests
+    assert seen == []
+
+    # A new message is a new turn, and runs.
+    assert world.turn(path, "Something else") is None
+    assert world.status() == "completed"
+    assert "run.started" in seen
 
 
 @pytest.mark.parametrize("host", [False, True])
@@ -853,6 +939,8 @@ def test_records_a_turn_refused_for_continuing_a_cancelled_tree_as_a_cancelled_r
     before = world.run_id(scope=CHILD)
     world.events.clear()
     requests = world.requests
+    seen: list[str] = []
+    world.listeners.append(lambda event: seen.append(event.type))
 
     again = world.turn("send", "Carry on", scope=CHILD)
 
@@ -865,6 +953,9 @@ def test_records_a_turn_refused_for_continuing_a_cancelled_tree_as_a_cancelled_r
     assert world.requests == requests
     assert world.names() == ["run.cancelled"]
     assert getattr(world.events[0], "run_id", None) == run["id"]
+    # hrc-0014: only its end, never a start, as in PHP and TS.
+    assert "run.started" not in seen
+    assert [name for name in seen if name.startswith("run.")] == ["run.cancelled"]
 
 
 # -- run trees ------------------------------------------------------------
@@ -916,8 +1007,18 @@ def test_cancels_a_subagent_child_parked_on_an_approval_when_its_run_tree_is_can
     pending = pending_approval_ids(child.thread().rows())
     assert len(pending) == 1
     assert approval_status(child, pending[0]) == "cancelled"
+    # The child's own run reads cancelled, from another process too, and says
+    # why (R5): the tree's cancel reached a run no process was running.
+    child_run = child.run()
+    assert child_run is not None and isinstance(child_run.get("id"), str)
+    read = world.web_session(scope=CHILD).run()
+    assert read is not None
+    assert read.get("id") == child_run["id"]
+    assert read.get("status") == "cancelled"
+    assert read.get("failure") == "cancelled"
 
     requests = world.requests
+    ran = dict(world.ran)
     world.text("A cancelled child must never be asked for.")
     with pytest.raises(HarnessError) as decided:
         world.worker_runtime.decide(world.worker(scope=CHILD), pending[0], True)
@@ -926,7 +1027,41 @@ def test_cancels_a_subagent_child_parked_on_an_approval_when_its_run_tree_is_can
         resumed = world.turn("send", prompt, scope=CHILD)
         assert resumed is not None and resumed.code == "run_cancelled"
     assert world.requests == requests
+    # No tool of the tree runs again: none at all after the cancel.
+    assert world.ran == ran
     assert world.ran["weather"] == 0
+    assert world.status(scope=CHILD) == "cancelled"
+
+
+# G-502 (open): a run-tree cancel does not yet announce run.cancelled for a
+# member run parked in ANOTHER session that nothing touches afterwards. Its
+# status reads cancelled (above); the event is the gap. Kept here, skipped, so
+# the gap stays visible until G-502 lands and this is unskipped.
+@pytest.mark.skip(
+    reason="G-502: a run-tree cancel does not yet emit run.cancelled for member runs"
+    " in other sessions that nothing touches; their status reads cancelled"
+)
+def test_announces_run_cancelled_once_for_a_child_parked_when_its_run_tree_is_cancelled(
+    worlds: Callable[..., World],
+) -> None:
+    world = worlds(configure=op_runner(True, ["search"]))
+    outcome: list[str] = []
+    world.during["search"] = lambda: outcome.append(world.cancel(world.run_id()))
+    world.calls(("run_op", {"task": "Run the billing Op"}))
+    world.calls(("weather", {"city": "Detroit"}))
+    world.calls(("search", {"query": "billing"}))
+    world.text("Never asked for.")
+    world.turn("send")
+    assert outcome == ["ok"]
+
+    child_run = world.web_session(scope=CHILD).run()
+    assert child_run is not None
+    cancelled = [
+        event
+        for event in world.events
+        if event.type == "run.cancelled" and getattr(event, "run_id", None) == child_run.get("id")
+    ]
+    assert len(cancelled) == 1
 
 
 def test_cancels_a_parked_root_when_a_child_of_its_tree_is_cancelled(
@@ -945,11 +1080,21 @@ def test_cancels_a_parked_root_when_a_child_of_its_tree_is_cancelled(
     world.text("A cancelled root must never be asked for.")
 
     assert approval_status(world.web_session(), root.id) == "cancelled"
+    # R5: the parked root, still ``running`` in its slot, reads cancelled
+    # with its reason.
+    assert world.status() == "cancelled"
+    assert world.failure() == "cancelled"
     with pytest.raises(HarnessError) as decided:
         world.worker_runtime.decide(world.worker(), root.id, True)
     assert decided.value.code == "approval_not_pending"
+    root_run = world.run_id()
+    seen: list[str] = []
+    world.listeners.append(lambda event: seen.append(event.type))
     resumed = world.turn("send", "")
     assert resumed is not None and resumed.code == "run_cancelled"
+    # R1': refused before it begins.
+    assert world.run_id() == root_run
+    assert seen == []
     assert world.requests == requests
     assert world.ran == {"search": 0, "weather": 0}
 
@@ -1030,6 +1175,17 @@ def test_marks_the_run_tree_when_a_grandchild_started_by_a_resumed_child_is_canc
     assert grandchild is not None and grandchild["tree"] == tree
     # The root's run, long completed, is a run of the cancelled tree.
     assert world.status() == "cancelled"
+    assert world.failure() == "cancelled"
+    # R1': an empty-prompt resume of it is refused before it begins.
+    root_run = world.run_id()
+    requests = world.requests
+    seen: list[str] = []
+    world.listeners.append(lambda event: seen.append(event.type))
+    resumed = world.turn("send", "")
+    assert resumed is not None and resumed.code == "run_cancelled"
+    assert world.run_id() == root_run
+    assert seen == []
+    assert world.requests == requests
 
 
 def test_gives_a_grandchild_the_tree_of_its_own_parent_when_a_host_shares_one_context(
