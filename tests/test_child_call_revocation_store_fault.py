@@ -211,3 +211,29 @@ def test_a_person_denial_in_the_failed_step_stays_a_person_denial() -> None:
         for result in m.message.get("tool_results") or []
     ]
     assert next(r for r in results if r.get("tool_name") == "other")["result"] == "not this one"
+
+
+def test_an_approval_recorded_after_a_run_failed_on_its_ungated_batch_still_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only an approval decided INTO the failed run is refused (G-500): a run
+    that fails writing its ungated batch's results consumed no decision, so a
+    gated call approved after it runs, once (TS review-r16 U2)."""
+    from test_concurrent_supersede import Hooked
+    from test_repeated_call_ids import say
+    from test_review_r15_items import _failing_ungated_write
+
+    from prism_harness.thread_rows import pending_approval_ids
+
+    world = Hooked()
+    say(world, ("u1", "lookup", {"n": 5}), ("c1", "echo", {"n": 1}))
+    _failing_ungated_write(monkeypatch)
+    with pytest.raises(OSError):
+        world.runtime.send(world.root(), "Go")
+    for approval in pending_approval_ids(world.fresh().root().thread().rows()):
+        record_approval(world.fresh().root(), approval, True)
+    world.text("Done.")
+    world.fresh().runtime.send(world.root(), "")
+
+    assert world.ran_with.count(("lookup", {"n": 5})) == 1
+    assert world.ran_with.count(("echo", {"n": 1})) == 1
