@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import uuid
+import warnings
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
 from copy import deepcopy
@@ -276,15 +277,44 @@ _TURN_RUN: ContextVar[tuple[str, RunContext, str] | None] = ContextVar(
 )
 
 
-#: The keys of core's dropped-mark shapes, in core's order: a tool-output mark
-#: has ``type`` and ``id``, a dropped breakpoint ``location``. Only these reach
-#: the event: a key a mark adds beyond them is never passed on.
-_CORE_MARK_KEYS = ("origin", "location", "reason", "type", "id", "step")
+def _core_mark(mark: object) -> dict[str, Any] | None:
+    """One mark core reported dropping, as the event carries it, or None when
+    it is not core's shape.
 
-
-def _core_mark(given: Mapping[str, Any]) -> dict[str, Any]:
-    """Core's keys of one dropped mark, those present only."""
-    return {key: given[key] for key in _CORE_MARK_KEYS if key in given}
+    Core's keys only, in core's order for the kind: ``{origin, reason, type,
+    id, step}`` for a mark from tool output, ``{origin, location, reason,
+    step}`` for a breakpoint. So nothing else a client passes on, tool output
+    included, reaches a listener. Each text is a ``str`` and ``step`` an
+    ``int`` of zero or more, exactly (a subclass, a bool included, is not
+    core's); a missing ``step`` is 0, as core delivers it. Never raises: it
+    runs inside core's send, where a raise would stop the request.
+    """
+    try:
+        to_dict = getattr(mark, "to_dict", None)
+        if not callable(to_dict):
+            return None
+        given = to_dict()
+        if not isinstance(given, Mapping):
+            return None
+        step = given.get("step", 0)
+        origin = given.get("origin")
+        reason = given.get("reason")
+        if type(step) is not int or step < 0 or type(origin) is not str:
+            return None
+        if type(reason) is not str:
+            return None
+        if origin == "tool_output":
+            kind = given.get("type")
+            call = given.get("id")
+            if type(kind) is not str or type(call) is not str:
+                return None
+            return {"origin": origin, "reason": reason, "type": kind, "id": call, "step": step}
+        location = given.get("location")
+        if type(location) is not str:
+            return None
+        return {"origin": origin, "location": location, "reason": reason, "step": step}
+    except Exception:  # noqa: BLE001 - a value whose reads raise is not core's mark
+        return None
 
 
 def current_turn_run_id(session_key: str) -> str | None:
@@ -1578,7 +1608,6 @@ class AgentRuntime:
         gates = plan_gates or {}
         text = ""
         finish_reason = "stop"
-        dropped_marks = self._provider_drops(session, run_id, provider, model)
 
         while True:
             # BEFORE the step, never after. Checking afterwards means the step
@@ -1618,6 +1647,9 @@ class AgentRuntime:
                     raise HarnessError.parked_elsewhere()
 
             messages = placed_view(rows)
+            # One hook per request, closed once the model call settles: a
+            # call to it after that reports nothing.
+            dropped_marks, close_drops = self._provider_drops(session, run_id, provider, model)
             request = LlmRequest(
                 system_prompt=mode.system_prompt if system_prompt is None else system_prompt,
                 messages=messages,
@@ -1636,7 +1668,10 @@ class AgentRuntime:
                 object.__setattr__(
                     request, "_max_output_tokens", run.budget.max_output_tokens_per_call
                 )
-            response = self._client(request)
+            try:
+                response = self._client(request)
+            finally:
+                close_drops()
 
             run.ledger.record_steps(1)
             run.ledger.record_cost(response.cost_usd, run.agent)
@@ -2523,33 +2558,55 @@ class AgentRuntime:
 
     def _provider_drops(
         self, session: Session, run_id: str, provider: str, model: str
-    ) -> Callable[[Sequence[Any]], None]:
-        """What core drops from each request of this run, passed on to the host
-        (:class:`ProviderCacheMarksDropped`): core's report, as it gives it,
-        once per report, and nothing for an empty one. Core calls this before
-        the request is sent and a hook that raises would stop the send, so a
-        listener's failure is warned about by :meth:`HarnessEvents.emit` and
-        the request goes on."""
+    ) -> tuple[Callable[[Sequence[Any]], None], Callable[[], None]]:
+        """What core drops from one request of this run, passed on to the host
+        (:class:`ProviderCacheMarksDropped`), and the call that closes it.
+
+        Core's report, once per report: each mark of core's shape
+        (:func:`_core_mark`), the rest left out, and nothing when none is left.
+        The event's ``step`` is the first mark passed on. Core calls this
+        before the request is sent and a hook that raises would stop the send,
+        so nothing here raises: a failure is warned about by class name only,
+        and a listener's by :meth:`HarnessEvents.emit`. Once closed, after the
+        model call settles, it reports nothing."""
         session_key = session.key()
         agent = session.agent
+        live = [True]
 
         def heard(dropped: Sequence[Any]) -> None:
-            marks = [_core_mark(mark.to_dict()) for mark in dropped]
-            if not marks:
+            if not live[0]:
                 return
-            self._emit(
-                ProviderCacheMarksDropped(
-                    run_id=run_id,
-                    session_key=session_key,
-                    provider=provider,
-                    model=model,
-                    step=int(dropped[0].step),
-                    marks=marks,
-                    harness_agent=agent,
+            try:
+                if not isinstance(dropped, (list, tuple)):
+                    return
+                marks = [mark for mark in map(_core_mark, dropped) if mark is not None]
+                if not marks:
+                    return
+                self._emit(
+                    ProviderCacheMarksDropped(
+                        run_id=run_id,
+                        session_key=session_key,
+                        provider=provider,
+                        model=model,
+                        step=marks[0]["step"],
+                        marks=marks,
+                        harness_agent=agent,
+                    )
                 )
-            )
+            except Exception as failure:  # noqa: BLE001 - the request is still sent
+                try:
+                    warnings.warn(
+                        "prism-harness could not report the cache marks core dropped: "
+                        f"{class_label(failure)}.",
+                        stacklevel=2,
+                    )
+                except Exception:  # noqa: BLE001, S110 - warnings as errors; the request goes on
+                    pass
 
-        return heard
+        def close() -> None:
+            live[0] = False
+
+        return heard, close
 
     def _emit(self, event: HarnessEvent) -> None:
         if self._events is not None:

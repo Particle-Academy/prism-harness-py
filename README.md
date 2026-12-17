@@ -473,8 +473,12 @@ call: 0 for the first), `marks` and, for a named agent, `harness_agent`. `marks`
 are core's marks as core reports them: `{origin, reason, type, id, step}` for a
 mark in tool output, or `{origin, location, reason, step}` for a breakpoint. It
 holds codes only, never the tool output itself: any other key a client passes
-on is left out. An empty report sends no event. A listener that raises is
-warned about like any other, and the request is still sent.
+on is left out, and so is a mark that is not core's shape (each text a `str`,
+`step` a whole number of zero or more). A report with no mark of core's shape
+sends no event, and `step` is the first mark passed on. A listener that raises
+is warned about like any other, and the request is still sent, with warnings
+turned into errors too. The hook reports nothing once the model call has
+returned.
 
 **Stable context and sensitive modes.** Context is Volatile unless its source
 explicitly declares it Stable; nothing is Stable by default. Stable text

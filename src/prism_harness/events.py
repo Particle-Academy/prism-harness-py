@@ -270,11 +270,16 @@ class HarnessEvents:
                 failures.append(error)
 
         for failure in failures:
-            warnings.warn(
-                "A prism-harness event listener raised while handling "
-                f"[{event.type}]: {class_label(failure)}",
-                stacklevel=2,
-            )
+            # Warnings turned into errors must not break the run either: the
+            # emit that warns may be inside a request that is about to be sent.
+            try:
+                warnings.warn(
+                    "A prism-harness event listener raised while handling "
+                    f"[{event.type}]: {class_label(failure)}",
+                    stacklevel=2,
+                )
+            except Exception:  # noqa: BLE001, S110 - the warning was the report
+                pass
 
     @staticmethod
     def to_dict(event: HarnessEvent) -> dict[str, Any]:
