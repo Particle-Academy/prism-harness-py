@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import socket
 import tempfile
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -97,6 +98,9 @@ class Rig:
 
     def __init__(self, output: Any) -> None:
         self.sent: list[LlmRequest] = []
+        #: When set, reported as it is on the first request, in place of
+        #: what the tool output holds.
+        self.report: Any = None
         self.events = HarnessEvents()
         self.heard: list[HarnessEvent] = []
         self.events.listen(self.heard.append)
@@ -134,9 +138,12 @@ class Rig:
             if "cache_control" in json.dumps(result.get("result"))
         ]
         hook = request.on_cache_marks_dropped
-        if marks and hook is not None:
-            # Core calls the hook before the request is sent; one that
-            # raises stops the request.
+        # Core calls the hook before the request is sent; one that raises
+        # stops the request.
+        if self.report is not None:
+            if not self.sent and hook is not None:
+                hook(self.report)
+        elif marks and hook is not None:
             hook(marks)
         self.sent.append(request)
         if len(self.sent) == 1:
@@ -213,12 +220,10 @@ def test_passes_on_what_core_drops_once_with_the_run_and_without_the_tool_output
 def test_sends_no_event_when_core_drops_nothing(shape: str) -> None:
     rig = Rig("done")
     session = rig.session(f"dropped-none-{shape}")
+    # An empty report, from a client that passes on whatever it hears.
+    rig.report = []
 
     _run(rig, shape, session, False)
-    hook = rig.sent[-1].on_cache_marks_dropped
-    assert hook is not None
-    # An empty report, from a client that passes on whatever it hears.
-    hook([])
 
     assert len(rig.sent) == 2
     assert rig.dropped() == []
@@ -258,11 +263,9 @@ class OverSharingMark(StandInToolOutputMark):
 def test_passes_on_only_cores_keys_never_an_extra_one() -> None:
     rig = Rig("done")
     session = rig.session("dropped-extra-key")
-    rig.runtime.send(session, "look it up")
-    hook = rig.sent[-1].on_cache_marks_dropped
-    assert hook is not None
+    rig.report = [OverSharingMark("tool_result", "toolu_1")]
 
-    hook([OverSharingMark("tool_result", "toolu_1")])
+    rig.runtime.send(session, "look it up")
 
     events = rig.dropped()
     assert len(events) == 1
@@ -286,3 +289,172 @@ def test_a_request_built_without_the_hook_has_none() -> None:
 
 def test_the_event_type_is_the_one_every_language_uses() -> None:
     assert ProviderCacheMarksDropped().type == "provider.cache_marks_dropped"
+
+
+class GivenMark:
+    """A mark whose ``to_dict()`` returns whatever it was given."""
+
+    def __init__(self, given: Any, step: Any = 0) -> None:
+        self._given = given
+        self.step = step
+
+    def to_dict(self) -> Any:
+        return self._given
+
+
+class RaisingMark:
+    step = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        raise RuntimeError("to_dict failed")
+
+
+def _tool_mark(**changes: Any) -> dict[str, Any]:
+    return {
+        "origin": "tool_output",
+        "reason": "tool_output",
+        "type": "tool_result",
+        "id": "toolu_1",
+        "step": 0,
+        **changes,
+    }
+
+
+NOT_CORES_SHAPE: dict[str, Any] = {
+    "a dict": _tool_mark(),
+    "an object": object(),
+    "a to_dict that raises": RaisingMark(),
+    "to_dict not a mapping": GivenMark(["origin", "tool_output"]),
+    "step -1": GivenMark(_tool_mark(step=-1)),
+    "step a string": GivenMark(_tool_mark(step="1"), "1"),
+    "step a bool": GivenMark(_tool_mark(step=True), True),
+    "step a float": GivenMark(_tool_mark(step=0.0)),
+    "id not a string": GivenMark(_tool_mark(id=5)),
+    "type missing": GivenMark({k: v for k, v in _tool_mark().items() if k != "type"}),
+    "origin not a string": GivenMark(_tool_mark(origin=None)),
+    "reason missing": GivenMark({k: v for k, v in _tool_mark().items() if k != "reason"}),
+    "breakpoint without location": GivenMark(
+        {"origin": "derived", "reason": "breakpoint_limit", "step": 0}
+    ),
+    "breakpoint location not a string": GivenMark(
+        {"origin": "derived", "location": 2, "reason": "breakpoint_limit", "step": 0}
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", ["send", "structured"])
+@pytest.mark.parametrize("mark", NOT_CORES_SHAPE.values(), ids=list(NOT_CORES_SHAPE))
+def test_a_mark_that_is_not_cores_shape_is_left_out_and_the_request_is_sent(
+    mark: Any, shape: str
+) -> None:
+    rig = Rig("done")
+    session = rig.session(f"dropped-odd-{shape}")
+    rig.report = [mark]
+
+    response = _run(rig, shape, session, False)
+
+    assert len(rig.sent) == 2
+    assert response.finish_reason == "stop"
+    assert rig.dropped() == []
+
+
+def test_a_report_that_is_not_a_list_of_marks_sends_the_request_and_no_event() -> None:
+    rig = Rig("done")
+    session = rig.session("dropped-odd-report")
+    rig.report = "not a list"
+
+    response = rig.runtime.send(session, "look it up")
+
+    assert len(rig.sent) == 2 and response.finish_reason == "stop"
+    assert rig.dropped() == []
+
+
+def test_the_step_is_read_from_the_marks_that_are_passed_on() -> None:
+    rig = Rig("done")
+    session = rig.session("dropped-step")
+    rig.report = [
+        GivenMark({k: v for k, v in _tool_mark(step=3).items() if k != "id"}, 3),
+        GivenMark(_tool_mark(id="toolu_2", step=1), 1),
+    ]
+
+    rig.runtime.send(session, "look it up")
+
+    events = rig.dropped()
+    assert len(events) == 1
+    assert events[0].step == 1
+    assert events[0].marks == [_tool_mark(id="toolu_2", step=1)]
+
+
+def test_a_breakpoint_keeps_cores_keys_in_cores_order_and_a_missing_step_is_0() -> None:
+    rig = Rig("done")
+    session = rig.session("dropped-breakpoint")
+    rig.report = [
+        GivenMark(
+            {"reason": "breakpoint_limit", "location": "tools.2", "origin": "derived", "x": "y"}
+        )
+    ]
+
+    rig.runtime.send(session, "look it up")
+
+    events = rig.dropped()
+    assert len(events) == 1 and events[0].step == 0
+    assert [list(mark.items()) for mark in events[0].marks] == [
+        [
+            ("origin", "derived"),
+            ("location", "tools.2"),
+            ("reason", "breakpoint_limit"),
+            ("step", 0),
+        ]
+    ]
+
+
+@pytest.mark.parametrize("shape", ["send", "structured"])
+def test_the_hook_hears_nothing_once_the_model_call_has_returned(shape: str) -> None:
+    rig = Rig("done")
+    session = rig.session(f"dropped-late-{shape}")
+
+    _run(rig, shape, session, False)
+    for request in rig.sent:
+        hook = request.on_cache_marks_dropped
+        assert hook is not None
+        hook([StandInToolOutputMark("tool_result", "toolu_1")])
+
+    assert rig.dropped() == []
+
+
+@pytest.mark.parametrize("shape", ["send", "structured"])
+def test_a_raising_listener_under_warnings_as_errors_still_lets_the_request_go(
+    shape: str,
+) -> None:
+    rig = Rig(MARKED_OUTPUT)
+    session = rig.session(f"dropped-strict-{shape}")
+    raised: list[HarnessEvent] = []
+
+    def listener(event: HarnessEvent) -> None:
+        if not isinstance(event, ProviderCacheMarksDropped):
+            return
+        raised.append(event)
+        raise RuntimeError("listener failed")
+
+    rig.events.listen(listener)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        response = _run(rig, shape, session, False)
+
+    assert len(raised) == 1
+    assert len(rig.sent) == 2
+    assert response.finish_reason == "stop"
+
+
+def test_a_raising_to_dict_under_warnings_as_errors_still_lets_the_request_go() -> None:
+    rig = Rig("done")
+    session = rig.session("dropped-strict-to-dict")
+    rig.report = [RaisingMark()]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        response = rig.runtime.send(session, "look it up")
+
+    assert len(rig.sent) == 2 and response.finish_reason == "stop"
+    assert rig.dropped() == []
