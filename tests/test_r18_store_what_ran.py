@@ -112,17 +112,17 @@ def _content(shape: str) -> dict[str, Any]:
             "meta": dict(UNRELATED),
         }
     if shape == "anthropic":
-        # The block id differs from the call id (it is the call's result id).
+        # A block is tied to its call by id, as the provider ties them.
         return {
             "content_blocks": [
-                {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"raw": RAW}},
+                {"type": "tool_use", "id": "call-1", "name": "lookup", "input": {"raw": RAW}},
                 {
                     "type": "tool_use",
-                    "id": "toolu_2",
+                    "id": "call-2",
                     "name": "lookup",
                     "input": {"city": "SECRET-OK-TEXT", "raw": ACCEPTED_RAW},
                 },
-                {"type": "tool_use", "id": "toolu_3", "name": "ping", "input": {}},
+                {"type": "tool_use", "id": "call-3", "name": "ping", "input": {}},
                 {"type": "text", "text": FREE_TEXT, "input": FREE_TEXT},
             ],
             "meta": dict(UNRELATED),
@@ -143,7 +143,9 @@ def _content(shape: str) -> dict[str, Any]:
 
 
 def _result_id(shape: str, n: int) -> str:
-    return f"toolu_{n}" if shape == "anthropic" else f"call-{n}"
+    """The call's result id: what a Responses item's ``call_id`` names (its
+    item ``id`` differs)."""
+    return f"call-{n}"
 
 
 def _run(shape: str) -> tuple[Any, list[LlmRequest], list[str]]:
@@ -395,3 +397,79 @@ def test_the_next_request_keeps_each_field_in_the_form_the_provider_carries_it(
         ]
         assert all(isinstance(field, str) for field in fields)
         assert [json.loads(field) for field in fields[1:]] == [{"city": "SECRET-OK-TEXT"}, {}]
+
+
+def _host(content: dict[str, Any], calls: list[dict[str, Any]]) -> dict[str, Any]:
+    directory = tempfile.mkdtemp(prefix="prism-ran-own-")
+    harness = PrismHarness(
+        drivers={"files": lambda: FileSessionStore(directory)},
+        stores={"ephemeral": "files", "durable": "files"},
+    )
+    session = harness.for_(Participant("User", 1)).session("own")
+    session.thread().record(
+        [{"type": "assistant", "content": "", "tool_calls": calls, "additional_content": content}]
+    )
+    row: dict[str, Any] = session.thread().messages()[0].message
+    return row
+
+
+def test_a_call_item_carrying_malformed_arguments_marks_its_call() -> None:
+    """The field a provider reads the call from decides it too: a call whose
+    item carries arguments that cannot be used is stored marked, however the
+    call itself was given (the reference's rule)."""
+    row = _host(
+        {
+            "output_items": [
+                {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "r-1",
+                    "name": "lookup",
+                    "arguments": RAW,
+                }
+            ]
+        },
+        [{"id": "h-1", "name": "lookup", "arguments": {"city": "x"}, "result_id": "r-1"}],
+    )
+    assert row["tool_calls"][0]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
+    assert row["tool_calls"][0]["arguments_malformed"] is True
+    assert row["additional_content"]["output_items"][0]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
+
+
+def test_an_item_naming_no_call_is_sealed_from_its_own_value() -> None:
+    """A Responses item is tied by ``call_id`` to the call's result id, then
+    by ``id``; an Anthropic block by ``id`` only. An item that names no call
+    is sealed from its own value: what it would run as, or the marker."""
+    row = _host(
+        {
+            "content_blocks": [
+                {"type": "tool_use", "id": "other-1", "name": "lookup", "input": {"a": 1}},
+                {"type": "tool_use", "id": "other-2", "name": "lookup", "input": RAW},
+                {"type": "tool_use", "id": "h-1", "name": "lookup", "input": {"stale": True}},
+            ]
+        },
+        [{"id": "h-1", "name": "lookup", "arguments": '{"city":   "x"}', "result_id": "r-1"}],
+    )
+    blocks = row["additional_content"]["content_blocks"]
+    assert blocks[0]["input"] == {"a": 1}
+    assert blocks[1]["input"] == UNUSABLE_ARGUMENTS_RECORD
+    assert blocks[2]["input"] == {"city": "x"}
+    assert row["tool_calls"][0]["arguments"] == {"city": "x"}
+
+
+def test_a_null_field_is_left_as_it_is() -> None:
+    row = _host(
+        {
+            "content_blocks": [
+                {
+                    "type": "tool_use",
+                    "id": "h-1",
+                    "name": "lookup",
+                    "input": {},
+                    "partial_json": None,
+                }
+            ]
+        },
+        [{"id": "h-1", "name": "lookup", "arguments": {}}],
+    )
+    assert row["additional_content"]["content_blocks"][0]["partial_json"] is None
