@@ -634,12 +634,15 @@ A row whose `tool_calls` holds no object call is not a step for any reader.
 
 A host's assistant row is sent with only its own provider content: reasoning
 the harness cannot verify, and provider items or blocks that are not exactly
-its text and its calls, are dropped. A host call that is a copy of an earlier
-call (same id, tool and arguments), when its row shows it (the earlier call
-has no result yet, or the row repeats an earlier approval id or provider item
-id), is no call for any reader and is not sent; a host row left with no call
-is no step. The model asking the same thing again under an id it reuses is a
-new call, run only on its own approval.
+its text and its calls, are dropped. A host call that carries an earlier
+call's id, tool and arguments is a copy, whether the earlier call is still
+open or already answered: sent again, its id would appear twice in one
+request, and a provider that requires unique call ids refuses that request.
+A copy is no call for any reader and is not sent, and its approval requests
+go with it; a host row left with no call is no step, and one left with no
+call and no text is no row. A call that reuses an id for another tool or
+other arguments is another call, and two identical calls in one row are both
+calls.
 
 A step resumed without a stored offer the harness wrote (a host's step, or an
 older worker's) offers the tools its approval requests name, and every one of

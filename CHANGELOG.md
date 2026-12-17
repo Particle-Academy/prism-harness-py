@@ -39,12 +39,12 @@
 - A host's assistant row is sent with only its own provider content:
   reasoning it cannot verify, and provider items or blocks that are not
   exactly its own text and calls, are dropped, whatever keys the row stores.
-- A host call that is a copy of an earlier call (same id, tool and
-  arguments), shown to be one by its row (the earlier call has no result
-  yet, or the row repeats an earlier approval id or provider item id), is no
-  call for any reader or for what is sent; a host row left with no call is no
-  step. A model asking the same thing again under a reused id is still a
-  call, run only on its own approval. No provider item id is sent twice.
+- A host call that carries an earlier call's id, tool and arguments is a
+  copy, whether the earlier call is open or already answered: no call for any
+  reader or for what is sent, and its approval requests go with it. A host
+  row left with no call is no step; one left with no call and no text is no
+  row. A call reusing an id for another tool or other arguments is still
+  another call. No provider item id or call id is sent twice for a copy.
   Arguments stored as a JSON string are that object or list; any other
   stored value is told apart by its raw value.
 - Which call each stored result answers is one assignment, shared by every
