@@ -1510,7 +1510,6 @@ def test_r4_the_held_cancel_mark_lives_in_its_own_key(monkeypatch: pytest.Monkey
     assert isinstance(raw, dict) and "held_cancelled" not in raw
     assert _held_cancel_runs(world) == {held_run: True}
     run = world.session.run()
-    print("DBG", run, world.session.state().get("run"))
     assert run is not None and run["held_cancelled"] is True and run["status"] == "failed"
 
 
