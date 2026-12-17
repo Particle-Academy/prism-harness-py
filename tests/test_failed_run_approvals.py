@@ -44,7 +44,7 @@ from prism_harness import (
     record_approval,
 )
 from prism_harness.thread import ThreadMessage
-from prism_harness.thread_rows import assistant_row, pending_approval_ids
+from prism_harness.thread_rows import assistant_row, offer_digest, pending_approval_ids
 
 FAILED = "Not run: the run this call was approved in ended failed."
 UNACCOUNTED = "Not run: the run this call was approved in cannot be accounted for."
@@ -265,6 +265,42 @@ def _assert_marked(store: FileSessionStore, session: Session) -> None:
     assert isinstance(mark, str) and re.fullmatch("[0-9a-f]{32}", mark)
     assert step.run_id is not None
     assert runs[step.run_id].get("park_mark") == mark
+    assert runs[step.run_id].get("park_offer") == offer_digest(step.message)
+
+
+# Pinned against the PHP reference: the same input gives the same hex in every
+# port (sorted object keys, no whitespace, slashes and non-ASCII unescaped,
+# SHA-256 lowercase hex).
+@pytest.mark.parametrize(
+    ("message", "digest"),
+    [
+        (
+            {
+                "harness_unsupplied": [{"tool_call_id": "c1", "approval_id": None}],
+                "harness_tool_names": ["alpha"],
+            },
+            "664d5ccb117b3c4f087ad0a40fa7d09298ec36952235b1749e48d8e75d69834b",
+        ),
+        ({}, "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"),
+        (
+            {
+                "harness_unsupplied": [{"tool_call_id": "c/2", "approval_id": "apr_1"}],
+                "harness_tool_names": ["pr\u00e9/vue", "\u30c4\u30fc\u30eb"],
+            },
+            "83c50755d5661ab9c4ab59fcfe73cd4c4a0f9a4f466f381100c0af7828b686f8",
+        ),
+        # An empty object encodes as the reference's decoded array, and U+2028
+        # stays escaped as PHP escapes it.
+        (
+            {"harness_unsupplied": {}, "harness_tool_names": ["a\u2028b"]},
+            "10d050a79110920d27d8c128a83056d66aaa06206f410ea3bbe77f5e2feb3f1a",
+        ),
+        # A record PHP cannot encode (a lone surrogate) has no digest.
+        ({"harness_tool_names": ["\ud800"]}, ""),
+    ],
+)
+def test_the_offer_digest_matches_the_reference(message: dict[str, Any], digest: str) -> None:
+    assert offer_digest(message) == digest
 
 
 def _last_results(rig: Rig) -> dict[str, str]:
