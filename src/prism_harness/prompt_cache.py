@@ -391,33 +391,46 @@ _REPLAYED_PROVIDER_LISTS = ("content_blocks", "thinking_blocks", "provider_tool_
 
 
 def without_replayed_cache_marks(message: dict[str, Any]) -> dict[str, Any]:
-    """A stored row without the STRUCTURAL cache marks of the provider content
-    it replays. A provider's own answer never needs a mark, and one kept there
+    """A stored row without the cache marks of the provider content it
+    replays. A provider's own answer never needs a mark, and one kept there
     is sent back on every later request: a mark nobody placed, counted by no
     reader, that can take a request past the provider's limit or put a
     sensitive mode's conversation before a cache mark. Applied when a row is
     written and whenever one is read, so rows stored earlier are cleaned too.
 
-    Only marks are removed: a block's own ``cache_control`` (in any ASCII
-    case, since a decoder that ignores case reads ``Cache_Control`` as the
-    mark), and that of each block in its ``content`` list (a result's blocks: a provider-tool result,
-    a ``tool_result``, any entry of ``provider_tool_results``, whatever its
-    type is called; the position decides, not the type). Nothing inside a
-    block's other fields is touched: a tool call's ``input`` is what the model
-    sent and what ran, and an argument named ``cache_control`` there is kept
-    byte for byte, as is every other field (a thinking ``signature``
-    included). The row is returned as it is when there is nothing to remove."""
+    Removed: each block's own ``cache_control``; every one at any depth in a
+    block's ``content`` (a list or an object); every one anywhere in a tool
+    result (a block carrying ``tool_use_id``, or whose type is
+    ``tool_result`` or ends in ``_tool_result``) and in every
+    ``provider_tool_results`` entry, whatever it is called; and the same in a
+    list of blocks nested in either list. The key in any ASCII case is a mark
+    (a decoder that ignores case reads ``Cache_Control`` as one). Nothing else
+    changes, byte for byte: a tool call's ``input`` (a ``*_use`` block's) is
+    replayed exactly as the call ran wherever it sits, a thinking block keeps
+    the signature its provider made over it, data outside a block's content
+    (a citation) is kept, and an object left with no keys is still an object.
+    The row is returned as it is when there is nothing to remove.
+
+    Walked with a stack of its own, never by recursion: a stored row nested
+    deeper than the recursion limit is read like any other.
+
+    Raises ``ValueError`` when the content refers to itself (it could not be
+    stored)."""
     content = message.get("additional_content")
     if not isinstance(content, dict):
         return message
     changed: dict[str, Any] | None = None
     for name in _REPLAYED_PROVIDER_LISTS:
         value = content.get(name)
-        if not isinstance(value, list) or not any(_marked_block(block) for block in value):
+        if not isinstance(value, list):
+            continue
+        # Every provider_tool_results entry is a provider's tool result, whatever it is called.
+        cleaned = _unmarked(value, "deep" if name == "provider_tool_results" else "block")
+        if cleaned is value:
             continue
         if changed is None:
             changed = dict(content)
-        changed[name] = [_unmarked_block(block) for block in value]
+        changed[name] = cleaned
     return message if changed is None else {**message, "additional_content": changed}
 
 
@@ -433,43 +446,96 @@ def _is_mark_key(key: object) -> bool:
     return lowered == "cache_control"
 
 
-def _has_own_mark(block: dict[str, Any]) -> bool:
-    return any(_is_mark_key(key) for key in block)
+def _is_tool_call(block: dict[str, Any]) -> bool:
+    """A tool call (a ``*_use`` block): its ``input`` is kept as the call ran."""
+    kind = block.get("type")
+    return isinstance(kind, str) and kind.endswith("_use")
 
 
-def _is_tool_result_block(block: dict[str, Any]) -> bool:
-    """A block whose ``content`` is a list of blocks: a result of any type. A
-    tool call keeps its arguments in ``input``, which is never read here."""
-    return isinstance(block.get("content"), list)
-
-
-def _marked_block(value: Any) -> bool:
-    if not isinstance(value, dict):
-        return False
-    if _has_own_mark(value):
-        return True
-    inner = value.get("content")
-    return (
-        _is_tool_result_block(value)
-        and isinstance(inner, list)
-        and any(isinstance(block, dict) and _has_own_mark(block) for block in inner)
+def _is_tool_result(block: dict[str, Any]) -> bool:
+    """A tool result, whatever its type is called: it answers a call, or is
+    typed as a result."""
+    kind = block.get("type")
+    return "tool_use_id" in block or (
+        isinstance(kind, str) and (kind == "tool_result" or kind.endswith("_tool_result"))
     )
 
 
-def _without_own_mark(block: dict[str, Any]) -> dict[str, Any]:
-    if not _has_own_mark(block):
-        return block
-    return {key: value for key, value in block.items() if not _is_mark_key(key)}
+class _Frame:
+    """A container being cleaned. ``way`` is ``deep`` (every mark at any
+    depth, a tool call's ``input`` kept) or ``block`` (a replayed block: its
+    own mark and every one in its ``content``; a tool result is cleaned
+    ``deep``); a list in either way has each entry cleaned the same way."""
+
+    __slots__ = (
+        "at",
+        "changed",
+        "entries",
+        "keep_input",
+        "kept",
+        "key",
+        "only_content",
+        "source",
+        "way",
+    )
+
+    def __init__(self, source: dict[str, Any] | list[Any], way: str, key: Any) -> None:
+        is_object = isinstance(source, dict)
+        if is_object and way == "block" and _is_tool_result(source):  # type: ignore[arg-type]
+            way = "deep"
+        self.source = source
+        self.entries: list[tuple[Any, Any]] = (
+            list(source.items()) if isinstance(source, dict) else list(enumerate(source))
+        )
+        self.way = way
+        self.key = key
+        self.only_content = is_object and way == "block"
+        self.keep_input = isinstance(source, dict) and _is_tool_call(source)
+        self.kept: list[tuple[Any, Any]] = []
+        self.at = 0
+        self.changed = False
+
+    def rebuilt(self) -> Any:
+        if isinstance(self.source, list):
+            return [value for _, value in self.kept]
+        return dict(self.kept)
 
 
-def _unmarked_block(value: Any) -> Any:
-    if not isinstance(value, dict):
+def _unmarked(value: Any, way: str) -> Any:
+    """``value`` cleaned the ``way`` given; the same value when nothing is removed."""
+    if not isinstance(value, (dict, list)):
         return value
-    block = _without_own_mark(value)
-    inner = block.get("content")
-    if not _is_tool_result_block(block) or not isinstance(inner, list):
-        return block
-    return {
-        **block,
-        "content": [_without_own_mark(item) if isinstance(item, dict) else item for item in inner],
-    }
+    on_path = {id(value)}
+    stack = [_Frame(value, way, None)]
+    while True:
+        frame = stack[-1]
+        if frame.at < len(frame.entries):
+            key, child = frame.entries[frame.at]
+            frame.at += 1
+            if isinstance(frame.source, dict) and _is_mark_key(key):
+                frame.changed = True
+                continue
+            # Kept as it is: a tool call's input, and what a plain block holds outside its content.
+            descend = (
+                isinstance(child, (dict, list))
+                and not (frame.keep_input and key == "input")
+                and not (frame.only_content and key != "content")
+            )
+            if not descend:
+                frame.kept.append((key, child))
+                continue
+            if id(child) in on_path:
+                raise ValueError("Replayed provider content refers to itself.")
+            on_path.add(id(child))
+            # A plain block's content is cleaned deep; a list keeps its way, as does a deep value.
+            stack.append(_Frame(child, "deep" if frame.only_content else frame.way, key))
+            continue
+        stack.pop()
+        on_path.discard(id(frame.source))
+        result = frame.rebuilt() if frame.changed else frame.source
+        if not stack:
+            return result
+        parent = stack[-1]
+        if result is not frame.source:
+            parent.changed = True
+        parent.kept.append((frame.key, result))
