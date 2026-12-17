@@ -168,8 +168,8 @@ def _run(shape: str) -> tuple[Any, list[LlmRequest], list[str]]:
             text="",
             finish_reason="tool_calls",
             tool_calls=[
-                LlmToolCall("call-1", "lookup", RAW, _result_id(shape, 1)),
-                LlmToolCall("call-2", "lookup", ACCEPTED_RAW, _result_id(shape, 2)),
+                LlmToolCall("call-1", "lookup", RAW, _result_id(shape, 1)),  # type: ignore[arg-type]
+                LlmToolCall("call-2", "lookup", ACCEPTED_RAW, _result_id(shape, 2)),  # type: ignore[arg-type]
                 LlmToolCall("call-3", "ping", {}, _result_id(shape, 3)),
             ],
             additional_content=_content(shape),
@@ -288,12 +288,12 @@ def test_each_call_item_is_sealed_to_what_ran(shape: str) -> None:
             assert items[2]["input"] == {}
         elif shape == "responses":
             assert items[0]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
-            assert items[1]["arguments"] == {"city": "SECRET-OK-TEXT"}
-            assert items[2]["arguments"] == {}
+            assert items[1]["arguments"] == '{"city":"SECRET-OK-TEXT"}'
+            assert items[2]["arguments"] == "{}"
         else:
             assert items[0]["function"]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
-            assert items[1]["function"]["arguments"] == {"city": "SECRET-OK-TEXT"}
-            assert items[2]["function"]["arguments"] == {}
+            assert items[1]["function"]["arguments"] == '{"city":"SECRET-OK-TEXT"}'
+            assert items[2]["function"]["arguments"] == "{}"
 
 
 @pytest.mark.parametrize("shape", SHAPES)
@@ -374,3 +374,24 @@ def test_a_host_row_is_stored_as_what_ran_too() -> None:
     assert items[1]["input"] == FREE_TEXT
     assert row["additional_content"]["meta"] == UNRELATED
     assert [s for s in _strings(directory) if RAW in s or ACCEPTED_RAW_MARK in s] == []
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_the_next_request_keeps_each_field_in_the_form_the_provider_carries_it(
+    shape: str,
+) -> None:
+    """A field that held a string (OpenAI ``arguments``, ``function.arguments``)
+    is still a string in the next request; an object field (``tool_use.input``)
+    still an object for a call that ran."""
+    _, sent, _ = _run(shape)
+    for request in sent[1:]:
+        items = _items(_sent_step(request)["additional_content"], shape)[:3]
+        if shape == "anthropic":
+            assert all(isinstance(item["input"], dict) for item in items[1:])
+            continue
+        fields = [
+            item["arguments"] if shape == "responses" else item["function"]["arguments"]
+            for item in items
+        ]
+        assert all(isinstance(field, str) for field in fields)
+        assert [json.loads(field) for field in fields[1:]] == [{"city": "SECRET-OK-TEXT"}, {}]

@@ -90,7 +90,6 @@ from prism_harness.thread_rows import (
     tool_result_entry,
     tool_result_row,
     unusable_stored_calls,
-    without_raw_arguments,
 )
 from prism_harness.tool_arguments import usable_arguments
 from prism_harness.tool_policy import ToolPolicy, args_digest, tool_declaration
@@ -1686,17 +1685,8 @@ class AgentRuntime:
                 as_stored_call(stored) if usable_arguments(call.arguments) is None else stored
                 for stored, call in zip(row["tool_calls"], response.tool_calls, strict=True)
             ]
-            # Nor anywhere in the row's provider-native items: the raw text
-            # is replaced there too (no stored byte keeps it).
-            raw_unusable: list[Any] = [
-                call.arguments
-                for call in response.tool_calls
-                if usable_arguments(call.arguments) is None
-            ]
-            if raw_unusable:
-                row["additional_content"] = without_raw_arguments(
-                    row["additional_content"], raw_unusable
-                )
+            # Nor anywhere in the row's provider-native items: the thread
+            # stores every row's tool-call items as what ran (as_ran).
             if requests:
                 row["harness_tool_names"] = [tool.name for tool in offered]
                 # The steps this run has used, children included, and what

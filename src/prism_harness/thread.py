@@ -17,6 +17,7 @@ from prism_harness.thread_rows import (
     COPIED_ROW,
     HARNESS,
     REPLACED_STEP,
+    as_ran,
     bound_step,
     is_only_a_copy,
     superseding_denials,
@@ -297,7 +298,9 @@ class Thread:
             # Every stored step's approval requests carry their binding (G-387
             # round 15), whoever records it: computed here, never taken as
             # given.
-            batch_in = [bound_step(row) for row in given]
+            # And each call stored as what ran, in the row and its tool-call
+            # items (thr-0056, G-494): normalised here, at write time.
+            batch_in = [bound_step(as_ran(row)) for row in given]
             if not batch_in:
                 return []
             as_read = [_flagged(row, inside is not None) for row in _indexed(batch_in, positions)]

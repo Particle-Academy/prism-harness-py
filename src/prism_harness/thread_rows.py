@@ -458,43 +458,127 @@ def without_copied_calls(rows: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[
 COPIED_ROW = "harness_copied_row"
 
 
-def without_raw_arguments(content: Mapping[str, Any], unusable: Sequence[Any]) -> dict[str, Any]:
-    """A row's provider-native content with every copy of an unusable call's
-    raw arguments replaced (G-387 round 18, thr-0055): no stored byte keeps
-    the model's raw text. A string that is (or, for a long raw text, holds)
-    that text, or that decodes to that value, becomes the marker
-    :data:`UNUSABLE_ARGUMENTS_RECORD`; any other value equal to it becomes
-    ``{}``. Applied by the runtime to its own rows, whose provider content
-    is otherwise replayed exactly as stored."""
-    raws: list[Any] = [value for value in unusable]
+def as_ran(row: dict[str, Any]) -> dict[str, Any]:
+    """An assistant row as it is STORED: each call as what ran, in the row
+    and in its tool-call items (G-387 round 18, thr-0056 and G-494; the PHP
+    reference's ``UnusableArguments::sealed``).
 
-    def matches_text(text: str) -> bool:
-        for raw in raws:
-            if isinstance(raw, str):
-                if text == raw or (len(raw) >= 8 and raw in text):
-                    return True
-            else:
-                try:
-                    if json.loads(text) == raw:
-                        return True
-                except (ValueError, RecursionError):
-                    continue
-        return False
+    A call whose arguments are usable is stored with the decoded canonical
+    object (``""``, ``null``, ``[]``, ``{}`` and ``0`` are ``{}``); one
+    whose arguments are not is stored as :data:`UNUSABLE_ARGUMENTS_RECORD`,
+    flagged ``arguments_malformed``. No raw argument text is kept.
 
-    def scrub(value: Any) -> Any:
-        if isinstance(value, str):
-            return UNUSABLE_ARGUMENTS_RECORD if matches_text(value) else value
-        if any(not isinstance(raw, str) and value == raw for raw in raws):
-            return {}
-        if isinstance(value, Mapping):
-            return {key: scrub(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [scrub(item) for item in value]
+    The row's provider-native items are sealed by TYPE and IDENTITY, never by
+    value, in the form the provider carries them: a field that held a string
+    takes the canonical JSON string of what ran, any other the canonical
+    object, and a malformed call ``"]"`` in every field. The tool-call items
+    are an OpenAI ``function_call`` (``arguments``), an Anthropic
+    ``tool_use`` (``input``, ``partial_json``) and a Chat Completions
+    ``function`` entry, each with a nested ``function.arguments`` read too.
+    An item takes the call it names (a Responses item by ``call_id``, then
+    ``id``; any other by ``id``; against the call's result id and id), the
+    first one no earlier item took; one naming no call is sealed from its own
+    value. Every other item and value, a free-text custom tool input or an
+    unrelated ``{}`` included, is kept exactly. Any other row unchanged."""
+    if row.get("type") != "assistant":
+        return row
+    listed = row.get("tool_calls")
+    if not isinstance(listed, list):
+        return row
+    calls: list[Any] = []
+    ran: list[tuple[set[str], Any]] = []
+    for call in listed:
+        if not isinstance(call, dict):
+            calls.append(call)
+            continue
+        usable = (
+            None
+            if call.get("arguments_malformed") is True
+            else usable_arguments(call.get("arguments"))
+        )
+        if usable is None:
+            calls.append(as_stored_call(call))
+        else:
+            calls.append({**call, "arguments": usable})
+        identities = {
+            value
+            for value in (call.get("id"), call.get("result_id"))
+            if isinstance(value, str) and value
+        }
+        ran.append((identities, _MALFORMED if usable is None else usable))
+    sealed = {**row, "tool_calls": calls}
+    extra = row.get("additional_content")
+    if isinstance(extra, dict):
+        claimed: set[int] = set()
+        sealed["additional_content"] = _sealed_items(extra, ran, claimed)
+    return sealed
+
+
+#: What a malformed call ran as, in every field: the marker.
+_MALFORMED = object()
+
+#: The tool-call item types, with their own argument fields (a nested
+#: ``function.arguments`` is read on every one).
+_CALL_ITEMS: dict[str, tuple[str, ...]] = {
+    "function_call": ("arguments",),
+    "tool_use": ("input", "partial_json"),
+    "function": (),
+}
+
+
+def _arguments_as_json(arguments: Mapping[str, Any]) -> str:
+    """The canonical JSON text of what ran: an object, slashes and unicode
+    unescaped (the reference's ``argumentsAsJson``)."""
+    return json.dumps(dict(arguments), ensure_ascii=False, separators=(",", ":"))
+
+
+def _in_form(original: Any, what: Any) -> Any:
+    if what is _MALFORMED:
+        return UNUSABLE_ARGUMENTS_RECORD
+    return _arguments_as_json(what) if isinstance(original, str) else what
+
+
+def _sealed_items(value: Any, ran: list[tuple[set[str], Any]], claimed: set[int]) -> Any:
+    if isinstance(value, list):
+        return [_sealed_items(item, ran, claimed) for item in value]
+    if not isinstance(value, dict):
         return value
-
-    if not raws:
-        return dict(content)
-    return {key: scrub(value) for key, value in content.items()}
+    kind = value.get("type")
+    if not isinstance(kind, str) or kind not in _CALL_ITEMS:
+        return {key: _sealed_items(item, ran, claimed) for key, item in value.items()}
+    own = [field for field in _CALL_ITEMS[kind] if field in value]
+    function = value.get("function")
+    nested = isinstance(function, dict) and "arguments" in function
+    wanted = (
+        [value.get("call_id"), value.get("id")] if kind == "function_call" else [value.get("id")]
+    )
+    what: Any = None
+    for identity in wanted:
+        if not isinstance(identity, str) or not identity:
+            continue
+        index = next(
+            (i for i, (ids, _) in enumerate(ran) if i not in claimed and identity in ids),
+            None,
+        )
+        if index is not None:
+            claimed.add(index)
+            what = ran[index][1]
+            break
+    if what is None:
+        # Naming no call: sealed from its own value. Only a Chat Completions
+        # entry decides by its nested field; elsewhere that is a copy.
+        if kind == "function":
+            source = function.get("arguments") if nested and isinstance(function, dict) else None
+        else:
+            source = value.get(own[0]) if own else None
+        usable = usable_arguments(source)
+        what = _MALFORMED if usable is None else usable
+    sealed = dict(value)
+    for field in own:
+        sealed[field] = _in_form(value[field], what)
+    if nested and isinstance(function, dict):
+        sealed["function"] = {**function, "arguments": _in_form(function["arguments"], what)}
+    return sealed
 
 
 def is_only_a_copy(rows: Sequence[Mapping[str, Any]], row: Mapping[str, Any]) -> bool:
