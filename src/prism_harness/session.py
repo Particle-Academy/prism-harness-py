@@ -671,21 +671,24 @@ class Session:
                     else dict(refs["plan_ledger"] or {}),
                 },
             }
-            state = self._ephemeral.get(self._ephemeral_key())
-            before = dict(state) if isinstance(state, dict) else {}
+            before: dict[str, Any] = {}
             self._durable.put(key, written)
             if mode is not None:
                 try:
                     # Provisional too (G-387 round 10): absent, with the mode
                     # a reader sees now kept beside it, until the task row.
-                    following = {
-                        **before,
-                        "mode": mode,
-                        _MODE_PROVISIONAL: run_id,
-                        _MODE_PRIOR: self._mode_of(before),
-                    }
-                    self._ephemeral.put(self._ephemeral_key(), following, self._ttl_seconds)
-                    self._cached_state = following
+                    # Taken from the state AS STORED at this write, under the
+                    # state lock (review R1): never a read from before it.
+                    def provisional(state: dict[str, Any]) -> dict[str, Any]:
+                        before.update(state)
+                        return {
+                            **state,
+                            "mode": mode,
+                            _MODE_PROVISIONAL: run_id,
+                            _MODE_PRIOR: self._mode_of(state),
+                        }
+
+                    self._update_state(provisional)
                 except BaseException:
                     # One write: the child's records go back with the mode.
                     if isinstance(stored, dict):
@@ -740,17 +743,21 @@ class Session:
             written_mode = handle.get("mode_written")
             if written_mode is None:
                 return
-            state = self._ephemeral.get(self._ephemeral_key())
-            current = dict(state) if isinstance(state, dict) else {}
-            if current.get("mode") != written_mode or current.get(_MODE_PROVISIONAL) != run_id:
-                return
-            for name in ("mode", _MODE_PROVISIONAL, _MODE_PRIOR):
-                current.pop(name, None)
-            mode_before = handle.get("mode_before")
-            if isinstance(mode_before, dict):
-                current.update(deepcopy(mode_before))
-            self._ephemeral.put(self._ephemeral_key(), current, self._ttl_seconds)
-            self._cached_state = current
+
+            def undone(current: dict[str, Any]) -> dict[str, Any]:
+                # Checked against the state AS STORED at this write, under the
+                # state lock (review R1): a mode another worker set since the
+                # start is never clobbered.
+                if current.get("mode") != written_mode or current.get(_MODE_PROVISIONAL) != run_id:
+                    return current
+                for name in ("mode", _MODE_PROVISIONAL, _MODE_PRIOR):
+                    current.pop(name, None)
+                mode_before = handle.get("mode_before")
+                if isinstance(mode_before, dict):
+                    current.update(deepcopy(mode_before))
+                return current
+
+            self._update_state(undone)
 
         self._durable.with_lock(key, change, 10, 5)
 
