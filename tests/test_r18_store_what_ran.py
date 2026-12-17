@@ -1,0 +1,345 @@
+"""A call is stored as what ran, and only tool-call items are sealed.
+
+An accepted call's arguments persist as the decoded canonical object, and a
+refused (malformed) one as the core marker, flagged: no raw model argument
+text is kept for ANY call, in the thread row or in the provider-native items
+a row keeps (OpenAI Responses ``output_items``, Anthropic ``content_blocks``,
+Chat Completions ``tool_calls[].function``). The items are sealed by TYPE and
+IDENTITY (the call's id, its Responses ``call_id``, its result id), from the
+parsed response, never by value: a no-argument neighbour's ``{}``, an
+unrelated ``{}`` and a free-text custom tool input are stored and sent
+exactly as they came.
+
+Entered at the real seam (``AgentRuntime.send``) and at a host's
+``thread().record``; every stored byte is scanned.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import tempfile
+from typing import Any
+
+import pytest
+
+from prism_harness import (
+    AgentRuntime,
+    FileSessionStore,
+    LlmRequest,
+    LlmResponse,
+    LlmToolCall,
+    ModeRegistry,
+    Participant,
+    PrismHarness,
+    ToolRegistry,
+)
+from prism_harness.thread_rows import UNUSABLE_ARGUMENTS_RECORD
+
+RAW = '{"city": "SECRET-RAW-TEXT'
+ACCEPTED_RAW = '{"city":    "SECRET-OK-TEXT"}'
+ACCEPTED_RAW_MARK = '    "SECRET-OK-TEXT'
+#: Free text that QUOTES the malformed call's raw text: kept as it came,
+#: because it is not a call's arguments (sealing by value would change it).
+FREE_TEXT = "A note quoting " + RAW + " and {} literally."
+UNRELATED: dict[str, Any] = {"citations": {}, "note": []}
+
+
+def _content(shape: str) -> dict[str, Any]:
+    """One malformed call (``call-1``), one accepted call with spacing in its
+    raw text (``call-2``), one no-argument call (``call-3``), plus a free-text
+    custom tool input and an unrelated ``{}``: in each provider's shape."""
+    if shape == "responses":
+        # call_id differs from the item id (identity is the call_id).
+        return {
+            "output_items": [
+                {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call-1",
+                    "name": "lookup",
+                    "arguments": RAW,
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_2",
+                    "call_id": "call-2",
+                    "name": "lookup",
+                    "arguments": ACCEPTED_RAW,
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_3",
+                    "call_id": "call-3",
+                    "name": "ping",
+                    "arguments": "{}",
+                },
+                {
+                    "type": "custom_tool_call",
+                    "id": "ct_1",
+                    "call_id": "custom-1",
+                    "name": "note",
+                    "input": FREE_TEXT,
+                },
+            ],
+            "meta": dict(UNRELATED),
+        }
+    if shape == "anthropic":
+        # The block id differs from the call id (it is the call's result id).
+        return {
+            "content_blocks": [
+                {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"raw": RAW}},
+                {
+                    "type": "tool_use",
+                    "id": "toolu_2",
+                    "name": "lookup",
+                    "input": {"city": "SECRET-OK-TEXT", "raw": ACCEPTED_RAW},
+                },
+                {"type": "tool_use", "id": "toolu_3", "name": "ping", "input": {}},
+                {"type": "text", "text": FREE_TEXT, "input": FREE_TEXT},
+            ],
+            "meta": dict(UNRELATED),
+        }
+    return {
+        "tool_calls": [
+            {"id": "call-1", "type": "function", "function": {"name": "lookup", "arguments": RAW}},
+            {
+                "id": "call-2",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": ACCEPTED_RAW},
+            },
+            {"id": "call-3", "type": "function", "function": {"name": "ping", "arguments": "{}"}},
+        ],
+        "custom": {"type": "custom", "input": FREE_TEXT},
+        "meta": dict(UNRELATED),
+    }
+
+
+def _result_id(shape: str, n: int) -> str:
+    return f"toolu_{n}" if shape == "anthropic" else f"call-{n}"
+
+
+def _run(shape: str) -> tuple[Any, list[LlmRequest], list[str]]:
+    directory = tempfile.mkdtemp(prefix="prism-ran-")
+    ephemeral = tempfile.mkdtemp(prefix="prism-ran-eph-")
+    harness = PrismHarness(
+        drivers={
+            "eph": lambda: FileSessionStore(ephemeral),
+            "files": lambda: FileSessionStore(directory),
+        },
+        stores={"ephemeral": "eph", "durable": "files"},
+    )
+    session = (
+        harness.for_(Participant("User", 1))
+        .session("ran")
+        .using_mode("chat")
+        .using_provider("anthropic" if shape == "anthropic" else "openai")
+        .using_model("m")
+    )
+    responses = [
+        LlmResponse(
+            text="",
+            finish_reason="tool_calls",
+            tool_calls=[
+                LlmToolCall("call-1", "lookup", RAW, _result_id(shape, 1)),  # type: ignore[arg-type]
+                LlmToolCall("call-2", "lookup", ACCEPTED_RAW, _result_id(shape, 2)),  # type: ignore[arg-type]
+                LlmToolCall("call-3", "ping", {}, _result_id(shape, 3)),
+            ],
+            additional_content=_content(shape),
+        ),
+        LlmResponse(text="done", finish_reason="stop"),
+        LlmResponse(text="done", finish_reason="stop"),
+    ]
+    sent: list[LlmRequest] = []
+    ran: list[str] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        sent.append(request)
+        return responses.pop(0)
+
+    class Tool:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def handle(self, args: dict[str, Any]) -> str:
+            ran.append(f"{self.name}:{json.dumps(args, sort_keys=True)}")
+            return "ok"
+
+    runtime = AgentRuntime(
+        client=client,
+        tools=ToolRegistry().register(Tool("lookup")).register(Tool("ping")),
+        modes=ModeRegistry(
+            {
+                "default": "chat",
+                "modes": {
+                    "chat": {
+                        "tools": ["lookup", "ping"],
+                        "max_steps": 4,
+                        "requires_approval": [],
+                    }
+                },
+            }
+        ),
+    )
+    runtime.send(session, "Look it up.")
+    runtime.send(session, "And again.")
+    return session, sent, _strings(directory, ephemeral) + ran
+
+
+def _strings(*roots: str) -> list[str]:
+    """Every string in every stored file: decoded where the file is JSON (so
+    an escaped copy of the raw text is found too), and the file's text."""
+    found: list[str] = []
+
+    def walk(value: Any) -> None:
+        if isinstance(value, str):
+            found.append(value)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                walk(key)
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    for root in roots:
+        for path in pathlib.Path(root).rglob("*"):
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            try:
+                walk(json.loads(text))
+            except ValueError:
+                found.append(text)
+    # The free text is not a call's arguments: it is kept as it came.
+    return [value for value in found if value != FREE_TEXT]
+
+
+def _step(session: Any) -> dict[str, Any]:
+    return next(e.message for e in session.thread().messages() if e.message.get("tool_calls"))
+
+
+def _items(content: dict[str, Any], shape: str) -> list[dict[str, Any]]:
+    key = {"responses": "output_items", "anthropic": "content_blocks"}.get(shape, "tool_calls")
+    return [item for item in content[key] if isinstance(item, dict)]
+
+
+def _sent_step(request: LlmRequest) -> dict[str, Any]:
+    return next(m for m in request.messages if m.get("tool_calls"))
+
+
+SHAPES = ["responses", "anthropic", "chat"]
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_no_raw_argument_text_is_in_any_stored_byte(shape: str) -> None:
+    session, sent, stored = _run(shape)
+    step = _step(session)
+    assert step["tool_calls"][0]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
+    assert step["tool_calls"][0]["arguments_malformed"] is True
+    assert step["tool_calls"][1]["arguments"] == {"city": "SECRET-OK-TEXT"}
+    assert [s for s in stored if RAW in s] == []
+    assert [s for s in stored if ACCEPTED_RAW_MARK in s] == []
+    for request in sent[1:]:
+        assert RAW not in repr(request.messages).replace(FREE_TEXT, "")
+        assert ACCEPTED_RAW_MARK not in repr(request.messages)
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_each_call_item_is_sealed_to_what_ran(shape: str) -> None:
+    session, sent, _ = _run(shape)
+    stored = _items(_step(session)["additional_content"], shape)
+    sent_items = _items(_sent_step(sent[1])["additional_content"], shape)
+    for items in (stored, sent_items):
+        if shape == "anthropic":
+            assert items[0]["input"] == UNUSABLE_ARGUMENTS_RECORD
+            assert items[1]["input"] == {"city": "SECRET-OK-TEXT"}
+            assert items[2]["input"] == {}
+        elif shape == "responses":
+            assert items[0]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
+            assert json.loads(items[1]["arguments"]) == {"city": "SECRET-OK-TEXT"}
+            assert items[2]["arguments"] == "{}"
+        else:
+            assert items[0]["function"]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
+            assert json.loads(items[1]["function"]["arguments"]) == {"city": "SECRET-OK-TEXT"}
+            assert items[2]["function"]["arguments"] == "{}"
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_a_no_argument_neighbour_of_a_malformed_call_keeps_its_empty_arguments(
+    shape: str,
+) -> None:
+    session, sent, stored = _run(shape)
+    step = _step(session)
+    assert step["tool_calls"][2]["arguments"] == {}
+    assert "ping:{}" in stored  # the neighbour ran, with no arguments
+    for request in sent[1:]:
+        assert _sent_step(request)["tool_calls"][2]["arguments"] == {}
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_an_unrelated_empty_object_and_free_text_input_round_trip_unchanged(shape: str) -> None:
+    session, sent, _ = _run(shape)
+    expected = _content(shape)
+    for content in (
+        _step(session)["additional_content"],
+        _sent_step(sent[1])["additional_content"],
+    ):
+        assert content["meta"] == UNRELATED
+        if shape == "responses":
+            assert content["output_items"][3] == expected["output_items"][3]
+        elif shape == "anthropic":
+            assert content["content_blocks"][3] == expected["content_blocks"][3]
+        else:
+            assert content["custom"] == expected["custom"]
+
+
+def test_a_host_row_is_stored_as_what_ran_too() -> None:
+    directory = tempfile.mkdtemp(prefix="prism-ran-host-")
+    harness = PrismHarness(
+        drivers={"files": lambda: FileSessionStore(directory)},
+        stores={"ephemeral": "files", "durable": "files"},
+    )
+    session = harness.for_(Participant("User", 1)).session("host")
+    session.thread().record(
+        [
+            {
+                "type": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "h-1", "name": "lookup", "arguments": RAW},
+                    {"id": "h-2", "name": "lookup", "arguments": ACCEPTED_RAW},
+                    {"id": "h-3", "name": "ping", "arguments": "0"},
+                ],
+                "additional_content": {
+                    "output_items": [
+                        {
+                            "type": "function_call",
+                            "id": "fc_h1",
+                            "call_id": "h-1",
+                            "name": "lookup",
+                            "arguments": RAW,
+                        },
+                        {
+                            "type": "custom_tool_call",
+                            "id": "ct_h",
+                            "call_id": "custom-h",
+                            "name": "note",
+                            "input": FREE_TEXT,
+                        },
+                    ],
+                    "meta": dict(UNRELATED),
+                },
+            }
+        ]
+    )
+    row = session.thread().messages()[0].message
+    assert row["tool_calls"][0]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
+    assert row["tool_calls"][0]["arguments_malformed"] is True
+    assert row["tool_calls"][1]["arguments"] == {"city": "SECRET-OK-TEXT"}
+    assert row["tool_calls"][2]["arguments"] == {}
+    items = row["additional_content"]["output_items"]
+    assert items[0]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
+    assert items[1]["input"] == FREE_TEXT
+    assert row["additional_content"]["meta"] == UNRELATED
+    assert [s for s in _strings(directory) if RAW in s or ACCEPTED_RAW_MARK in s] == []
