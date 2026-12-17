@@ -160,16 +160,36 @@ def _race(
     return [outcomes["first"], outcomes["second"]]
 
 
-def test_two_concurrent_decisions_on_one_id_record_exactly_one(
+@pytest.mark.parametrize(
+    ("first", "second", "outcomes", "recorded", "ran"),
+    [
+        # The same answer twice: exactly one is recorded, the other refused.
+        (True, True, ["recorded", "approval_not_pending"], [True], ["x"]),
+        (False, False, ["recorded", "approval_not_pending"], [False], []),
+        # A deny first: the approve finds nothing pending.
+        (False, True, ["recorded", "approval_not_pending"], [False], []),
+        # An approve first: the deny still revokes it, as ANY DENY IS FINAL
+        # (G-401) requires, so both are recorded and the call never runs.
+        (True, False, ["recorded", "recorded"], [True, False], []),
+    ],
+    ids=["approve-approve", "deny-deny", "deny-then-approve", "approve-then-deny"],
+)
+def test_two_concurrent_decisions_on_one_id_are_serialised_and_a_deny_wins(
+    first: bool,
+    second: bool,
+    outcomes: list[str],
+    recorded: list[bool],
+    ran: list[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rig = Rig()
     approval = rig.pause()
 
-    outcomes = _race(rig, approval, True, False, monkeypatch)
+    assert _race(rig, approval, first, second, monkeypatch) == outcomes
+    assert [decision["approved"] for decision in rig.decisions()] == recorded
 
-    assert sorted(outcomes) == ["approval_not_pending", "recorded"]
-    assert len(rig.decisions()) == 1
+    rig.agent.send(rig.session, "")
+    assert rig.ran == ran
 
 
 def _record(rig: Rig, decisions: list[dict[str, Any]], separate: bool) -> None:
