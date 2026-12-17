@@ -14,6 +14,7 @@ emitted for it.
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -86,8 +87,14 @@ class _Probe:
         return "ran:" + self.name
 
 
-def _world(fault: bool = True, deny: tuple[str, ...] = ()) -> Resumed:
-    world = World()
+def _world(
+    fault: bool = True,
+    deny: tuple[str, ...] = (),
+    names: list[str] | None = None,
+    revoked: str = "lookup",
+) -> Resumed:
+    names = NAMES if names is None else names
+    world = World(handlers=dict.fromkeys(names, 0))
 
     def client(_request: Any) -> LlmResponse:
         world.requests += 1
@@ -95,7 +102,7 @@ def _world(fault: bool = True, deny: tuple[str, ...] = ()) -> Resumed:
             return LlmResponse(
                 text="",
                 finish_reason="tool_calls",
-                tool_calls=[LlmToolCall(f"c-{name}", name, {}) for name in NAMES],
+                tool_calls=[LlmToolCall(f"c-{name}", name, {}) for name in names],
             )
         return LlmResponse(text="done", finish_reason="stop")
 
@@ -105,15 +112,15 @@ def _world(fault: bool = True, deny: tuple[str, ...] = ()) -> Resumed:
             "modes": {
                 "lead": {
                     "system_prompt": "Lead.",
-                    "tools": NAMES,
+                    "tools": names,
                     "max_steps": 8,
                     "subagents": {"worker": {"mode": "work", "max_steps": 6}},
                 },
                 "work": {
                     "system_prompt": "Work.",
-                    "tools": NAMES,
+                    "tools": names,
                     "max_steps": 8,
-                    "requires_approval": NAMES,
+                    "requires_approval": names,
                 },
             },
         }
@@ -121,7 +128,7 @@ def _world(fault: bool = True, deny: tuple[str, ...] = ()) -> Resumed:
     authorizer = ToolAuthorizer(
         enabled=True,
         offer=lambda session, tool: True,
-        call=lambda session, tool, args: tool.name != "lookup" or world.granted,
+        call=lambda session, tool, args: tool.name != revoked or world.granted,
     )
     store = FaultyStore(tempfile.mkdtemp(prefix="g500-"))
     harness = PrismHarness(
@@ -131,7 +138,7 @@ def _world(fault: bool = True, deny: tuple[str, ...] = ()) -> Resumed:
     events = HarnessEvents()
     events.listen(world.events.append)
     registry = ToolRegistry()
-    for name in NAMES:
+    for name in names:
         registry.register(_Probe(name, world))
     runtime = AgentRuntime(
         client=client, modes=modes, tools=registry, authorizer=authorizer, events=events
@@ -153,7 +160,7 @@ def _world(fault: bool = True, deny: tuple[str, ...] = ()) -> Resumed:
     # Revoke B, approve B, C and D (or deny those named), and fail the
     # answers' write on resume 1.
     world.granted = False
-    for name, approval_id in zip(NAMES, ids, strict=True):
+    for name, approval_id in zip(names, ids, strict=True):
         denied = name in deny
         record_approval(child(), approval_id, not denied, "not this one" if denied else None)
     mark = len(world.events)
@@ -187,7 +194,7 @@ def test_a_later_send_runs_none_of_the_approvals_the_failed_run_consumed(prompt:
     assert w.world.handlers == dict.fromkeys(NAMES, 0)
     if prompt == "":
         rows = json.dumps([m.message for m in w.child().thread().messages()])
-        assert "Not run: the run this approval was decided into ended failed." in rows
+        assert "Not run: the run this call was approved in ended failed." in rows
 
 
 def test_a_person_denial_in_the_failed_step_stays_a_person_denial() -> None:
@@ -237,3 +244,79 @@ def test_an_approval_recorded_after_a_run_failed_on_its_ungated_batch_still_runs
 
     assert world.ran_with.count(("lookup", {"n": 5})) == 1
     assert world.ran_with.count(("echo", {"n": 1})) == 1
+
+
+def test_a_missing_run_record_fails_closed() -> None:
+    """The record of the run an approval was decided into is missing or aged
+    out (G-500): the resume fails closed, and C and D never run."""
+    w = _world()
+    assert w.store.faults > 0
+    key = w.child().key()
+    w.store.forget(f"{key}:failed-runs")
+    w.store.forget(f"{key}:run-trees")
+    try:
+        w.runtime.send(w.child(), "")
+    except HarnessError:
+        pass
+
+    assert w.world.handlers == dict.fromkeys(NAMES, 0)
+    rows = json.dumps([m.message for m in w.child().thread().messages()])
+    assert "Not run: the run this call was approved in ended failed." in rows
+
+
+def test_finding_2_alpha_bravo_charlie_delta() -> None:
+    """The scenario of the reference: alpha approved, bravo approved then
+    revoked, charlie denied by the host, delta approved. The resume is a NEW
+    run that fails: only delta gets a policy tool_denied; bravo gets none, and
+    charlie keeps the person denial."""
+    w = _world(
+        fault=False,
+        names=["alpha", "bravo", "charlie", "delta"],
+        revoked="bravo",
+        deny=("charlie",),
+    )
+    started = [e.run_id for e in w.world.events if e.type == "run.started"]
+    failed = next(e for e in w.resumed if e.type == "run.failed")
+
+    assert isinstance(w.first, HarnessError) and w.first.code == "call_not_authorized"
+    assert failed.run_id not in started[:1]
+    results = {
+        r["tool_name"]: r["result"]
+        for m in w.child().thread().messages()
+        for r in m.message.get("tool_results") or []
+    }
+    assert results == {
+        "alpha": "ran:alpha",
+        "bravo": "Not run: this call to bravo is not authorized.",
+        "charlie": "not this one",
+        "delta": (
+            "Not run: an earlier call in this step was refused by the tool"
+            " authorization policy, and the subagent run ended."
+        ),
+    }
+    denied = [e for e in w.resumed if e.type == "tool_denied"]
+    assert [e for e in denied if e.tool == "bravo"] == []
+    assert [e.tool for e in denied if e.decided_by == "policy"] == ["delta"]
+    policy = HarnessEvents.to_dict(next(e for e in denied if e.tool == "delta"))
+    digest = policy.pop("args_digest")
+    assert isinstance(digest, str) and re.fullmatch("sha256:[0-9a-f]{64}", digest)
+    assert policy == {
+        "type": "tool_denied",
+        "run_id": failed.run_id,
+        "session_key": w.child().key(),
+        "policy_revision": "",
+        "server": None,
+        "tool": "delta",
+        "decided_by": "policy",
+        "harness_agent": None,
+    }
+    assert [e.type for e in w.resumed if e.type.startswith("run.")][-1] == "run.failed"
+    print(
+        "G500-PY-RESUME "
+        + json.dumps(
+            [
+                e.type + (f":{e.tool}:{e.decided_by}" if hasattr(e, "decided_by") else "")
+                for e in w.resumed
+            ]
+        )
+    )
