@@ -11,11 +11,12 @@ from __future__ import annotations
 import json
 import math
 import tempfile
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
 from prism_harness import (
+    AgentMode,
     AgentRuntime,
     FileSessionStore,
     HarnessError,
@@ -205,3 +206,118 @@ def test_reads_parameters_as_schema_and_holds_it_to_the_same_rules() -> None:
 
     outcome, _ = offer(SchemaTool(as_schema=lambda: {"type": "object", "run": lambda: "x"}))
     assert refused(outcome)
+
+
+# The reviewer's subclass probes: a value is converted with its BASE type's own
+# method, then checked and measured as converted, so an override never decides
+# what is counted or what the client receives.
+
+
+class SneakyStr(str):
+    def __str__(self) -> str:
+        return "x" * 5_000_000
+
+
+class ProtoKey(str):
+    def __eq__(self, other: object) -> bool:
+        return False
+
+    __hash__ = str.__hash__
+
+    def __str__(self) -> str:
+        return "__proto__"
+
+
+class DisguisedProto(str):
+    def __eq__(self, other: object) -> bool:
+        return False
+
+    __hash__ = str.__hash__
+
+
+class NanFloat(float):
+    def __float__(self) -> float:
+        return math.nan
+
+
+class GrowingInt(int):
+    calls = 0
+
+    def __int__(self) -> int:
+        GrowingInt.calls += 1
+        return 1 if GrowingInt.calls == 1 else 10**4000
+
+
+class Mutator(str):
+    target: ClassVar[dict[Any, Any]] = {}
+
+    def __str__(self) -> str:
+        Mutator.target["z"] = 1
+        return str.__str__(self)
+
+
+def schema_of(as_schema: Any) -> Any:
+    outcome, requests = offer(SchemaTool(as_schema=as_schema))
+    if isinstance(outcome, HarnessError):
+        return outcome
+    return requests[0].tools[0].parameters
+
+
+def test_a_str_subclass_value_is_copied_as_its_base_value() -> None:
+    copied = schema_of(lambda: {"k": SneakyStr("a")})
+
+    assert copied == {"k": "a"}
+    assert type(copied["k"]) is str
+
+
+def test_a_str_subclass_key_is_copied_as_its_base_value() -> None:
+    copied = schema_of(lambda: {ProtoKey("safe"): {"polluted": True}})
+    assert list(copied) == ["safe"]
+    assert all(type(key) is str for key in copied)
+
+    disguised = schema_of(lambda: {DisguisedProto("__proto__"): {"polluted": True}, "k": 1})
+    assert disguised == {"k": 1}
+
+
+def test_a_float_subclass_is_copied_as_its_base_value() -> None:
+    copied = schema_of(lambda: {"n": NanFloat(1.0)})
+
+    assert copied == {"n": 1.0}
+    assert type(copied["n"]) is float
+
+
+def test_an_int_subclass_is_copied_as_its_base_value() -> None:
+    GrowingInt.calls = 0
+    copied = schema_of(lambda: {"n": GrowingInt(1)})
+
+    assert copied == {"n": 1}
+    assert type(copied["n"]) is int
+
+
+def test_an_int_too_long_to_write_is_json_value_refused() -> None:
+    assert refused(schema_of(lambda: {"n": 10**5000}))
+
+
+def test_a_key_cannot_mutate_the_map_while_it_is_copied() -> None:
+    def build() -> dict[Any, Any]:
+        target: dict[Any, Any] = {}
+        Mutator.target = target
+        target[Mutator("a")] = 1
+        target["b"] = 2
+        return target
+
+    copied = schema_of(build)
+
+    assert copied == {"a": 1, "b": 2}
+    assert "z" not in Mutator.target
+
+
+def test_a_mode_built_directly_refuses_and_copies_its_provider_options() -> None:
+    with pytest.raises(HarnessError) as raised:
+        AgentMode("direct", "", [], [], 1, provider_options={"t": math.nan})
+    assert raised.value.code == "json_value_refused"
+
+    declared: dict[str, Any] = {"t": {"x": 1}}
+    mode = AgentMode("direct", "", [], [], 1, provider_options=declared)
+    declared["t"]["x"] = 2
+    assert mode.provider_options == {"t": {"x": 1}}
