@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, ParamSpec, TypeVar
 
+from prism_harness.plain import read_once, stored_form
 from prism_harness.tool_arguments import arguments_as_json, usable_arguments
 from prism_harness.tool_policy import args_digest
 
@@ -849,7 +850,11 @@ def _provider_items(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     for row in placed:
         if row.get("type") == COPIED_ROW:
             continue  # nothing but a copy: no row, never sent
-        if row.get("type") != "assistant" or row.get(HARNESS) is True:
+        if row.get(HARNESS) is True:
+            out.append(row)
+            continue
+        row = _host_row_sent(row)
+        if row.get("type") != "assistant":
             out.append(row)
             continue
         sent = _own_provider_content(row)
@@ -894,9 +899,9 @@ def _own_provider_content(row: Mapping[str, Any]) -> dict[str, Any]:
       it (after the last ``fallback`` block) are the row's calls, and the
       text blocks are the row's text. An unknown tool-shaped item fails the
       match closed (coordinator ruling, round 18);
-    - ``provider_tool_calls`` and ``provider_tool_results`` are never sent:
-      a host cannot show that a server tool's call or result is one the
-      provider made, whichever call it names."""
+    - ``provider_tool_calls`` and ``provider_tool_results``, and any
+      provider content with a block or item type a host row may not carry,
+      are already gone (:func:`_host_row_sent`)."""
     sent = dict(row)
     extra = row.get("additional_content")
     content: dict[str, Any] = dict(extra) if isinstance(extra, dict) else {}
@@ -914,14 +919,63 @@ def _own_provider_content(row: Mapping[str, Any]) -> dict[str, Any]:
     blocks = content.get("content_blocks")
     if isinstance(blocks, list) and not _content_blocks_own(blocks, multiset, text):
         content.pop("content_blocks")
-    for key in _PROVIDER_TOOL_LISTS:
-        content.pop(key, None)
     sent["additional_content"] = content
     return sent
 
 
 #: A server tool's stored call and result lists: never sent from a host row.
 _PROVIDER_TOOL_LISTS = ("provider_tool_calls", "provider_tool_results")
+
+#: The only block and item types a host row's provider content may carry,
+#: matched exactly (an exact ``str``, equal to one of these), as ONE
+#: definition: ``content_blocks`` and ``output_items``.
+_HOST_CONTENT_TYPES: dict[str, frozenset[str]] = {
+    "content_blocks": frozenset(
+        {"text", "thinking", "redacted_thinking", "tool_use", "tool_result", "fallback"}
+    ),
+    "output_items": frozenset({"message", "reasoning", "function_call", "function_call_output"}),
+}
+
+
+def _known_entries(listed: object, allowed: frozenset[str]) -> bool:
+    """Whether ``listed`` is absent, or a list whose every entry is an object
+    whose ``type`` is exactly a ``str`` in ``allowed``."""
+    if listed is None:
+        return True
+    if not isinstance(listed, list):
+        return False
+    for entry in listed:
+        if not isinstance(entry, dict):
+            return False
+        kind = entry.get("type")
+        if type(kind) is not str or kind not in allowed:
+            return False
+    return True
+
+
+def _host_row_sent(row: Mapping[str, Any]) -> dict[str, Any]:
+    """A host row (any type) as it is sent: a fresh JSON-form copy, never
+    the row itself, whose ``additional_content`` carries no
+    ``provider_tool_calls`` or ``provider_tool_results``, and no
+    ``content_blocks``, ``output_items`` or thinking (``thinking``,
+    ``thinking_signature``, ``thinking_blocks``) at all when either list
+    holds an entry whose type is not one of :data:`_HOST_CONTENT_TYPES`
+    (a server tool's block or item, an unknown, missing or non-``str``
+    type), or either is present and not a list: the row is then sent as its text and tool calls. Every other key
+    is kept. Rows the harness wrote never come here."""
+    sent: dict[str, Any] = read_once(row)
+    extra = sent.get("additional_content")
+    if isinstance(extra, dict):
+        for key in _PROVIDER_TOOL_LISTS:
+            extra.pop(key, None)
+        if not all(
+            _known_entries(extra.get(key), allowed) for key, allowed in _HOST_CONTENT_TYPES.items()
+        ):
+            # A list that is not a list, or any type outside the sets.
+            for key in (*_HOST_CONTENT_TYPES, *_REASONING_KEYS):
+                extra.pop(key, None)
+    copied: dict[str, Any] = stored_form(sent)
+    return copied
 
 
 def _carries_reasoning(content: Mapping[str, Any], calls: list[dict[str, Any]]) -> bool:

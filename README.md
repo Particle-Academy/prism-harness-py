@@ -937,7 +937,14 @@ A row whose `tool_calls` holds no object call is not a step for any reader.
 A host's assistant row is sent with only its own provider content: reasoning
 the harness cannot verify, and provider items or blocks that are not exactly
 its text and its calls, are dropped. Its provider tool calls and results
-(`provider_tool_calls`, `provider_tool_results`) are never sent. A host call that carries an earlier
+(`provider_tool_calls`, `provider_tool_results`) are never sent, from a host
+row of any type. A host row keeps its `content_blocks`, `output_items` and
+thinking only when every block type is exactly one of `text`, `thinking`,
+`redacted_thinking`, `tool_use`, `tool_result`, `fallback` and every item type
+exactly one of `message`, `reasoning`, `function_call`,
+`function_call_output`; any other type (a server tool's block or item, an
+unknown, missing or non-string type) drops all three, and the row is sent as
+its text and tool calls. A host call that carries an earlier
 call's id, tool and arguments is a copy, whether the earlier call is still
 open or already answered: sent again, its id would appear twice in one
 request, and a provider that requires unique call ids refuses that request.

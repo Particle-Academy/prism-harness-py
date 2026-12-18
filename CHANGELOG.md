@@ -68,6 +68,15 @@
   layout that cannot be built sends nothing and records nothing.
 - A host row's provider tool calls and results are not sent; rows the harness
   wrote are sent unchanged.
+- A host row of any type keeps its `content_blocks`, `output_items` and
+  thinking only when every block type is exactly one of `text`, `thinking`,
+  `redacted_thinking`, `tool_use`, `tool_result`, `fallback` and every item
+  type exactly one of `message`, `reasoning`, `function_call`,
+  `function_call_output`. Any other type, including a server tool's block or
+  item, drops all three and the row is sent as its text and tool calls. Each
+  host row is sent as a fresh plain copy.
+- A host row's `additional_content` is read once when it is recorded, and
+  that copy is both checked and stored.
 - A `CacheMarksDropped` event (`cache.marks_dropped`), once per run that
   drops any of the harness's own cache marks, with the same `{mark, reason}`
   codes as `layout["dropped"]` and no prompt text. A run that drops none
