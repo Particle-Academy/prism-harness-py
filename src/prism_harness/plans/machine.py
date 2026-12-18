@@ -428,6 +428,11 @@ def _reconcile_agent_step(
 # ---------------------------------------------------------------------------
 
 
+#: The reason a plan blocks when a person cancelled its step's run.
+#: resume() continues it.
+RUN_CANCELLED = "run_cancelled"
+
+
 def prepare(
     plan: Plan,
     run_failed: bool,
@@ -435,15 +440,55 @@ def prepare(
     now: int,
     run_id: str | None,
     budget_exhausted: bool = False,
+    run_cancelled: bool = False,
+    held_cancelled: bool = False,
 ) -> tuple[Plan, list[str | None]]:
     """Settle the previous head from persisted state, check the limits, and
     choose what happens next. Returns the plan and an outcome: ``[run, stepId]``,
     ``[waiting, stepId]``, ``[blocked, reason]``, ``[done, None]`` or
-    ``[not_active, status]``."""
+    ``[not_active, status]``.
+
+    ``run_cancelled``: the session's run reads cancelled.
+    ``held_cancelled``: the head step is held on approvals that all read
+    cancelled, because a person cancelled the run that asked for them."""
     if plan["status"] != "active":
         return plan, ["not_active", plan["status"]]
     original = plan
-    plan = _settle(deepcopy(plan), run_failed, limits)
+    plan = deepcopy(plan)
+    # The head step is held on approvals whose run a person cancelled.
+    # Nobody can answer them, so the step goes back to todo and the plan
+    # stops, once, as for a cancelled turn; resume() then starts it again
+    # with a new run.
+    head = head_index(plan)
+    cancelled_hold = (
+        held_cancelled
+        and head is not None
+        and plan["steps"][head]["owner"] == "agent"
+        and plan["steps"][head]["state"] == "held"
+    )
+    if cancelled_hold and head is not None:
+        step = plan["steps"][head]
+        step["supersededApprovalIds"] = list(
+            dict.fromkeys([*step["supersededApprovalIds"], *step["approvalIds"]])
+        )
+        step["approvalIds"] = []
+        step["state"] = "todo"
+        step["claim"] = None
+        step["report"] = None
+        step["lastSettle"] = "run_failed"
+    # The head step's own turn was cancelled by a person. The step
+    # goes back to todo and the plan stops, once: the next advance does not
+    # quietly start a new run the person just asked to stop.
+    head = head_index(plan)
+    cancelled_turn = (
+        run_cancelled
+        and head is not None
+        and plan["steps"][head]["owner"] == "agent"
+        and plan["steps"][head]["state"] == "running"
+    )
+    plan = _settle(plan, run_failed or run_cancelled, limits)
+    if (cancelled_turn or cancelled_hold) and plan["status"] == "active":
+        plan = _block(plan, RUN_CANCELLED)
 
     head = head_index(plan)
     outcome: list[str | None]
