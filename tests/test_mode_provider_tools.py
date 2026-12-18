@@ -750,7 +750,7 @@ def test_refuses_options_that_hide_a_tool_key_from_a_membership_check(
 ) -> None:
     for declared in (
         {"type": "web_fetch_20250910", "options": _Hiding(hidden)},
-        HostProviderTool("web_fetch_20250910", "web_fetch", _Hiding(hidden)),
+        HostProviderTool("web_fetch_20250910", "web_fetch", _Hiding(hidden)),  # type: ignore[arg-type]
     ):
         with pytest.raises(HarnessError) as refused:
             AgentMode(

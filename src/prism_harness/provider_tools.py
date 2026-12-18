@@ -108,17 +108,17 @@ def normalise_provider_tools(mode: str, declared: object) -> list[dict[str, Any]
             or type_ == ""
             or (name is not None and (type(name) is not str or name == ""))
             or not isinstance(options, Mapping)
-            # The options are spread over ``type`` and ``name`` by core:
-            # either key would send a tool other than the one the allow-list
-            # matched.
-            or "type" in options
-            or "name" in options
         ):
             raise _malformed(mode)
         try:
             copied = _plain(options, 0)
         except _Malformed:
             raise _malformed(mode) from None
+        # The options are spread over ``type`` and ``name`` by core: either
+        # key would send a tool other than the one the allow-list matched.
+        # Checked on the plain copy, which is what is sent.
+        if "type" in copied or "name" in copied:
+            raise _malformed(mode)
         tool = {"type": type_, "name": name, "options": copied}
         identity = provider_tool_identity(tool)
         if identity in seen:
