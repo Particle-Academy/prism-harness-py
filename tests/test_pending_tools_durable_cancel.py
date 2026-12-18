@@ -179,7 +179,9 @@ def test_a_waiting_run_whose_cancel_could_not_settle_never_settles_a_call_as_don
     finally:
         let_go()
     assert _stored_status(world) == "awaiting_tool"
-    assert _cancelled_events(world, held.run_id) == 0
+    # The cancel announced the run's one run.cancelled itself, as every port
+    # does; the settle that ends it later announces nothing more.
+    assert _cancelled_events(world, held.run_id) == 1
 
     if reached_by == "complete":
         outcome = runtime.complete_tool(world.session, writer.capabilities[0], "the doc")

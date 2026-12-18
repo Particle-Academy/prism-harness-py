@@ -3398,7 +3398,8 @@ class AgentRuntime:
         every pending call settles "Tool call was interrupted, it may have
         run", the held step is recorded, held tasks return to their worker,
         and the run ends ``cancelled``, announced with ``run.cancelled`` by
-        whichever caller's write ended it. It never resumes; only the hashes
+        whichever caller's write ended it, unless its own cancel already
+        announced it. It never resumes; only the hashes
         stay, so a late completion reads ``already_done``. A run that is not
         waiting, or not cancelled, is left alone. While another request holds
         the session lock it raises ``session_locked`` having written nothing.

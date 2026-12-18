@@ -43,6 +43,13 @@
   and then see the run done, or, past the wait, refuses it
   (`session_locked`) with nothing written, and the next caller to reach the
   run finishes it.
+- A waiting run cancelled directly announces `run.cancel_requested` and then
+  `run.cancelled` from the cancel itself, even when its calls must wait for a
+  busy session to settle; the settle that later ends it announces nothing
+  more. The one announcement is claimed in a durable record beside the
+  cancel flags, `<sessionKey>:cancel-announced` =
+  `{"runs": {"<runId>": "<iso8601>"}}`, newest 20 kept, so the events match
+  the other language ports.
 
 - A durable, cross-process cancel (G-285): `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
