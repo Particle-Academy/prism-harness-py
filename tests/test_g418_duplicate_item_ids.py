@@ -315,7 +315,8 @@ def test_a_host_repeat_of_an_answered_call_under_its_id_is_a_copy_and_its_other_
 @pytest.mark.parametrize("provider", PROVIDERS)
 def test_a_host_row_reusing_an_id_with_other_arguments_keeps_both_calls(provider: str) -> None:
     """One host row, h1 shout {} and h1 shout {value: b}, no earlier copy:
-    both are calls (G-392), each answered once in its own run, each under
+    both are calls (a repeated id merges nothing), each answered once in
+    its own run, each under
     its own wire id."""
     session, runtime, requests, _ = parked(provider)
     host_turn(
