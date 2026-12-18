@@ -65,9 +65,13 @@
   subclass with `inconsistent_host_value`).
 - `AgentRuntime.send()` takes a keyword-only `actor` (default None: nobody),
   who the turn runs as, refused the same way when it is not a non-empty plain
-  `str`. A turn resumed after its pending tools settle runs as whoever
-  settled the last call through `complete_tool()` or `expire_pending_tools()`,
-  and as nobody when the host or an expiry did. A held step's resume record
+  `str`. A turn resumed after its pending tools settle runs as the `actor`
+  passed to the `complete_tool()` or `expire_pending_tools()` call that
+  settled its last call, and as nobody when that actor is `"host"` (the
+  default, or the same string passed explicitly) or when that
+  `complete_tool()` found its call, or another call of the step, already past
+  its deadline. A held step's
+  resume record
   keeps who its turn ran as under `actor` (never read back) and the named
   agent it spends as under `agent` (renamed from `actor`; still checked
   against the session's agent before a resume).
