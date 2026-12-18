@@ -32,6 +32,7 @@ from prism_harness import (
     Session,
     ToolRegistry,
 )
+from prism_harness.thread import WRITTEN_BY_HARNESS
 
 
 @pytest.fixture(autouse=True)
@@ -565,8 +566,11 @@ def test_drops_marks_held_in_a_stored_provider_tool_list_when_the_row_is_read_ba
                             ],
                         },
                     },
-                    "run_id": None,
+                    # The harness's own step from an earlier run: only such a
+                    # step is sent with provider tool lists for no call of its own.
+                    "run_id": "run-earlier",
                     "recorded_at": "2026-01-01T00:00:00+00:00",
+                    WRITTEN_BY_HARNESS: True,
                 },
             ]
         },

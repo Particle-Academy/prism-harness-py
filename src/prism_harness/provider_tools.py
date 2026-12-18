@@ -104,9 +104,9 @@ def normalise_provider_tools(mode: str, declared: object) -> list[dict[str, Any]
             raise _malformed(mode)
         options = {} if options is None else options
         if (
-            not isinstance(type_, str)
+            type(type_) is not str
             or type_ == ""
-            or (name is not None and (not isinstance(name, str) or name == ""))
+            or (name is not None and (type(name) is not str or name == ""))
             or not isinstance(options, Mapping)
             # The options are spread over ``type`` and ``name`` by core:
             # either key would send a tool other than the one the allow-list
@@ -134,7 +134,7 @@ def requested_provider_tools(names: object) -> list[str] | None:
     """A run's override, checked at entry: None, or a list of nonempty names."""
     if names is None:
         return None
-    if not isinstance(names, list) or any(not isinstance(n, str) or n == "" for n in names):
+    if not isinstance(names, list) or any(type(n) is not str or n == "" for n in names):
         raise malformed_override()
     return list(names)
 
@@ -147,6 +147,8 @@ def provider_tools_for_run(
     mode's order, each sent once."""
     declared = mode.provider_tools
     if requested is not None:
+        if any(type(name) is not str for name in requested):
+            raise malformed_override()
         identities = [provider_tool_identity(tool) for tool in declared]
         for name in requested:
             if name not in identities:
@@ -174,20 +176,31 @@ def provider_tool_marks(tools: Sequence[Mapping[str, Any]]) -> list[dict[str, st
 
 def _plain(value: object, depth: int) -> Any:
     """A copy holding only plain data: str, int, finite float, bool, None, and
-    lists and string-keyed maps of them. Anything else is refused."""
+    lists and string-keyed maps of them. Anything else is refused.
+
+    Keys must be plain text. A scalar of a subclass is copied to its plain
+    value with the base type's own method, so nothing the host's class
+    defines (a comparison, a conversion) is held or reaches a request."""
     if depth > _MAX_DEPTH:
         raise _Malformed
     if isinstance(value, Mapping):
         copy: dict[str, Any] = {}
         for key, child in value.items():
-            if not isinstance(key, str):
+            if type(key) is not str:
                 raise _Malformed
             copy[key] = _plain(child, depth + 1)
         return copy
     if isinstance(value, list):
         return [_plain(child, depth + 1) for child in value]
-    if isinstance(value, float) and not math.isfinite(value):
-        raise _Malformed
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if value is None or type(value) is bool:
         return value
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        number = float.__float__(value)
+        if not math.isfinite(number):
+            raise _Malformed
+        return number
     raise _Malformed

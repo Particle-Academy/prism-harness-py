@@ -59,10 +59,12 @@ class CachePolicy:
     key: str = "auto"
 
     def __post_init__(self) -> None:
+        # Plain text only: a str subclass can answer any comparison as it
+        # likes, so it could pass for a narrower value than it is.
         if (
-            not isinstance(self.system, str)
-            or not isinstance(self.conversation, str)
-            or not isinstance(self.key, str)
+            type(self.system) is not str
+            or type(self.conversation) is not str
+            or type(self.key) is not str
             or self.system not in _SYSTEM
             or self.conversation not in _CONVERSATION
             or self.key not in _KEY
@@ -84,7 +86,7 @@ class CachePolicy:
         if not isinstance(declared, Mapping):
             raise HarnessError(ErrorCode.MODE_MALFORMED, _MALFORMED)
         for name in declared:
-            if name not in ("system", "conversation", "key"):
+            if type(name) is not str or name not in ("system", "conversation", "key"):
                 raise HarnessError(ErrorCode.MODE_MALFORMED, _MALFORMED)
         defaults = cls.defaults(sensitive)
         system = declared.get("system")

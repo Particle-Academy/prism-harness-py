@@ -24,6 +24,7 @@
 ### Added: provider tools per mode
 
 - Provider tools per mode (`provider_tools`, such as Anthropic's `web_fetch`). They are off unless a mode declares them, and every model request of the run carries them as `request.provider_tools`. A session may narrow them by name (`using_provider_tools()`) and never add one; an undeclared name is refused with `provider_tool_undeclared`. A `cache_control` in their options counts against the four cache marks.
+- A provider tool's `type` and `name`, an option key, and a run's names must be plain text (`str`, not a subclass); anything else is refused. Option values reach the request as plain copies (`str`, `int`, `float`, `bool`, `None`), whatever class the host passed.
 
 ### Added: prompt caching as intent
 
@@ -43,6 +44,9 @@
   `cache_policy_widened` before anything is sent, for every provider and
   whatever value holds the option. Context is Stable only by an explicit
   `true`.
+- A cache policy's values must be plain text (`str`, not a subclass);
+  anything else is refused with `mode_malformed`, and a stored session policy
+  holding one reads as the narrowest policy.
 - Each request carries its own copy of the layout: a client that edits it
   never changes a later step of the same run.
 - `system_prompt` is unchanged, so a client that does not read the layout behaves as
@@ -61,6 +65,9 @@
   kept byte for byte.
 - The layout is built once per run and each model call gets one copy; a
   layout that cannot be built sends nothing and records nothing.
+- A host row's provider tool calls and results are sent only for the row's
+  own calls, as its other provider content is. Rows the harness wrote are sent
+  unchanged.
 - A `CacheMarksDropped` event (`cache.marks_dropped`), once per run that
   drops any of the harness's own cache marks, with the same `{mark, reason}`
   codes as `layout["dropped"]` and no prompt text. A run that drops none

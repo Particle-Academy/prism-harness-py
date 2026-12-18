@@ -893,7 +893,10 @@ def _own_provider_content(row: Mapping[str, Any]) -> dict[str, Any]:
       tool-shaped blocks (every ``*tool_use`` type) of the model that served
       it (after the last ``fallback`` block) are the row's calls, and the
       text blocks are the row's text. An unknown tool-shaped item fails the
-      match closed (coordinator ruling, round 18)."""
+      match closed (coordinator ruling, round 18);
+    - ``provider_tool_calls`` and ``provider_tool_results`` stay only when
+      every entry belongs to one of the row's own calls (a call's ``id``, a
+      result's ``tool_use_id``)."""
     sent = dict(row)
     extra = row.get("additional_content")
     content: dict[str, Any] = dict(extra) if isinstance(extra, dict) else {}
@@ -911,8 +914,33 @@ def _own_provider_content(row: Mapping[str, Any]) -> dict[str, Any]:
     blocks = content.get("content_blocks")
     if isinstance(blocks, list) and not _content_blocks_own(blocks, multiset, text):
         content.pop("content_blocks")
+    own_ids = {call["id"] for call in calls if type(call.get("id")) is str and call["id"] != ""}
+    for key, field in _PROVIDER_TOOL_LISTS:
+        if key in content and not _provider_tool_list_own(content[key], field, own_ids):
+            content.pop(key)
     sent["additional_content"] = content
     return sent
+
+
+#: A server tool's stored call and result lists, each with the field that
+#: names the call an entry belongs to.
+_PROVIDER_TOOL_LISTS = (("provider_tool_calls", "id"), ("provider_tool_results", "tool_use_id"))
+
+
+def _provider_tool_list_own(entries: object, field: str, own_ids: set[str]) -> bool:
+    """Whether a host row's provider tool calls or results are its own: a list
+    whose every entry names one of the row's own calls. Anything else (an entry
+    for another call, one naming no call, a value that is no list) is another
+    response's, and the whole list is not sent."""
+    if not isinstance(entries, list):
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return False
+        named = entry.get(field)
+        if type(named) is not str or named not in own_ids:
+            return False
+    return True
 
 
 def _carries_reasoning(content: Mapping[str, Any], calls: list[dict[str, Any]]) -> bool:
