@@ -6,6 +6,7 @@ import json
 import math
 import re
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import Any
 
 # The deepest nesting accepted. A provider wraps the arguments in its own request
@@ -178,3 +179,89 @@ def _escape_control_characters_in_strings(raw: str) -> str:
             in_string = not in_string
 
     return "".join(result)
+
+
+#: The bounds of a whole number the reference holds as an integer; past them
+#: it holds a double.
+_INT64 = (-(2**63), 2**63 - 1)
+
+
+def arguments_as_json(arguments: Mapping[str, Any]) -> str:
+    """The canonical JSON text of a call's usable arguments, byte for byte as
+    the reference core writes it (``ToolCall::argumentsAsJson()``: PHP's
+    ``json_encode`` with no flags). No spaces; ``/`` escaped; every non-ASCII
+    character escaped, as surrogate pairs above the BMP (U+2028 and U+2029
+    included); a number as a PHP double prints (:func:`_php_number`), a whole
+    number outside 64 bits held as a double. Iterative, so deep arguments
+    cannot overflow the call stack."""
+    out: list[str] = []
+    # Each entry: (True, text already decided) or (False, a value to write).
+    stack: list[tuple[bool, Any]] = [(False, dict(arguments))]
+    while stack:
+        literal, value = stack.pop()
+        if literal:
+            out.append(value)
+            continue
+        if isinstance(value, Mapping):
+            parts: list[tuple[bool, Any]] = [(True, "{")]
+            for index, (key, item) in enumerate(value.items()):
+                if index:
+                    parts.append((True, ","))
+                parts.append((True, _php_string(str(key)) + ":"))
+                parts.append((False, item))
+            parts.append((True, "}"))
+            stack.extend(reversed(parts))
+        elif isinstance(value, list):
+            parts = [(True, "[")]
+            for index, item in enumerate(value):
+                if index:
+                    parts.append((True, ","))
+                parts.append((False, item))
+            parts.append((True, "]"))
+            stack.extend(reversed(parts))
+        elif isinstance(value, str):
+            out.append(_php_string(value))
+        elif value is None:
+            out.append("null")
+        elif isinstance(value, bool):
+            out.append("true" if value else "false")
+        elif isinstance(value, int) and _INT64[0] <= value <= _INT64[1]:
+            out.append(str(value))
+        elif isinstance(value, (int, float)):
+            out.append(_php_number(float(value)))
+        else:
+            raise TypeError(f"not a JSON value: {type(value).__name__}")
+    return "".join(out)
+
+
+def _php_string(text: str) -> str:
+    # ensure_ascii writes lowercase \uXXXX, surrogate pairs above the BMP, and
+    # the same short escapes PHP writes; PHP also escapes the solidus. PHP
+    # leaves DEL (U+007F) raw where ensure_ascii escapes it, so each DEL-free
+    # run is encoded on its own and the runs are joined by a raw DEL; replacing
+    # the escape afterwards would also hit an escaped backslash followed by
+    # the text "u007f".
+    runs = [json.dumps(run, ensure_ascii=True)[1:-1] for run in text.split("\x7f")]
+    return ('"' + "\x7f".join(runs) + '"').replace("/", r"\/")
+
+
+def _php_number(number: float) -> str:
+    """A double as PHP's ``json_encode`` prints it (serialize_precision -1):
+    the shortest digits that round-trip; an integral value with no fraction;
+    the exponent form (``1.0e+20``, ``1.5e-7``: at least one fractional
+    digit, a signed exponent) when the decimal point falls more than three
+    places before the first digit or more than 17 after it."""
+    if number == 0:
+        return "-0" if math.copysign(1.0, number) < 0 else "0"
+    sign = "-" if number < 0 else ""
+    shortest = Decimal(repr(abs(number))).as_tuple()
+    digits = "".join(str(digit) for digit in shortest.digits).rstrip("0") or "0"
+    point = len(shortest.digits) + int(shortest.exponent)
+    if (point < -3) if point < 0 else (point > 17):
+        power = point - 1
+        return f"{sign}{digits[0]}.{digits[1:] or '0'}e{'+' if power >= 0 else '-'}{abs(power)}"
+    if point <= 0:
+        return f"{sign}0.{'0' * -point}{digits}"
+    if point >= len(digits):
+        return f"{sign}{digits}{'0' * (point - len(digits))}"
+    return f"{sign}{digits[:point]}.{digits[point:]}"

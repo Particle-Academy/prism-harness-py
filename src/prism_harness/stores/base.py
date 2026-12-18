@@ -62,6 +62,19 @@ class SessionStore(Protocol):
 
     def forget(self, key: str) -> None: ...
 
+    # OPTIONAL, and deliberately not declared here (a store written against
+    # the earlier contract stays one):
+    #
+    #   def put_if_lease(self, key, payload, lease, ttl_seconds=None) -> bool
+    #
+    # ``put``, but only while ``lease()`` returns True, checked in the SAME
+    # step as the write: atomically, so nothing written to this store can land
+    # between the check and the write. Returns False, having written NOTHING,
+    # when the lease is gone; it raises only for what ``put`` would raise.
+    # The harness uses it for every write it makes under a run lease when the
+    # store offers it; every built-in store does. Without it, the lease is
+    # checked just before the store call instead, and the harness warns once.
+
     def with_lock(
         self,
         key: str,

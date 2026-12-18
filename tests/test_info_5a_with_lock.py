@@ -1,6 +1,6 @@
-"""G-387 round-16 final review (PHP reference: sandbox/g387/info5a-READY.txt).
+"""Tool calls run in this process, and the store lock contract.
 
-Info 5a: in PHP, core runs ``concurrent()`` tools in CHILD PROCESSES, which
+In PHP, core runs ``concurrent()`` tools in CHILD PROCESSES, which
 hold none of the runtime's hooks, so their journal row is written by the
 parent. Python has no such path: every ungated call runs in THIS process and
 thread, one after another, after ONE write of all their started rows. A tool

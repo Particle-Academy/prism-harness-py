@@ -1420,3 +1420,245 @@ PLACEMENT_CELLS = [
 @pytest.mark.parametrize(("phase", "gating", "action"), PLACEMENT_CELLS)
 def test_the_placement_matrix(phase: str, gating: str, action: str) -> None:
     assert _placement(phase, gating, action) == _placement_expected(phase, gating, action)
+
+
+# -- THE ROUND-18 MATRIX ----------------------------------------------------------
+#
+# G-387 round 18: one cell per carried fix or proof of absence. Each cell runs
+# its scenario at the real seam (``AgentRuntime.send``, ``record_approval``,
+# ``thread().record``) and is read by the SAME invariants, from the requests
+# the fake model was sent and the stored thread:
+#
+# - ``valid``: every request answers each call of each step once, in that
+#   step's own result run (the round-17 rule);
+# - ``ids``: no non-empty provider item id twice in one request, through the
+#   OpenAI Responses, Chat Completions and Anthropic maps (G-418), in every
+#   cell whose fake ids are unique per call;
+# - ``ran``: what ran, against the cell's rule;
+# - ``outcomes``: each call of each step the harness wrote has exactly one
+#   stored outcome, once nothing waits on a person.
+
+
+def _r18_observe(
+    requests: list[Any], session: Session, ran: list[tuple[str, Any]]
+) -> dict[str, Any]:
+    from test_g418_duplicate_item_ids import duplicate_ids
+    from test_review_r16_items import misplaced
+
+    from prism_harness.plans.thread_facts import pending_approval_calls
+    from prism_harness.thread_rows import call_results, owned_rows, step_calls
+
+    rows = session.thread().rows()
+    counts: list[int] = []
+    if not pending_approval_calls(rows):
+        for at, row in enumerate(rows):
+            if row.get("harness") is True and step_calls(row):
+                found = call_results(step_calls(row), owned_rows(rows, at))
+                counts.extend(1 if i in found else 0 for i in range(len(step_calls(row))))
+    return {
+        "valid": all(misplaced(list(r.messages)) == [] for r in requests),
+        "ids": [d for r in requests for d in duplicate_ids(r)],
+        "ran": ran,
+        "outcomes": counts,
+    }
+
+
+def _r18_world() -> Any:
+    from test_review_r16_items import Both
+
+    return Both()
+
+
+def say(world: Any, *calls: tuple[str, str, dict[str, Any]]) -> None:
+    from test_repeated_call_ids import say as queue
+
+    queue(world, *calls)
+
+
+def _r18_g418_copy() -> dict[str, Any]:
+    from test_g418_duplicate_item_ids import exact_copy, parked
+
+    session, runtime, requests, counts = parked("openai")
+    approval = session.thread().rows()[1]["tool_approval_requests"][0]["approval_id"]
+    record_approval(session, approval, True)
+    runtime.send(session, "")
+    session.thread().record([exact_copy(session)])
+    runtime.send(session, "Next.")
+    return _r18_observe(requests, session, [("echo", n) for n in range(counts.get("echo", 0))])
+
+
+def _r18_a3() -> dict[str, Any]:
+    world = _r18_world()
+    say(world, ("x", "lookup", {"n": 1}), ("x", "lookup", {"n": 2}))
+    world.text("Done.")
+    world.runtime.send(world.root(), "Go")
+    world.root().thread().record(
+        [
+            {
+                "type": "tool_result",
+                "tool_results": [
+                    {"tool_call_id": "x", "tool_name": "lookup", "args": {"n": 9}, "result": "r9"}
+                ],
+            }
+        ]
+    )
+    world.text("Again.")
+    world.fresh().runtime.send(world.root(), "Next.")
+    return _r18_observe(world.requests, world.root(), world.ran_with)
+
+
+def _r18_newer_approved() -> dict[str, Any]:
+    world = _r18_world()
+
+    def during() -> None:
+        world.root().thread().record(
+            [
+                {
+                    "type": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "h9", "name": "echo", "arguments": {"n": 9}}],
+                    "tool_approval_requests": [{"approval_id": "apr_h9", "tool_call_id": "h9"}],
+                }
+            ]
+        )
+        record_approval(world.root(), "apr_h9", True)
+
+    world.during = during
+    say(world, ("c2", "lookup", {"n": 2}))
+    world.text("Done.")
+    try:
+        world.runtime.send(world.root(), "Go")
+    except HarnessError:
+        pass
+    world.text("Done.")
+    world.fresh().runtime.send(world.root(), "")
+    return _r18_observe(world.requests, world.root(), world.ran_with)
+
+
+def _r18_mid_batch() -> dict[str, Any]:
+    world = _r18_world()
+    world.during = lambda: (
+        world.root()
+        .thread()
+        .record(
+            [
+                {
+                    "type": "tool_result",
+                    "tool_results": [
+                        {
+                            "tool_call_id": "c3",
+                            "tool_name": "lookup",
+                            "args": {"n": 3},
+                            "result": "F",
+                        }
+                    ],
+                }
+            ]
+        )
+    )
+    say(world, ("c2", "lookup", {"n": 2}), ("c3", "lookup", {"n": 3}))
+    world.text("Done.")
+    world.runtime.send(world.root(), "Go")
+    return _r18_observe(world.requests, world.root(), world.ran_with)
+
+
+def _r18_concurrent_resume() -> dict[str, Any]:
+    import threading
+
+    from test_concurrent_supersede import other_worker
+
+    world = _r18_world()
+
+    def elsewhere() -> None:
+        other = other_worker(world)
+        other.text("Elsewhere.")
+        try:
+            other.runtime.send(other.root(), "")
+        except HarnessError:
+            pass
+
+    def during() -> None:
+        worker = threading.Thread(target=elsewhere)
+        worker.start()
+        worker.join(60)
+
+    world.during = during
+    say(world, ("c1", "echo", {"n": 1}), ("c2", "lookup", {"n": 2}))
+    parked = world.runtime.send(world.root(), "Go")
+    record_approval(world.root(), parked.pending_approvals[0].id, True)
+    world.text("Done.")
+    world.fresh().runtime.send(world.root(), "")
+    return _r18_observe(world.requests, world.root(), world.ran_with)
+
+
+def _r18_v054_upgrade() -> dict[str, Any]:
+    import tempfile
+
+    from test_r18_upgrade_from_0_5_4 import MODES, THREAD_V054, Tool, _session
+
+    from prism_harness import AgentRuntime, LlmRequest
+    from prism_harness.stores.file import FileSessionStore
+
+    directory = tempfile.mkdtemp(prefix="prism-harness-r18-matrix-")
+    session = _session(directory)
+    FileSessionStore(directory).put(session.thread()._key, THREAD_V054)
+    ran: list[tuple[str, Any]] = []
+    requests: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        return LlmResponse(text="After.", finish_reason="stop")
+
+    runtime = AgentRuntime(
+        client=client,
+        modes=ModeRegistry(MODES),
+        tools=ToolRegistry().register(Tool("echo", ran)).register(Tool("lookup", ran)),
+        config={"provider": "openai", "model": "m"},
+    )
+    [approval] = pending_approval_ids(session.thread().rows())
+    record_approval(session, approval, True)
+    runtime.send(session, "")
+    return _r18_observe(requests, session, ran)
+
+
+def _r18_lease_lapsed() -> dict[str, Any]:
+    from test_carry_forward_0_5_x import lease_world
+
+    measured = lease_world("resume")
+    return {
+        "valid": measured["sent"] == [],
+        "ids": [],
+        "ran": [("echo", n) for n in range(measured["runs"])],
+        "outcomes": [],
+    }
+
+
+#: Each cell: its scenario and what ran under the rule.
+R18_CELLS: dict[str, tuple[Callable[[], dict[str, Any]], list[tuple[str, Any]] | None]] = {
+    # G-418: an exact host copy after the decision; the call ran once.
+    "g418_exact_copy": (_r18_g418_copy, [("echo", 0)]),
+    # A3: a host result row after a step of two same-id calls.
+    "a3_one_assignment": (_r18_a3, [("lookup", {"n": 1}), ("lookup", {"n": 2})]),
+    # A17/A18: a newer step approved while the run's ungated call ran.
+    "a17_a18_newer_decided": (_r18_newer_approved, [("lookup", {"n": 2}), ("echo", {"n": 9})]),
+    # A19: a call answered while an earlier call of its batch ran.
+    "a19_answered_mid_batch": (_r18_mid_batch, [("lookup", {"n": 2})]),
+    # A10: a resume on another worker during a live batch.
+    "a10_concurrent_resume": (_r18_concurrent_resume, [("lookup", {"n": 2}), ("echo", {"n": 1})]),
+    # A21: a 0.5.4 worker died while its ungated call ran; the upgrade resumes.
+    "a21_v054_upgrade": (_r18_v054_upgrade, [("echo", {"n": 1})]),
+    # A1/G-414: the lease lapsed while the call ran; a second worker resumed.
+    "a1_lease_lapsed": (_r18_lease_lapsed, [("echo", 0)]),
+}
+
+
+@pytest.mark.parametrize("cell", sorted(R18_CELLS))
+def test_the_round_18_matrix(cell: str) -> None:
+    scenario, ran = R18_CELLS[cell]
+    seen = scenario()
+    assert seen["valid"] is True
+    if cell != "a3_one_assignment":  # its two calls share one id by design
+        assert seen["ids"] == []
+    if ran is not None:
+        assert seen["ran"] == ran
+    assert all(count == 1 for count in seen["outcomes"]), seen["outcomes"]
