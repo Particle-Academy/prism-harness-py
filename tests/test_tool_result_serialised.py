@@ -374,3 +374,98 @@ def test_copying_a_result_too_large_to_record_holds_little_more_than_the_limit()
     finally:
         tracemalloc.stop()
     assert peak < 200 * 1024 * 1024
+
+
+class _HashingKey(str):
+    """A key whose own hash changes what the result holds when it runs."""
+
+    ran = 0
+
+    def __hash__(self) -> int:
+        _HashingKey.ran += 1
+        _INNER.append("INJECT")
+        return str.__hash__(self)
+
+
+class _ComparingKey(str):
+    """A key whose own comparison runs code."""
+
+    ran = 0
+
+    def __eq__(self, other: object) -> bool:
+        _ComparingKey.ran += 1
+        return str.__eq__(self, other)
+
+    __hash__ = str.__hash__
+
+
+class _NotStr:
+    ran = 0
+
+    def __hash__(self) -> int:
+        _NotStr.ran += 1
+        return 1
+
+
+_INNER: list[Any] = []
+
+
+def _ordered_with(key: Any) -> Any:
+    _INNER.clear()
+    _INNER.append(1)
+    ordered: OrderedDict[Any, Any] = OrderedDict()
+    ordered[key] = _INNER
+    _HashingKey.ran = _ComparingKey.ran = _NotStr.ran = 0
+    return ordered
+
+
+@pytest.mark.parametrize("key", [_HashingKey("k"), _ComparingKey("k"), _NotStr()])
+def test_an_ordered_mapping_is_copied_without_running_its_keys_own_code(key: Any) -> None:
+    from prism_harness.runtime import _storage_copy
+
+    ordered = _ordered_with(key)
+    with pytest.raises(TypeError):
+        _storage_copy(ordered)
+    assert (_HashingKey.ran, _ComparingKey.ran, _NotStr.ran) == (0, 0, 0)
+    assert _INNER == [1]
+
+
+def test_an_ordered_mapping_with_a_pair_outside_its_own_order_is_refused() -> None:
+    from prism_harness.runtime import _storage_copy
+
+    ordered = OrderedDict(a=1)
+    dict.__setitem__(ordered, "secret", MARK)
+    with pytest.raises(TypeError):
+        _storage_copy(ordered)
+
+    session, counts = drive(lambda: _hidden_pair(), False, "a-first")
+    assert counts == {"a": 1, "b": 1}
+    (answered,) = outcomes(session)
+    assert answered["c1"] == "a-result"
+    assert answered["c2"] == REFUSED
+    assert MARK not in json.dumps([m.message for m in session.thread().messages()])
+
+
+def _hidden_pair() -> Any:
+    ordered = OrderedDict(a=1)
+    dict.__setitem__(ordered, "secret", MARK)
+    return ordered
+
+
+def test_a_result_whose_text_is_too_large_to_record_is_refused_while_the_copy_is_small() -> None:
+    from prism_harness.runtime import MAX_RESULT_TEXT, _storage_copy
+
+    chunk = "x" * 1_000_000
+    shared = [chunk] * (MAX_RESULT_TEXT // len(chunk) + 1)
+    tracemalloc.start()
+    try:
+        with pytest.raises(TypeError):
+            _storage_copy(shared)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 50 * 1024 * 1024
+    assert _storage_copy([chunk] * (MAX_RESULT_TEXT // len(chunk) - 1)) is not None
+    keyed = {"x" * (MAX_RESULT_TEXT + 1): 1}
+    with pytest.raises(TypeError):
+        _storage_copy(keyed)
