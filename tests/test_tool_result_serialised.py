@@ -264,3 +264,35 @@ def test_a_result_sharing_a_value_in_many_places_is_recorded() -> None:
 
     assert counts == {"a": 1, "b": 1}
     assert outcomes(session) == [{"c1": "a-result", "c2": json.dumps(_shared_wide())}]
+
+
+class _EndlessKeys(dict):  # type: ignore[type-arg]
+    """JSON reads its storage through ``items()``; its own key iteration
+    never ends."""
+
+    def __iter__(self) -> Any:
+        while True:
+            yield "k"
+
+
+class _EndlessItems(list):  # type: ignore[type-arg]
+    def __iter__(self) -> Any:
+        while True:
+            yield MARK
+
+
+@pytest.mark.parametrize(
+    "value",
+    [lambda: _EndlessKeys({"k": 1}), lambda: {"k": _EndlessItems([1])}],
+    ids=["endless-keys", "endless-items"],
+)
+def test_a_result_whose_own_iteration_never_ends_fails_only_its_own_call(
+    value: Callable[[], Any],
+) -> None:
+    session, counts = drive(value, False, "a-first")
+
+    assert counts == {"a": 1, "b": 1}
+    (answered,) = outcomes(session)
+    assert answered["c1"] == "a-result"
+    assert answered["c2"] in (REFUSED, INCONSISTENT)
+    assert MARK not in json.dumps([m.message for m in session.thread().messages()])
