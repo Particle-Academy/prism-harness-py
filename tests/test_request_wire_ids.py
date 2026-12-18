@@ -649,3 +649,161 @@ def test_a_later_steps_results_are_never_moved_into_an_earlier_step() -> None:
     ]
     # The fold readers see is not the request: it keeps the stored ids.
     assert [c["id"] for m in thread_view(rows) for c in m.get("tool_calls") or []] == ["dup"] * 4
+
+
+# --- the contradiction check covers the whole request -------------------------
+
+
+def test_a_host_result_for_a_later_steps_call_stating_an_earlier_calls_arguments_is_refused() -> (
+    None
+):
+    """The later step's single call reuses the earlier step's id, and the
+    result a host recorded after it states the earlier call's arguments: it
+    cannot be paired with exactly one call, so nothing is sent."""
+    rig = Rig([])
+    rig.session.thread().record(
+        [
+            {"type": "user", "content": "Paris, then Rome?"},
+            assistant([("c1", "weather", "Paris")]),
+            results([("c1", "weather", "Paris")]),
+            assistant([("c1", "weather", "Rome")]),
+            results([("c1", "weather", "Paris")]),
+        ]
+    )
+
+    with pytest.raises(HarnessError) as refused:
+        rig.agent.send(rig.session, "next")
+
+    assert refused.value.code == "duplicate_tool_call_id"
+    assert rig.requests == []
+
+
+def test_a_later_steps_result_stating_its_own_calls_arguments_is_sent_under_its_wire_id() -> None:
+    rig = Rig([])
+    rig.session.thread().record(
+        [
+            {"type": "user", "content": "Paris, then Rome?"},
+            assistant([("c1", "weather", "Paris")]),
+            results([("c1", "weather", "Paris")]),
+            assistant([("c1", "weather", "Rome")]),
+            results([("c1", "weather", "Rome")]),
+        ]
+    )
+
+    rig.agent.send(rig.session, "next")
+
+    assert wire(rig.messages(0))[1] == [
+        ("c1", '{"city": "Paris"}', '{"city": "Paris"}'),
+        ("c1_1", '{"city": "Rome"}', '{"city": "Rome"}'),
+    ]
+
+
+def test_a_contradiction_through_an_id_that_appears_once_is_not_compared() -> None:
+    sent = with_wire_ids(
+        [
+            assistant([("c9", "weather", "Paris")]),
+            results([("c9", "weather", "Rome")]),
+        ]
+    )
+    assert sent_results(sent) == [("c9", "weather-Rome")]
+
+
+def _stored_block_step(city: str) -> dict[str, Any]:
+    """A step whose replayed content holds a tool_use block and no call."""
+    return {
+        "type": "assistant",
+        "content": "",
+        "tool_calls": [],
+        "additional_content": {
+            "content_blocks": [
+                {"type": "tool_use", "id": "c1", "name": "weather", "input": {"city": city}}
+            ]
+        },
+        "tool_approval_requests": [],
+    }
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("Paris", "Paris"), ("Rome", "Rome")],
+    ids=["later-step-result-states-the-stored-arguments", "stored-result-states-the-later-call"],
+)
+def test_replayed_content_holding_no_call_counts_when_finding_repeated_ids(
+    first: str, second: str
+) -> None:
+    rig = Rig([])
+    rig.session.thread().record(
+        [
+            {"type": "user", "content": "Paris, then Rome?"},
+            _stored_block_step("Paris"),
+            results([("c1", "weather", first)]),
+            assistant([("c1", "weather", "Rome")]),
+            results([("c1", "weather", second)]),
+        ]
+    )
+
+    with pytest.raises(HarnessError) as refused:
+        rig.agent.send(rig.session, "next")
+
+    assert refused.value.code == "duplicate_tool_call_id"
+    assert rig.requests == []
+
+
+def test_a_stored_function_call_item_holding_no_call_counts_by_its_call_id() -> None:
+    rows = [
+        {"type": "user", "content": "go"},
+        {
+            "type": "assistant",
+            "content": "",
+            "tool_calls": [],
+            "additional_content": {
+                "output_items": [
+                    {
+                        "type": "function_call",
+                        "id": "fc_s",
+                        "call_id": "call_x",
+                        "name": "weather",
+                        "arguments": '{"city":"Paris"}',
+                    }
+                ]
+            },
+            "tool_approval_requests": [],
+        },
+        {
+            "type": "tool_result",
+            "tool_results": [
+                {
+                    "tool_call_id": "fc_s",
+                    "tool_name": "weather",
+                    "args": {},
+                    "result": "x",
+                    "tool_call_result_id": "call_x",
+                    "artifacts": [],
+                }
+            ],
+            "tool_approval_responses": [],
+        },
+        {
+            **assistant([("fc_2", "weather", "Rome")]),
+        },
+        {
+            "type": "tool_result",
+            "tool_results": [
+                {
+                    "tool_call_id": "fc_2",
+                    "tool_name": "weather",
+                    "args": {"city": "Paris"},
+                    "result": "y",
+                    "tool_call_result_id": "call_x",
+                    "artifacts": [],
+                }
+            ],
+            "tool_approval_responses": [],
+        },
+    ]
+    rows[3]["tool_calls"][0]["result_id"] = "call_x"
+
+    with pytest.raises(HarnessError) as refused:
+        request_view(rows)
+
+    assert refused.value.code == "duplicate_tool_call_id"

@@ -22,8 +22,8 @@ import pytest
 from prism_harness import HarnessError
 
 FILE = Path(__file__).parent / "fixtures" / "harness-wire-id-vectors.json"
-#: prism-parity 8c8f59d, line endings as LF.
-PINNED = "0bb39adadce8165a9e912409d0282e331a094d46a82e46f38930709ec52bf371"
+#: prism-parity b56c175, line endings as LF.
+PINNED = "bdee1b7cc8288d02e3c1d475a34e41729fef68c2d6e51753f7625bbd347ab8ee"
 
 TEXT = FILE.read_text(encoding="utf-8")
 VECTORS: dict[str, Any] = json.loads(TEXT)
@@ -152,6 +152,88 @@ def test_each_shared_vector_sends_what_it_pins(vector: dict[str, Any]) -> None:
         return
     assert sent_of(sent_rows(rows), vector["messages"]) == vector["expected"]["sent"]
     # The rows the pass was given are never changed.
+    assert json.dumps(rows) == before
+
+
+#: The core vectors whose refusal is the request view's own: a result that
+#: contradicts the call (or the replayed content holding no call) it pairs
+#: with, wherever that id repeats in the whole request.
+WHOLE_REQUEST = [
+    "core-repeated-id-across-steps-contradiction-anthropic",
+    "core-repeated-id-across-steps-contradiction-openai-chat",
+    "core-stored-block-without-call-repeats-id-contradiction-later-step",
+    "core-stored-block-without-call-repeats-id-contradiction-own-step",
+    "core-stored-item-without-call-repeats-call-id-contradiction",
+]
+
+
+def core_rows(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Core vector messages as the rows the request view holds: a call's
+    call_id is its result id, stored provider content is the row's additional
+    content, and a result names its call by id and call_id."""
+    rows: list[dict[str, Any]] = []
+    for message in messages:
+        if message["role"] == "user":
+            rows.append({"type": "user", "content": message["content"]})
+            continue
+        if message["role"] == "assistant":
+            rows.append(
+                {
+                    "type": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": call["id"],
+                            "name": call["name"],
+                            "arguments": call["arguments"],
+                            "result_id": call.get("call_id"),
+                            "reasoning_id": None,
+                            "reasoning_summary": None,
+                        }
+                        for call in message.get("tool_calls") or []
+                    ],
+                    "additional_content": {
+                        key: message[key]
+                        for key in ("content_blocks", "output_items")
+                        if key in message
+                    },
+                    "tool_approval_requests": [],
+                }
+            )
+            continue
+        rows.append(
+            {
+                "type": "tool_result",
+                "tool_results": [
+                    {
+                        "tool_call_id": result["id"],
+                        **({"tool_name": result["name"]} if "name" in result else {}),
+                        "args": result.get("arguments", {}),
+                        "result": result["content"],
+                        "tool_call_result_id": result.get("call_id"),
+                        "artifacts": [],
+                    }
+                    for result in message["results"]
+                ],
+                "tool_approval_responses": [],
+            }
+        )
+    return rows
+
+
+@pytest.mark.parametrize("vector_id", WHOLE_REQUEST)
+def test_a_result_contradicting_a_call_whose_id_repeats_anywhere_in_the_request_is_refused(
+    vector_id: str,
+) -> None:
+    vector = next(v for v in VECTORS["core"]["vectors"] if v["id"] == vector_id)
+    assert vector["expected"] == {"refused": "duplicate_tool_call_id"}
+    rows = core_rows(vector["messages"])
+    before = json.dumps(rows)
+
+    with pytest.raises(HarnessError) as refused:
+        sent_rows(rows)
+
+    assert refused.value.code == "duplicate_tool_call_id"
     assert json.dumps(rows) == before
 
 
