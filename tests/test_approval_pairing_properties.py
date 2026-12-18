@@ -1266,7 +1266,7 @@ def check(case: Case) -> list[str]:
             broken = _check(case, session, runtime, ran, expected, during)
         except HarnessError as error:
             # Reorder rule v2 and the in-order pairing: a result a HOST
-            # recorded under an id two calls of its step share is placed by
+            # recorded under an id two calls of the request share is placed by
             # its tool name as stored and paired in order; where it carries
             # arguments that contradict that call, the request is refused
             # before anything is sent. Arguments never place a result, so the
@@ -1311,29 +1311,35 @@ def refusing(runtime: AgentRuntime, requests: list[LlmRequest], ran: list[Any]) 
 
 
 def forged_into_repeated_id(case: Case) -> bool:
-    """Whether a host-recorded result names an id two calls of the step it
-    lands in share: a result another writer stored with the step (a stored
-    step's prior result, which can sit before the results the harness writes
-    for that id's earlier calls), the forged insert (the case's step), an
-    earlier forgery (the earlier step) or a lossy cross-segment result (the
-    case's step)."""
+    """Whether a host-recorded result names an id two calls of the whole
+    request share (the step it lands in, or the earlier step and the case's
+    step together: the contradiction check covers the request): a result
+    another writer stored with the step (a stored step's prior result, which
+    can sit before the results the harness writes for that id's earlier
+    calls), the forged insert (the case's step), an earlier forgery (the
+    earlier step), a later forgery (after a host's later step) or a lossy
+    cross-segment result (the case's step)."""
+    every = [call.id for call in (*case.earlier, *case.calls)]
+    if case.insert is not None and case.insert.kind == "assistant_call":
+        # A host's later step: one call under the id of the case call it names.
+        every.append(case.calls[case.insert.call].id)
 
-    def shared(calls: tuple[Call, ...], id_: str) -> bool:
-        return sum(1 for call in calls if call.id == id_) > 1
+    def shared(id_: str) -> bool:
+        return every.count(id_) > 1
 
-    if case.path == "stored" and any(c.prior and shared(case.calls, c.id) for c in case.calls):
+    if case.path == "stored" and any(c.prior and shared(c.id) for c in case.calls):
         return True
     if (
         case.insert is not None
         and case.insert.kind == "tool_result"
-        and shared(case.calls, case.calls[case.insert.call].id)
+        and shared(case.calls[case.insert.call].id)
     ):
         return True
-    if case.earlier_forged is not None and shared(
-        case.earlier, case.earlier[case.earlier_forged].id
-    ):
+    if case.earlier_forged is not None and shared(case.earlier[case.earlier_forged].id):
         return True
-    return case.cross_forged is not None and shared(case.calls, case.earlier[case.cross_forged].id)
+    if case.later_forged is not None and shared(case.calls[case.later_forged].id):
+        return True
+    return case.cross_forged is not None and shared(case.earlier[case.cross_forged].id)
 
 
 def call_key(call: dict[str, Any]) -> str | None:

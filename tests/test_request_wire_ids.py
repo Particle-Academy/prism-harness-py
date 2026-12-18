@@ -766,7 +766,7 @@ def test_replayed_content_holding_no_call_with_results_stating_their_own_argumen
 
 
 def test_a_stored_function_call_item_holding_no_call_counts_by_its_call_id() -> None:
-    rows = [
+    rows: list[dict[str, Any]] = [
         {"type": "user", "content": "go"},
         {
             "type": "assistant",

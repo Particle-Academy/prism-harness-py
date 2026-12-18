@@ -22,8 +22,8 @@ import pytest
 from prism_harness import HarnessError
 
 FILE = Path(__file__).parent / "fixtures" / "harness-wire-id-vectors.json"
-#: prism-parity b56c175, line endings as LF.
-PINNED = "bdee1b7cc8288d02e3c1d475a34e41729fef68c2d6e51753f7625bbd347ab8ee"
+#: prism-parity 159fe70, line endings as LF.
+PINNED = "b1d0243e2b9f1a71f3bc6df28e7ef232152fbb2f6257722597ae5df6b90c4a27"
 
 TEXT = FILE.read_text(encoding="utf-8")
 VECTORS: dict[str, Any] = json.loads(TEXT)

@@ -488,26 +488,43 @@ def _call_order(
 
 
 def results_in_call_order(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """The reorder alone (:func:`_call_order`) over rows as given, each tool
-    result row against the latest step with calls before it, by the tool
-    names the rows carry: what the shared wire-id vectors pin, before the
-    wire ids. The rows given are never modified."""
+    """The reorder alone (:func:`_call_order`) over rows as given, by the
+    tool names the rows carry: what the shared wire-id vectors pin, before
+    the wire ids. A step is a row with calls and every tool result row after
+    it up to the next row with calls; its results are placed together across
+    all of those rows, then given back to the rows in the places they held,
+    each row keeping its number of results. The rows given are never
+    modified."""
+    out: list[dict[str, Any]] = [dict(row) for row in rows]
     step: list[dict[str, Any]] | None = None
-    out: list[dict[str, Any]] = []
-    for row in rows:
+    members: list[int] = []
+
+    def place() -> None:
+        if step is None or not members:
+            return
+        listed = [out[m]["tool_results"] for m in members]
+        entries = [entry for results in listed for entry in _dicts(results)]
+        if len(entries) != sum(len(results) for results in listed):
+            return
+        stored = [e["tool_name"] if isinstance(e.get("tool_name"), str) else "" for e in entries]
+        order = _call_order(step, entries, stored)
+        if order is None:
+            return
+        placed = [entries[k] for k in order]
+        at = 0
+        for m, results in zip(members, listed, strict=True):
+            out[m] = {**out[m], "tool_results": placed[at : at + len(results)]}
+            at += len(results)
+
+    for index, row in enumerate(rows):
         listed = row.get("tool_calls")
         if row.get("type") == "assistant" and isinstance(listed, list) and listed:
-            step = _dicts(listed)
-        results = row.get("tool_results")
-        if row.get("type") != "tool_result" or step is None or not isinstance(results, list):
-            out.append(dict(row))
+            place()
+            step, members = _dicts(listed), []
             continue
-        entries = _dicts(results)
-        stored = [e["tool_name"] if isinstance(e.get("tool_name"), str) else "" for e in entries]
-        order = _call_order(step, entries, stored) if len(entries) == len(results) else None
-        out.append(
-            dict(row) if order is None else {**row, "tool_results": [entries[k] for k in order]}
-        )
+        if row.get("type") == "tool_result" and isinstance(row.get("tool_results"), list):
+            members.append(index)
+    place()
     return out
 
 

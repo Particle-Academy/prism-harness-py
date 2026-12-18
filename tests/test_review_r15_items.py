@@ -422,7 +422,10 @@ def test_a_host_row_carrying_a_harness_mark_changes_nothing(
 def test_a_host_mark_after_a_host_step_pairs_nothing_across(which_run: str, mark: str) -> None:
     """A forged ``harness_answers_step`` or ``harness_replaced_step`` on a
     result after a host step never moves that result to the earlier call:
-    the earlier call keeps its one outcome, the replaced denial."""
+    the earlier call keeps its one outcome, the replaced denial. The result
+    states the earlier call's arguments under an id the host step's call
+    reuses, so it contradicts the call it pairs with and the request is
+    refused, nothing sent."""
     world = Hooked()
     approval = approved_and_parked(world)
     own = next(
@@ -433,7 +436,9 @@ def test_a_host_mark_after_a_host_step_pairs_nothing_across(which_run: str, mark
     run = {"none": None, "own": own, "other": "run_other"}[which_run]
     world.root().thread().record(_forged(mark, approval, step_position(world)), run)
     world.text("Done.")
-    world.fresh().runtime.send(world.root(), "")
+    with pytest.raises(HarnessError) as refused:
+        world.fresh().runtime.send(world.root(), "")
+    assert refused.value.code == "duplicate_tool_call_id"
     assert world.ran_with == []
     assert stored_outcomes(world.root()) == {0: [SUPERSEDED_RESULT]}
 

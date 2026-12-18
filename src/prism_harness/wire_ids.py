@@ -13,9 +13,16 @@ result id equals its id keeps the two equal; a Responses item id and call id
 are each renamed by the same rule, so the item id keeps its ``fc_`` prefix.
 
 Each result is sent with its call's wire ids. Results that share an id answer
-that id's calls of the turn IN ORDER, never re-paired by what they carry; one
-whose own tool name or arguments are not its in-order call's is refused (a
-result with absent or empty arguments makes no claim through them). A result
+that id's calls of the turn IN ORDER, never re-paired by what they carry.
+Wherever a call's id (or its result id) repeats anywhere in the request, in
+another turn as well as in its own, a result whose own tool name or arguments
+are not its call's is refused (a result with absent or empty arguments makes
+no claim through them); only an id that appears once in the whole request
+leaves its result uncompared. Replayed provider content that holds no call (a
+``tool_use`` block, or a Responses ``function_call`` item, beyond the calls of
+its row) counts as well: by its id, and a Responses item by its call_id too,
+when finding the ids that repeat; and a result naming it is compared with its
+stored name and arguments. A result
 pairs only with the calls of the latest turn: a run of assistant rows with
 tool calls that only a tool-result row ends. A result naming no call of its
 turn is sent under its own id unless an earlier row used it. An ambiguous
@@ -64,6 +71,18 @@ class _TurnCall:
     #: The call's arguments in canonical JSON, or None when they are not a
     #: map (or are recorded as unusable).
     arguments_key: str | None
+    #: Whether its id, or its result id, repeats anywhere in the request.
+    repeated: bool = False
+
+
+@dataclass
+class _Loose:
+    """Replayed provider content of a row that holds none of its calls."""
+
+    id: str
+    call_id: str | None
+    name: str | None
+    arguments_key: str | None
 
 
 def with_wire_ids(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -71,6 +90,11 @@ def with_wire_ids(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     approval request and replayed provider item under its wire id. Raises
     :class:`HarnessError` ``duplicate_tool_call_id`` when a result cannot be
     paired with exactly one call."""
+    ids, call_ids = _request_counts(rows)
+
+    def repeats(id_: str, result_id: str | None) -> bool:
+        return ids.get(id_, 0) > 1 or (result_id is not None and call_ids.get(result_id, 0) > 1)
+
     used: set[str] = set()
 
     def claim(id_: str) -> str:
@@ -89,6 +113,8 @@ def with_wire_ids(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     taken: dict[str, int] = {}
     # Whether a tool-result row has ended the current turn.
     ended = True
+    # The latest assistant row's replayed content that holds none of its calls.
+    loose: list[_Loose] = []
 
     def close_turn() -> None:
         for id_, count in taken.items():
@@ -101,6 +127,7 @@ def with_wire_ids(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         if row.get("type") == "assistant":
             listed = row.get("tool_calls")
             calls = listed if isinstance(listed, list) else []
+            loose = _unheld(row)
             if not any(isinstance(c, dict) and isinstance(c.get("id"), str) for c in calls):
                 out.append(dict(row))
                 continue
@@ -133,6 +160,7 @@ def with_wire_ids(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                         arguments_key=None
                         if call.get("arguments_malformed") is True
                         else _canonical_key(call.get("arguments")),
+                        repeated=repeats(call["id"], result_id),
                     )
                 )
                 if wire == call["id"] and wire_result == result_id:
@@ -171,6 +199,26 @@ def with_wire_ids(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 id_ = result["tool_call_id"]
                 same = [call for call in turn if call.id == id_]
                 if not same:
+                    # A result naming replayed content that holds no call is
+                    # compared with that content where its id repeats.
+                    held = next(
+                        (
+                            entry
+                            for entry in loose
+                            if entry.id == id_
+                            or (
+                                entry.call_id is not None
+                                and result.get("tool_call_result_id") == entry.call_id
+                            )
+                        ),
+                        None,
+                    )
+                    if (
+                        held is not None
+                        and repeats(held.id, held.call_id)
+                        and _contradicts(held, result)
+                    ):
+                        raise HarnessError.duplicate_tool_call_id()
                     # A result naming no call of its turn: its own id, unless
                     # an earlier row used it (a late result: ambiguous).
                     if id_ in used:
@@ -187,9 +235,10 @@ def with_wire_ids(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 taken[id_] = index + 1
                 paired = same[index]
                 # Same-id results answer that id's calls in order and are
-                # never re-paired by what they carry: one whose own tool name
-                # or arguments are not its in-order call's is ambiguous.
-                if len(same) > 1 and _contradicts(paired, result):
+                # never re-paired by what they carry: where the id repeats
+                # anywhere in the request, one whose own tool name or
+                # arguments are not its in-order call's is ambiguous.
+                if paired.repeated and _contradicts(paired, result):
                     raise HarnessError.duplicate_tool_call_id()
                 result_id = result.get("tool_call_result_id")
                 wire_result = (
@@ -212,7 +261,80 @@ def with_wire_ids(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def _contradicts(call: _TurnCall, result: Mapping[str, Any]) -> bool:
+def _request_counts(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, int], dict[str, int]]:
+    """How many calls of the whole request hold each id, and each result id,
+    every row counted; replayed content that holds no call counts as a call,
+    by its id and, a Responses item, its call_id."""
+    ids: dict[str, int] = {}
+    call_ids: dict[str, int] = {}
+    for row in rows:
+        if row.get("type") != "assistant":
+            continue
+        listed = row.get("tool_calls")
+        for call in listed if isinstance(listed, list) else []:
+            if not isinstance(call, dict) or not isinstance(call.get("id"), str):
+                continue
+            ids[call["id"]] = ids.get(call["id"], 0) + 1
+            if isinstance(call.get("result_id"), str):
+                call_ids[call["result_id"]] = call_ids.get(call["result_id"], 0) + 1
+        for entry in _unheld(row):
+            ids[entry.id] = ids.get(entry.id, 0) + 1
+            if entry.call_id is not None:
+                call_ids[entry.call_id] = call_ids.get(entry.call_id, 0) + 1
+    return ids, call_ids
+
+
+def _unheld(row: Mapping[str, Any]) -> list[_Loose]:
+    """A row's replayed ``tool_use`` blocks and ``function_call`` items that
+    hold none of its calls: the n-th with an id holds the n-th call with that
+    id (as :func:`_with_replayed_ids` ties them), and any beyond those holds
+    none."""
+    extra = row.get("additional_content")
+    if not isinstance(extra, dict):
+        return []
+    listed = row.get("tool_calls")
+    calls = [
+        call["id"]
+        for call in (listed if isinstance(listed, list) else [])
+        if isinstance(call, dict) and isinstance(call.get("id"), str)
+    ]
+    found: list[_Loose] = []
+    for key, kind, arguments in (
+        ("content_blocks", "tool_use", "input"),
+        ("output_items", "function_call", "arguments"),
+    ):
+        items = extra.get(key)
+        seen: dict[str, int] = {}
+        for item in items if isinstance(items, list) else []:
+            if (
+                not isinstance(item, dict)
+                or item.get("type") != kind
+                or not isinstance(item.get("id"), str)
+            ):
+                continue
+            index = seen.get(item["id"], 0)
+            seen[item["id"]] = index + 1
+            if index < calls.count(item["id"]):
+                continue
+            value = item.get(arguments)
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    value = None
+            call_id = item.get("call_id") if kind == "function_call" else None
+            found.append(
+                _Loose(
+                    id=item["id"],
+                    call_id=call_id if isinstance(call_id, str) else None,
+                    name=item["name"] if isinstance(item.get("name"), str) else None,
+                    arguments_key=_canonical_key(value),
+                )
+            )
+    return found
+
+
+def _contradicts(call: _TurnCall | _Loose, result: Mapping[str, Any]) -> bool:
     """Whether a result names a different tool, or carries different
     arguments, than the call it is paired with. A result whose arguments are
     absent or empty (a 0.3.0 row, which reads as ``{}``, included) makes no

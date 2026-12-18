@@ -118,7 +118,12 @@
   contradiction (another tool name, other arguments where the result carries
   any, fewer or more results than calls, a result for an earlier step's
   call) refuses the request with `HarnessError` coded
-  `duplicate_tool_call_id`, before anything is sent.
+  `duplicate_tool_call_id`, before anything is sent. A result is compared
+  with its call wherever the call's id (or its call id) repeats anywhere in
+  the request, in another step as well as its own; replayed provider content
+  that holds no call counts by its id and call id, and a result naming it is
+  compared with its stored name and arguments. Only an id that appears once
+  in the whole request leaves its result uncompared.
 - A user row stored without additional content or attributes is sent with
   both, empty, as the reference sends it; the stored row is unchanged.
 
