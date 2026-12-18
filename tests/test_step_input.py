@@ -38,6 +38,7 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
+from prism_harness.injected_input import bounded
 
 SKILLS = Path(__file__).parent / "fixtures" / "g391-skills"
 TOOLS = ("search", "weather", "booking", "shell")
@@ -927,3 +928,71 @@ def test_the_injected_row_names_its_inbox_entry() -> None:
     (_, entry), *_ = _injected_rows(world)
     assert list(entry.message["injected"]) == ["id", "origin", "injected_at", "after_step"]
     assert entry.message["injected"]["id"] == ids[0]
+
+
+class _MisreportedSize(str):
+    """A str whose encode() reports a size other than its own."""
+
+    def encode(self, encoding: str = "utf-8", errors: str = "strict") -> bytes:
+        return b"x"
+
+
+class _MisreportedLimit(int):
+    """An int that never compares as greater than another."""
+
+    def __gt__(self, other: object) -> bool:
+        return False
+
+    def __lt__(self, other: object) -> bool:
+        return False
+
+
+class _UserMessage(dict[str, Any]):
+    """A dict subclass, not a plain dict."""
+
+
+def test_only_an_exact_str_or_dict_is_a_message_and_its_size_is_its_own() -> None:
+    world = World()
+    big = "A" * 200_000
+    outcomes: dict[str, str] = {}
+
+    def during() -> None:
+        outcomes["plain_big"] = world.inject(big)
+        outcomes["str_subclass_big"] = world.inject(_MisreportedSize(big))
+        outcomes["str_subclass_in_map"] = world.inject(
+            {"type": "user", "content": _MisreportedSize(big)}
+        )
+        outcomes["str_subclass_small"] = world.inject(_MisreportedSize("Hi"))
+        outcomes["dict_subclass"] = world.inject(_UserMessage(type="user", content="Hi"))
+
+    world.during["search"] = during
+    world.calls(("search", {"query": "tigers"}))
+    world.text("Done.")
+    world.turn("send")
+
+    assert outcomes == dict.fromkeys(outcomes, "refused")
+    assert len(outcomes) == 5
+    assert world.pending() == []
+    rows = world.session().thread().rows()
+    assert [row.get("content") for row in rows if row.get("type") == "user"] == ["go"]
+
+
+def test_a_configured_limit_is_an_exact_int() -> None:
+    assert bounded(_MisreportedLimit(10**9), 7, 100) == 7
+    assert bounded(_MisreportedLimit(5), 7, 100) == 7
+    assert bounded(True, 7, 100) == 7
+    assert bounded(5, 7, 100) == 5
+    assert bounded(10**9, 7, 100) == 100
+
+    world = World(injection={"max_bytes": _MisreportedLimit(10**9)})
+    outcomes: list[str] = []
+
+    def during() -> None:
+        outcomes.append(world.inject("A" * 20_000))
+
+    world.during["search"] = during
+    world.calls(("search", {"query": "tigers"}))
+    world.text("Done.")
+    world.turn("send")
+
+    assert outcomes == ["refused"]
