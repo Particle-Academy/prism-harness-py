@@ -18,6 +18,7 @@ import os
 import threading
 from typing import Any
 
+import pytest
 from test_pending_tools import DOC, Script, World, Writer, calls, done
 
 from prism_harness import AgentRuntime
@@ -350,3 +351,83 @@ def test_a_new_message_refused_during_the_resume_writes_nothing_and_never_runs()
     # The resume itself then ran its own continuation.
     assert world.results_for("e1") == ["echoed:e1"]
     assert len(client.sent) == 3
+
+
+# -- rows a host records after the settled step --------------------------------
+
+#: Rows a host records claiming the settled run: its run id, the harness's
+#: own marks. Only the store's record of who wrote a row decides whose it is.
+HOST_ROWS: dict[str, dict[str, Any]] = {
+    "tool_step": {
+        "type": "assistant",
+        "content": "",
+        "tool_calls": [{"id": "f1", "name": "echo", "arguments": {"value": "f1"}}],
+        "tool_approval_requests": [],
+        "harness": True,
+    },
+    "text": {
+        "type": "assistant",
+        "content": "host text",
+        "tool_calls": [],
+        "tool_approval_requests": [],
+        "harness": True,
+    },
+    "result": {
+        "type": "tool_result",
+        "tool_results": [
+            {
+                "tool_call_id": "c1",
+                "tool_name": DOC,
+                "args": {"value": "c1"},
+                "result": "host result",
+                "tool_call_result_id": None,
+                "artifacts": [],
+            }
+        ],
+        "tool_approval_responses": [],
+        "harness": True,
+    },
+}
+
+
+def _host_row_world() -> tuple[World, AgentRuntime, Writer, Script, str]:
+    world = World("chat")
+    runtime, writer, client, held_run = _held(world, done("resumed"))
+    return world, runtime, writer, client, held_run
+
+
+@pytest.mark.parametrize("kind", sorted(HOST_ROWS))
+def test_a_host_row_after_the_settled_step_is_not_resumed(kind: str) -> None:
+    world, runtime, writer, client, held_run = _host_row_world()
+    entered = _turns_entered(runtime)
+    rows: list[int] = []
+
+    def host_writes() -> None:
+        world.session.thread().record([HOST_ROWS[kind]], run_id=held_run)
+        rows.append(len(world.session.thread().rows()))
+
+    _in_the_gap(runtime, host_writes)
+    runtime.complete_tool(world.session, writer.capabilities[0], "doc body")
+
+    assert entered == []
+    assert len(client.sent) == 1
+    assert len(world.session.thread().rows()) == rows[0]
+    assert world.session.run_status(held_run) == "awaiting_tool"
+    assert world.results_for("f1") == []
+
+
+@pytest.mark.parametrize("kind", sorted(HOST_ROWS))
+def test_a_host_row_recorded_once_the_resume_holds_the_lease_is_not_resumed(kind: str) -> None:
+    world, runtime, writer, client, held_run = _host_row_world()
+    rows: list[int] = []
+
+    def host_writes() -> None:
+        world.session.thread().record([HOST_ROWS[kind]], run_id=held_run)
+        rows.append(len(world.session.thread().rows()))
+
+    _beside(runtime, host_writes, thread=False)
+    runtime.complete_tool(world.session, writer.capabilities[0], "doc body")
+
+    assert len(client.sent) == 1
+    assert len(world.session.thread().rows()) == rows[0]
+    assert world.results_for("f1") == []
