@@ -262,7 +262,7 @@ class StructuredAgentResponse(AgentResponse):
     structured: Any = None
 
 
-#: What a tool call the cancel check refused records as its result (G-285).
+#: What a tool call the cancel check refused records as its result.
 CANCEL_REFUSAL = "Not run: the run was cancelled."
 
 #: How long resolving approvals may hold the session lock: long enough for a tool to run.
@@ -435,7 +435,7 @@ class AgentRuntime:
         self._plans.decided(session)
 
     def cancel(self, session: Session, run_id: str) -> CancelOutcome:
-        """Ask a run of this session to stop (G-285), from any process, with
+        """Ask a run of this session to stop, from any process, with
         ``run.cancel_requested`` (and, for a run parked on a person,
         ``run.cancelled``) emitted on this runtime's events. See
         :meth:`Session.cancel` for the contract.
@@ -763,13 +763,13 @@ class AgentRuntime:
         # Refused before a run exists: a bad attachment is a mistake in the call,
         # and it should not cost a run, events or budget.
         attachments = admit_attachments(prompt, additional_content)
-        # A cancelled run never resumes (G-285): refused before it begins,
+        # A cancelled run never resumes: refused before it begins,
         # with no run, no event and no provider call.
         if session.resumes_cancelled_run(prompt):
             raise HarnessError.run_cancelled()
         # The parked run an empty-prompt turn continues, read before this run
         # begins: a cancel written for it while this turn starts stops this
-        # turn too (G-285).
+        # turn too.
         resumed = session.run() if prompt == "" else None
         resumed_from = resumed.get("id") if isinstance(resumed, dict) else None
         kind = self._trees.context_kind(context)
@@ -888,7 +888,7 @@ class AgentRuntime:
         turn_token = None
         # Every check this run's tree makes reads this run's durable cancel
         # flag (and the parked run it resumes), for as long as the run
-        # executes here (G-285).
+        # executes here.
         unwatch = run.ledger.watch_cancel(
             lambda: (
                 session.cancel_requested_for(run_id)
@@ -914,7 +914,7 @@ class AgentRuntime:
             self._trees.record(session, run_id, member, run)
             # A turn continuing a run tree a person cancelled began (it is in
             # the record), but never starts: it is closed cancelled with its
-            # own run.cancelled and no run.started (G-285 R2, hrc-0014).
+            # own run.cancelled and no run.started (hrc-0014).
             if self._trees.continues_cancelled(session, run_id, member):
                 raise HarnessError.run_cancelled()
             self._emit(
@@ -1329,7 +1329,7 @@ class AgentRuntime:
         ending: tuple[str, bool] | None,
     ) -> None:
         """The failed run's terminal event: ``run.cancelled`` INSTEAD of
-        ``run.failed`` when it ended cancelled (G-285), and nothing when the
+        ``run.failed`` when it ended cancelled, and nothing when the
         cancel that settled it already announced its end."""
         if ending is not None and ending[0] == "cancelled":
             if ending[1]:
@@ -1409,7 +1409,7 @@ class AgentRuntime:
             saved_tree,
             saved_plan_ledger,
             # A tree a person cancelled is not kept: starting the child again
-            # is a new delegation, not a run of the cancelled tree (G-285).
+            # is a new delegation, not a run of the cancelled tree.
             saved_tree is not None and tree_cancelled(session, saved_tree),
         )
         decided = gate(
@@ -1417,7 +1417,7 @@ class AgentRuntime:
                 "task": start.get("task", prompt),
                 "too_deep": context.too_deep() or run.too_deep(),
                 # A person's durable cancel of any run on these trees reads as
-                # a cancel here too (G-285).
+                # a cancel here too.
                 "cancelled": any(
                     each.ledger.cancel_requested() or bool(each.ledger.cancelled)
                     for each in contexts
@@ -1734,7 +1734,7 @@ class AgentRuntime:
             # that broke the limit has already been paid for.
             stop_code = run.ledger.exhaustion_code(run.budget)
 
-            # A person cancelled this run or its tree (G-285): no next step.
+            # A person cancelled this run or its tree: no next step.
             # It ends cancelled, never as a spent budget.
             if stop_code == "cancelled" and run.ledger.cancel_reason == CANCELLED:
                 raise HarnessError.run_cancelled()
@@ -2021,7 +2021,7 @@ class AgentRuntime:
                     )
                     continue
 
-                # Checked immediately before each call (G-285), so a cancel
+                # Checked immediately before each call, so a cancel
                 # that lands while an earlier call of this step runs refuses
                 # the rest. A call already running is never interrupted.
                 if run.ledger.cancel_requested():
@@ -2053,7 +2053,7 @@ class AgentRuntime:
 
             if requests:
                 # A cancel that landed during this step's calls ends the run
-                # here instead of parking it (G-285).
+                # here instead of parking it.
                 if run.ledger.cancel_requested():
                     raise HarnessError.run_cancelled()
                 # FAILS CLOSED. The gated calls have not run, and the requests are
@@ -2101,7 +2101,7 @@ class AgentRuntime:
                     ended_as, _ = session.end_run(
                         run_id, "completed", {"finish_reason": why, "tool_calls": list(called)}
                     )
-                    # A cancel that landed meanwhile ends it cancelled (G-285).
+                    # A cancel that landed meanwhile ends it cancelled.
                     if ended_as == "cancelled":
                         raise HarnessError.run_cancelled()
                     ended = AgentResponse(
@@ -2447,8 +2447,8 @@ class AgentRuntime:
                     and run is not None
                     and run.ledger.cancel_requested()
                 ):
-                    # A person cancelled the run before this call started
-                    # (G-285): never run, and the refusal is its one outcome.
+                    # A person cancelled the run before this call started,
+                    # so it never runs, and the refusal is its one outcome.
                     resolved.append((index, tool_result_entry(call, CANCEL_REFUSAL)))
                 elif decision is not None and decision["approved"]:
                     # WRITE-AHEAD (G-387 round 15): the started row first, in
@@ -2772,7 +2772,7 @@ class AgentRuntime:
             run_id, "completed", {"finish_reason": finish_reason, "tool_calls": list(called)}
         )
         # A cancel that landed during the last step still ends the run
-        # cancelled (G-285); its answer is kept in the thread. Raised, so the
+        # cancelled; its answer is kept in the thread. Raised, so the
         # turn's failure path announces run.cancelled, once.
         if ended_as == "cancelled":
             raise HarnessError.run_cancelled()
@@ -3080,7 +3080,7 @@ def _quietly(step: Callable[[], object]) -> None:
 def _end_failed(
     session: Session, run_id: str, run: RunContext, error: BaseException, failure: str
 ) -> tuple[str, bool] | None:
-    """End a run that raised (G-285): ``cancelled`` when a cancel stopped it
+    """End a run that raised: ``cancelled`` when a cancel stopped it
     (or its flag was set before it ended), ``failed`` otherwise. The status
     written and whether this process announces ``run.cancelled``; None when
     the write itself failed.
@@ -3282,7 +3282,7 @@ def _record_decision(
         if approval_id not in pending_approval_ids(rows) and not revoking:
             raise HarnessError.approval_not_pending(approval_id)
         # Settled-cancelled, never pending: a cancelled run never resumes, and
-        # its approvals are never decided (G-285).
+        # its approvals are never decided.
         if live.approval_run_cancelled(approval_id):
             raise HarnessError.approval_cancelled(approval_id)
         # A decision the resuming turn could not act on at all is refused

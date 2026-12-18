@@ -297,7 +297,7 @@ class RunTrees:
 
     def continues_cancelled(self, session: Session, run_id: str, member: Mapping[str, Any]) -> bool:
         """Whether a run that has just begun continues a run tree a person
-        cancelled (G-285). Such a turn is closed cancelled with no RunStarted
+        cancelled. Such a turn is closed cancelled with no RunStarted
         (hrc-0014): it never started anything."""
         if self._route(session, run_id, member) != "continue":
             return False
@@ -342,7 +342,7 @@ class RunTrees:
             return run, None
         tree: Tree = {"session": member["tree"]["session"], "run": member["tree"]["run"]}
         resumed = member["route"] == "open" and tree["run"] != run_id
-        # A turn continuing a run tree a person cancelled never runs (G-285):
+        # A turn continuing a run tree a person cancelled never runs:
         # the person stopped the whole tree, this run included.
         if route == "continue" and tree_cancelled(session, tree):
             raise HarnessError.run_cancelled()
@@ -650,7 +650,7 @@ def _write(
 
 
 def tree_cancelled(session: Session, tree: Mapping[str, str] | None) -> bool:
-    """Whether a person cancelled a run of this run tree (G-285): read from
+    """Whether a person cancelled a run of this run tree: read from
     the durable mark :meth:`Session.cancel` writes, kept apart from the tree's
     budget record and never evicted."""
     return tree is not None and session.tree_cancelled(tree)

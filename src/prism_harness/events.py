@@ -76,7 +76,7 @@ class RunFailed:
 
 @dataclass(frozen=True)
 class RunCancelRequested:
-    """A person asked a run to stop (G-285), emitted once, by the process that
+    """A person asked a run to stop, emitted once, by the process that
     wrote the durable flag, BEFORE :class:`RunCancelled`. ``state`` is
     ``running`` (the run stops at its next check) or ``parked`` (it was
     waiting on a person and is settled now, with :class:`RunCancelled` right
@@ -87,7 +87,7 @@ class RunCancelRequested:
     session_key: str = ""
     parent_run_id: str | None = None
     root_run_id: str | None = None
-    #: The named agent this run spends as (G-321), or None in the legacy
+    #: The named agent this run spends as, or None in the legacy
     #: namespace, where :meth:`HarnessEvents.to_dict` omits it.
     harness_agent: str | None = None
     state: str = "running"
@@ -97,7 +97,7 @@ class RunCancelRequested:
 @dataclass(frozen=True)
 class RunCancelled:
     """A run ended because a person cancelled it, or the run tree it began in
-    (G-285). Emitted INSTEAD of ``run.finished`` or ``run.failed``, never
+    as a whole. Emitted INSTEAD of ``run.finished`` or ``run.failed``, never
     beside them."""
 
     type: str = field(default="run.cancelled", init=False)

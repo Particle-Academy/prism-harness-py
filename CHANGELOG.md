@@ -4,7 +4,7 @@
 
 ### Added
 
-- A durable, cross-process cancel (G-285): `session.cancel(run_id)` and
+- A durable, cross-process cancel: `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
   `not-running`, `no-turn`, `unsupported`, `refused`). The flag is written to
   the session's durable store and read before every model step and
