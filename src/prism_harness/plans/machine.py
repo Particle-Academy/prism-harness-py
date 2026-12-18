@@ -428,7 +428,7 @@ def _reconcile_agent_step(
 # ---------------------------------------------------------------------------
 
 
-#: The reason a plan blocks when a person cancelled its step's run (G-285).
+#: The reason a plan blocks when a person cancelled its step's run.
 #: resume() continues it.
 RUN_CANCELLED = "run_cancelled"
 
@@ -448,14 +448,14 @@ def prepare(
     ``[waiting, stepId]``, ``[blocked, reason]``, ``[done, None]`` or
     ``[not_active, status]``.
 
-    ``run_cancelled``: the session's run reads cancelled (G-285).
+    ``run_cancelled``: the session's run reads cancelled.
     ``held_cancelled``: the head step is held on approvals that all read
     cancelled, because a person cancelled the run that asked for them."""
     if plan["status"] != "active":
         return plan, ["not_active", plan["status"]]
     original = plan
     plan = deepcopy(plan)
-    # G-285: the head step is held on approvals whose run a person cancelled.
+    # The head step is held on approvals whose run a person cancelled.
     # Nobody can answer them, so the step goes back to todo and the plan
     # stops, once, as for a cancelled turn; resume() then starts it again
     # with a new run.
@@ -476,7 +476,7 @@ def prepare(
         step["claim"] = None
         step["report"] = None
         step["lastSettle"] = "run_failed"
-    # G-285: the head step's own turn was cancelled by a person. The step
+    # The head step's own turn was cancelled by a person. The step
     # goes back to todo and the plan stops, once: the next advance does not
     # quietly start a new run the person just asked to stop.
     head = head_index(plan)

@@ -43,7 +43,7 @@ class ErrorCode(str, Enum):
     TOOL_NOT_AVAILABLE = "tool_not_available"
     #: A run was refused -- by budget, by depth, or by a cancelled ledger.
     RUN_NOT_PERMITTED = "run_not_permitted"
-    #: A person cancelled this run, or the run tree it began in (G-285). Its
+    #: A person cancelled this run, or the run tree it began in. Its
     #: own code: a stop someone asked for is not a spent budget.
     RUN_CANCELLED = "run_cancelled"
     #: A subagent child session has no saved provider and model binding, so it
@@ -53,7 +53,7 @@ class ErrorCode(str, Enum):
     AGENT_SPEND_CEILING_EXCEEDED = "agent_spend_ceiling_exceeded"
     #: A call under a cost cap reported no cost, so the cap cannot be enforced.
     BUDGET_UNPRICED = "budget_unpriced"
-    #: The session's turn waits on a tool that outlasts it (G-391.6 A): no new
+    #: The session's turn waits on a tool that outlasts it: no new
     #: message, resume or decision until each call completes or expires.
     AWAITING_TOOL = "awaiting_tool"
     #: A failed model step is terminal and cannot authorize tool execution.
@@ -263,7 +263,7 @@ class HarnessError(Exception):
 
     @classmethod
     def run_cancelled(cls) -> HarnessError:
-        """A person cancelled this run, or the run tree it began in (G-285).
+        """A person cancelled this run, or the run tree it began in.
         The same code and text in the PHP reference and the TypeScript port."""
         return cls(
             ErrorCode.RUN_CANCELLED,
@@ -554,7 +554,7 @@ class HarnessError(Exception):
 
     @classmethod
     def approval_cancelled(cls, approval_id: str) -> HarnessError:
-        """The approval belongs to a run a person cancelled (G-285): it is
+        """The approval belongs to a run a person cancelled: it is
         settled, and the run never resumes. Code ``approval_not_pending``."""
         return cls(
             ErrorCode.APPROVAL_NOT_PENDING,

@@ -36,7 +36,7 @@ __all__ = [
 #: executing.
 MAX_DEPTH = 4
 
-#: The reason a ledger stopped by a person's durable cancel carries (G-285),
+#: The reason a ledger stopped by a person's durable cancel carries,
 #: so a cancel is never confused with a spent budget or a host's own stop.
 CANCELLED = "run cancelled"
 
@@ -183,7 +183,7 @@ class RunLedger:
         self._agent_cost: dict[str, float] = {}
         self._agent_unmetered: dict[str, int] = {}
         # Durable cancel flags this tree watches, one per run executing on it
-        # in this process (G-285). Each reads the store when polled.
+        # in this process. Each reads the store when polled.
         self._cancel_probes: dict[int, Callable[[], bool]] = {}
         self._probe_sequence = 0
 
@@ -269,7 +269,7 @@ class RunLedger:
         self._cancel_reason = reason
 
     def watch_cancel(self, probe: Callable[[], bool]) -> Callable[[], None]:
-        """Watch a run's durable cancel flag (G-285).
+        """Watch a run's durable cancel flag.
 
         Every check this tree makes before a step, a tool or a child reads it;
         once one reads true the tree is cancelled, for every run on it, and
@@ -287,7 +287,7 @@ class RunLedger:
         return unwatch
 
     def cancel_requested(self) -> bool:
-        """Whether a person cancelled this tree (G-285), reading every watched
+        """Whether a person cancelled this tree, reading every watched
         flag now. A budget stop, or a host's own :meth:`cancel`, is not a
         person's cancel and never reads as one."""
         if self._cancelled:
@@ -366,7 +366,7 @@ class RunLedger:
 
         A time or cost limit that is not a finite number (forged past the
         constructor) is read as spent, never as no limit. Every watched
-        durable cancel flag is read first (G-285)."""
+        durable cancel flag is read first."""
         self.cancel_requested()
         if self._cancelled:
             return "cancelled"
@@ -559,7 +559,7 @@ class RunContext:
     spend_ceiling: float | None = None
     #: Set by the runner for a subagent child; None resolves like a root run.
     binding: ChildBinding | None = None
-    #: This run's narrowing of its mode's fallback list (G-391.6): only the
+    #: This run's narrowing of its mode's fallback list: only the
     #: mode's bindings this list also names may answer it. None keeps the
     #: mode's list; an empty tuple turns fallback off. It can never add a
     #: binding the mode does not list. Not inherited by a child run.
@@ -594,7 +594,7 @@ class RunContext:
         return replace(self, binding=binding)
 
     def with_fallback(self, bindings: Sequence[object] | None) -> RunContext:
-        """Narrow this run's fallback to the listed bindings (G-391.6). Each
+        """Narrow this run's fallback to the listed bindings. Each
         entry is ``{provider, model, account?}``, read as strictly as a mode's
         list (``ValueError`` when malformed). None keeps the mode's list."""
         return replace(

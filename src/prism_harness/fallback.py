@@ -1,4 +1,4 @@
-"""Sequential provider fallback (G-391.6 B).
+"""Sequential provider fallback.
 
 A run falls back to another provider/model ONLY when its host listed that
 binding (the mode's ``fallback`` list, narrowed per run), ONLY on an
@@ -60,7 +60,7 @@ SERVER_ERROR = "server_error"
 CONNECTION = "connection"
 #: The longest wait between two attempts of one step, in milliseconds.
 MAX_BACKOFF_MS = 5000
-#: G-391.5's liveness verdict. Reserved: nothing in this package produces it.
+#: A liveness verdict. Reserved: nothing in this package produces it.
 STALLED = "stalled"
 
 #: The most bindings one mode may list.
@@ -85,7 +85,7 @@ _DEPTH = 8
 _TIMED_OUT = re.compile(r"\bcURL error 28\b|timed out", re.IGNORECASE)
 
 #: Codes of errors that are never an availability failure, whatever wraps
-#: them: a provider's refusal, and the deadlines (G-430 composes).
+#: them: a provider's refusal, and the deadlines (composed by the deadline work).
 _NEVER_CODES = frozenset({"response_refused", "step_deadline_exceeded", "stream_deadline_exceeded"})
 
 #: The keys of an assistant step's ``additional_content`` that are the
@@ -226,7 +226,7 @@ class ProviderUnavailable(Exception):
     ) -> None:
         super().__init__(message)
         if kind is not None and kind not in self._KINDS:
-            # "stalled" is G-391.5's, and nothing produces it yet.
+            # "stalled" belongs to liveness, and nothing produces it yet.
             raise ValueError(f"ProviderUnavailable kind must be one of {sorted(self._KINDS)}.")
         if status is not None and (isinstance(status, bool) or not isinstance(status, int)):
             raise ValueError("ProviderUnavailable status must be an integer.")
@@ -536,7 +536,7 @@ def for_binding(
     target: FallbackBinding | None,
     primary: FallbackBinding | None,
 ) -> list[dict[str, Any]]:
-    """The conversation as ``target`` may receive it (G-415 own content).
+    """The conversation as ``target`` may receive it.
 
     An assistant step goes unchanged to the binding that answered it (its
     ``harness_answered_by``), or, with no mark, to the run's PRIMARY; every

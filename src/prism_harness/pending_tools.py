@@ -1,4 +1,4 @@
-"""Tools that outlast their turn (G-391.6 A).
+"""Tools that outlast their turn.
 
 A tool whose work takes longer than a turn (a 15-minute document writer)
 returns :func:`pending_tool` instead of a result. The harness records the
@@ -53,10 +53,10 @@ NOT_HERE = "Not run: this tool can go pending only inside a harness model step."
 BAD_DEADLINE = "Not run: a pending tool's deadline must be between 1 and 86400 seconds."
 BAD_HANDLE = "Not run: a pending tool's handle is malformed."
 #: A pending call whose run was cancelled before its job could start
-#: (G-391.6 round 3): start is never called and nothing is recorded.
+#:: start is never called and nothing is recorded.
 RUN_CANCELLED = "Not run: the run was cancelled."
 EXPIRED_TEXT = "Error: the tool did not complete before its deadline."
-#: A pending call of a run cancelled while it waited (G-391.6 R2 as
+#: A pending call of a run cancelled while it waited (as
 #: amended). Every held call STARTED, so it may have run: the standard
 #: interrupted text, never "Not run".
 CANCELLED_TEXT = INTERRUPTED_RESULT
