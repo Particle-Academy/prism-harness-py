@@ -165,7 +165,7 @@ def test_a_child_tool_sharing_only_a_name_with_the_parents_is_not_sent(
 
 
 def test_an_unnamed_child_tool_matches_only_an_unnamed_parent_tool_of_its_type() -> None:
-    code = {"type": "code_execution_20250825", "name": None, "options": {}}
+    code: dict[str, Any] = {"type": "code_execution_20250825", "name": None, "options": {}}
     named = {**code, "name": "code_execution_20250825"}
     world = delegating([named], [code])
     world.send(world.session(None, "plan"))

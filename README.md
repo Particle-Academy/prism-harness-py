@@ -243,6 +243,14 @@ attributes (prism-py's `ProviderTool`). The request carries plain
   before anything is sent or recorded: "The provider tool [code_execution] is not declared
   by this mode. A run may narrow its mode's provider tools, never add one." Names are matched
   exactly, so `"web_fetch "` or `"Web_Fetch"` is refused, not matched.
+- **A subagent stays within its parent.** A subagent's run sends only the provider tools its
+  own mode declares that are the same tool as one the run that started it sent: the same
+  `type`, the same `name` (or both unnamed) and equal `options` (key order aside). Sharing a
+  name is not enough. What the parent did not send is simply not sent; nothing is refused.
+  The bound is saved with the child, so a resume or a new message on it keeps it. A child
+  the runner started with no bound saved (an earlier version's record, a runner driven
+  outside any turn, a value that does not read as declarations) sends none. Only a session
+  the runner never started sends everything its mode declares.
 - A tool is identified by its `name`, or by its `type` when it has none. Declaring the same
   one twice, a malformed entry, or options that are not plain data are refused with
   `mode_malformed` when the mode is resolved. So are `type` or `name` inside `options`.

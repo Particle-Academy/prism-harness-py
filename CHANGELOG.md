@@ -24,6 +24,7 @@
 ### Added: provider tools per mode
 
 - Provider tools per mode (`provider_tools`, such as Anthropic's `web_fetch`). They are off unless a mode declares them, and every model request of the run carries them as `request.provider_tools`. A session may narrow them by name (`using_provider_tools()`) and never add one; an undeclared name is refused with `provider_tool_undeclared`. A `cache_control` in their options counts against the four cache marks.
+- A subagent's run sends only the provider tools its mode declares that are the same tool (type, name and options) as one the run that started it sent. The bound is saved with the child for later turns; a runner child with no readable bound sends none.
 - A provider tool's `type` and `name`, an option key, and a run's names must be plain text (`str`, not a subclass); anything else is refused. Option values reach the request as plain copies (`str`, `int`, `float`, `bool`, `None`), whatever class the host passed.
 
 ### Added: prompt caching as intent

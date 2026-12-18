@@ -33,7 +33,10 @@ __all__ = [
     "provider_tool_identity",
     "provider_tool_marks",
     "provider_tools_for_run",
+    "provider_tools_within",
     "requested_provider_tools",
+    "same_provider_tool",
+    "stored_provider_tool_bound",
 ]
 
 _KEYS = frozenset({"type", "name", "options"})
@@ -160,6 +163,75 @@ def provider_tools_for_run(
 def provider_tool_identity(tool: Mapping[str, Any]) -> str:
     name = tool.get("name")
     return name if isinstance(name, str) else str(tool["type"])
+
+
+def provider_tools_within(
+    tools: Sequence[Mapping[str, Any]], kept: Sequence[Mapping[str, Any]] | None
+) -> list[dict[str, Any]]:
+    """The provider tools a subagent's run sends: its own, kept only where the
+    run that started it sent the SAME tool: the same type, the same name (or
+    both unnamed) and options deep-equal to the parent's (key order aside).
+    Sharing a name is not enough: a tool of another type, or one with other
+    options, under a name the parent kept is a different tool. ``kept`` is
+    None only for a session no run started (the runtime decides when); then
+    it bounds nothing. Never refused: what the parent did not send is simply
+    not sent."""
+    if kept is None:
+        return deepcopy([dict(tool) for tool in tools])
+    return deepcopy(
+        [dict(tool) for tool in tools if any(same_provider_tool(p, tool) for p in kept)]
+    )
+
+
+def same_provider_tool(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """Whether two declarations are the same tool: type, name and options all equal."""
+    return (
+        _same_json(a.get("type"), b.get("type"))
+        and _same_json(a.get("name"), b.get("name"))
+        and _same_json(a.get("options"), b.get("options"))
+    )
+
+
+def stored_provider_tool_bound(value: object, bounded: bool) -> list[dict[str, Any]] | None:
+    """A stored bound as the runtime reads it: the declarations the starting
+    run sent. Absent or None reads as None (no bound) only where ``bounded``
+    is false, a session the runner never started; for a runner child it reads
+    as none at all, so a record saved without one fails closed. A value that
+    does not read as a list of declarations is none at all, too."""
+    if value is None:
+        return [] if bounded else None
+    if not isinstance(value, list):
+        return []
+    try:
+        return normalise_provider_tools("stored", value)
+    except HarnessError:
+        return []
+
+
+def _same_json(a: object, b: object) -> bool:
+    """Plain data compared exactly: a bool is never a number, text is never a
+    number, a list is never a map; numbers compare by value."""
+    if isinstance(a, Mapping) or isinstance(b, Mapping):
+        return (
+            isinstance(a, Mapping)
+            and isinstance(b, Mapping)
+            and len(a) == len(b)
+            and all(key in b and _same_json(a[key], b[key]) for key in a)
+        )
+    if isinstance(a, list) or isinstance(b, list):
+        return (
+            isinstance(a, list)
+            and isinstance(b, list)
+            and len(a) == len(b)
+            and all(_same_json(x, y) for x, y in zip(a, b, strict=True))
+        )
+    if type(a) is bool or type(b) is bool:
+        return type(a) is bool and type(b) is bool and a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if isinstance(a, str) and isinstance(b, str):
+        return a == b
+    return a is None and b is None
 
 
 def provider_tool_marks(tools: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:

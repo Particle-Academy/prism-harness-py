@@ -54,7 +54,11 @@ from prism_harness.prompt_cache import (
     host_marks_from_options,
     refuse_sensitive_marks,
 )
-from prism_harness.provider_tools import provider_tool_marks, provider_tools_for_run
+from prism_harness.provider_tools import (
+    provider_tool_marks,
+    provider_tools_for_run,
+    provider_tools_within,
+)
 from prism_harness.run_budgets import allowance, fail_closed, steps_used
 from prism_harness.run_starts import StartRefused, gate
 from prism_harness.run_trees import RunTrees, kept_refs, saved_refs
@@ -309,6 +313,14 @@ _TURN_RUN: ContextVar[tuple[str, RunContext, str] | None] = ContextVar(
 )
 
 
+#: The session key of the turn whose tools are running in this context, and
+#: the provider tools that turn sends, whole: a subagent child it starts sends
+#: only the same tools (type, name and options) among them.
+_TURN_PROVIDER_TOOLS: ContextVar[tuple[str, list[dict[str, Any]]] | None] = ContextVar(
+    "prism_harness_turn_provider_tools", default=None
+)
+
+
 #: A code: letters, digits and ``_ . : -``, 1 to 128 of them, as a block type
 #: or a tool call id is. The same pattern in every language.
 _DROP_CODE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
@@ -366,6 +378,16 @@ def current_turn_run_id(session_key: str) -> str | None:
     if turn is None or turn[0] != session_key:
         return None
     return turn[2]
+
+
+def current_turn_provider_tools(session_key: str) -> list[dict[str, Any]] | None:
+    """The provider tools the turn on that session whose tools are running now
+    sends, as copies, or None outside one. Internal: the subagent runner hands
+    them to the child's start, which keeps the child within them."""
+    turn = _TURN_PROVIDER_TOOLS.get()
+    if turn is None or turn[0] != session_key:
+        return None
+    return deepcopy(turn[1])
 
 
 def current_turn_run(session_key: str | None = None) -> RunContext | None:
@@ -864,12 +886,14 @@ class AgentRuntime:
         # binding it states for that turn; it is never saved. The rule is
         # binding_route(), the one the harness-plans corpus pins.
         saved_binding = ChildBinding.from_row(session.child_binding())
+        paused_row_binding = False
         if saved_binding is None and not session.child_provisional():
             # A runner start's records are absent until its task row (G-387
             # round 9), and so is anything older they replaced: never read
             # back from a paused row instead.
             tail = paused_approval_row(history)
             saved_binding = ChildBinding.from_row(tail.get("harness_binding")) if tail else None
+            paused_row_binding = saved_binding is not None and session.child_binding() is None
         route = binding_route(
             self._trees.binding_context_kind(context),
             context is not None and context.binding is not None,
@@ -896,7 +920,24 @@ class AgentRuntime:
         # The run's provider tools, refused here when the session names one its
         # mode does not declare: before a run row, a start or a thread row is
         # written.
-        provider_tools = provider_tools_for_run(mode, session.provider_tools())
+        # A subagent's run then keeps only those the run that started it sent:
+        # given on the start when the runner starts it, else as a start saved
+        # them on the child (a new message, a resume), so no later turn on the
+        # child sends one its parent did not. Unbounded (None) only for a
+        # session the runner never started: a runner start with no calling
+        # turn, and a child whose binding is read off its paused row, with no
+        # bound saved, get none.
+        start_tools = start.get("provider_tools") if start is not None else None
+        provider_tool_bound: list[dict[str, Any]] | None = (
+            [dict(tool) for tool in start_tools]
+            if isinstance(start_tools, list)
+            else session.child_provider_tools()
+        )
+        if provider_tool_bound is None and (start is not None or paused_row_binding):
+            provider_tool_bound = []
+        provider_tools = provider_tools_within(
+            provider_tools_for_run(mode, session.provider_tools()), provider_tool_bound
+        )
         thread = session.thread()
 
         if kind != "runner" and run.too_deep():
@@ -911,7 +952,15 @@ class AgentRuntime:
         # child's records in one locked write. A refusal writes nothing.
         started = (
             self._start_child(
-                session, mode, run, run_id, member, context, prompt, start or {}, runner_binding
+                session,
+                mode,
+                run,
+                run_id,
+                member,
+                context,
+                prompt,
+                {**(start or {}), "provider_tools": provider_tool_bound},
+                runner_binding,
             )
             if kind == "runner"
             else None
@@ -951,6 +1000,7 @@ class AgentRuntime:
             raise
 
         turn_token = None
+        tools_token = None
         # Set at the task-row write itself: the in-memory fact that the
         # start's task row is in the thread (G-387 round 13). Read before any
         # undo, never a store read.
@@ -1128,6 +1178,7 @@ class AgentRuntime:
             # From here every tool the turn runs, a subagent included, runs
             # under this run context (G-366).
             turn_token = _TURN_RUN.set((session.key(), run, run_id))
+            tools_token = _TURN_PROVIDER_TOOLS.set((session.key(), deepcopy(provider_tools)))
             # A step with NO trusted offer (a host's, an older worker's): every
             # tool its approval requests name is offered PERSON-GATED for the
             # whole resumed run, resolution and continuation alike (G-387
@@ -1426,6 +1477,8 @@ class AgentRuntime:
             )
             raise
         finally:
+            if tools_token is not None:
+                _TURN_PROVIDER_TOOLS.reset(tools_token)
             if turn_token is not None:
                 _TURN_RUN.reset(turn_token)
             leave_own()
@@ -1534,6 +1587,7 @@ class AgentRuntime:
                     refs,
                     mode.name,
                     recheck,
+                    start.get("provider_tools"),
                 )
         except HarnessError as error:
             self._trees.release_start(session, member, run_id)

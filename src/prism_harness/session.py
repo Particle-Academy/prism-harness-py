@@ -19,7 +19,7 @@ from prism_harness.address import ParticipantRef, SessionAddress
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
 from prism_harness.errors import HarnessError
 from prism_harness.prompt_cache import CachePolicy
-from prism_harness.provider_tools import requested_provider_tools
+from prism_harness.provider_tools import requested_provider_tools, stored_provider_tool_bound
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
 from prism_harness.thread import _CONCURRENT, _LEASES, Thread, _put_fenced, _under_lease
@@ -485,6 +485,25 @@ class Session:
         binding = self._child_field("child_binding")
         return deepcopy(binding) if isinstance(binding, dict) else None
 
+    def child_provider_tools(self) -> list[dict[str, Any]] | None:
+        """The provider tools the run that started this child sent, or None
+        when none bounds it: only a session the runner never started (no saved
+        binding and no saved run tree references). Every turn on the child the
+        runner does not start sends only what its mode declares that is the
+        same tool as one of them. Kept in the DURABLE half with the binding. A
+        runner child whose record has no bound (saved by an earlier version,
+        or as None), a record not yet confirmed, and a value that does not
+        read as a list of declarations all bound it to none.
+
+        Internal: read by the runtime."""
+        if self.child_provisional():
+            return []
+        runner_child = (
+            self._child_field("child_binding") is not None
+            or self._child_field("child_refs") is not None
+        )
+        return stored_provider_tool_bound(self._child_field("child_provider_tools"), runner_child)
+
     def child_depth(self) -> int:
         """The depth the subagent runner started this session's child run at,
         or 0 for a session the runner never started. Every later turn on the
@@ -669,6 +688,7 @@ class Session:
         refs: dict[str, dict[str, str] | None],
         mode: str | None = None,
         recheck: Callable[[], None] | None = None,
+        provider_tools: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """A runner start's child records, in ONE locked write (G-387 start
         gate): a fresh delegation count with this run holding ``steps``, the
@@ -690,7 +710,12 @@ class Session:
         records as they were before this write, and what it wrote.
 
         Internal: called by the runtime once the start gate let a start through
-        and its tree hold is taken."""
+        and its tree hold is taken.
+
+        ``provider_tools`` are the provider tools the starting run sent; every
+        later turn on the child keeps within them. Never saved as None: with
+        none given, the bound already saved stays, and with none saved the
+        child gets none."""
         self._assert_writable()
         key = self._child_key()
         depth = depth if type(depth) is int and depth > 0 else 0
@@ -734,6 +759,11 @@ class Session:
                 "child_binding": deepcopy(binding),
                 "child_depth": depth,
                 "child_ceiling": ceiling,
+                "child_provider_tools": deepcopy(
+                    [dict(tool) for tool in provider_tools]
+                    if provider_tools is not None
+                    else stored_provider_tool_bound(current.get("child_provider_tools"), True) or []
+                ),
                 "child_refs": {
                     "tree": None if refs.get("tree") is None else dict(refs["tree"] or {}),
                     "plan_ledger": None

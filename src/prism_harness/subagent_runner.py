@@ -11,7 +11,12 @@ from prism_harness.failures import harness_code, named
 from prism_harness.harness import PrismHarness
 from prism_harness.modes import AgentMode
 from prism_harness.run_starts import BLANK_CODEPOINTS, REASONS, StartRefused, is_blank
-from prism_harness.runtime import AgentRuntime, current_turn_run, current_turn_run_id
+from prism_harness.runtime import (
+    AgentRuntime,
+    current_turn_provider_tools,
+    current_turn_run,
+    current_turn_run_id,
+)
 from prism_harness.session import Session
 from prism_harness.subagents import MAX_DEPTH, ChildBinding, RunBudget, RunContext, Subagent
 from prism_harness.tools import HarnessTool
@@ -202,7 +207,14 @@ class SubagentRunner:
             ),
             current_turn_run_id(parent.key()),
             parent.key(),
-            {"task": task, "mode": subagent.mode, "hosts": hosts},
+            {
+                "task": task,
+                "mode": subagent.mode,
+                "hosts": hosts,
+                # The provider tools the active turn on the parent sends, whole
+                # (None outside a turn): the child sends only the same tools.
+                "provider_tools": current_turn_provider_tools(parent.key()),
+            },
         )
 
         # The agent was checked against the parent mode's `agents` when that mode
