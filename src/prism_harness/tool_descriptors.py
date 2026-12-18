@@ -46,7 +46,7 @@ def tool_descriptors(tools: Sequence[HarnessTool]) -> tuple[LlmToolDescriptor, .
 
 def _describe(tool: HarnessTool) -> LlmToolDescriptor:
     return LlmToolDescriptor(
-        name=base_text(str(tool.name)),
+        name=base_text(tool.name if isinstance(tool.name, str) else str(tool.name)),
         description=described(getattr(tool, "description", None)),
         parameters=tool_schema(tool),
     )

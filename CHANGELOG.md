@@ -19,9 +19,10 @@ BREAKING CHANGE: LlmRequest.tools carries read-only tool descriptors (name, desc
 - A tool the host `ToolAuthorizer` wraps keeps its `description` and schema,
   so it is described like any other.
 - A descriptor's `name` and `description`, and the request's `system_prompt`,
-  `provider` and `model`, are plain `str` copies: a `str` subclass a tool or
-  host passes reaches the client as its text only, with none of its
-  attributes or overrides.
+  `provider`, `model` and `max_output_tokens`, are plain `str` and `int`
+  copies: a subclass a tool or host passes reaches the client as its plain
+  value only, with none of its attributes or overrides, and a tool is
+  described under the name it is registered by.
 - `request.provider_options` and `request.schema` are fresh JSON copies for
   every request, shared with no caller: a mode's `provider_options` is copied
   when the mode is built, and a structured turn's schema when

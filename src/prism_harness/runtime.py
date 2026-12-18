@@ -182,7 +182,7 @@ class LlmRequest:
     def max_output_tokens(self) -> int | None:
         """Optional provider ceiling; absent from default dataclass serialization."""
         value: object = getattr(self, "_max_output_tokens", None)
-        return value if isinstance(value, int) else None
+        return value if type(value) is int else None
 
 
 @dataclass(frozen=True)
@@ -1724,8 +1724,12 @@ class AgentRuntime:
                 schema=None if schema is None else plain_json_copy(schema, "structured schema"),
             )
             if run.budget.max_output_tokens_per_call is not None:
+                # A plain int: an int subclass would carry its attributes and
+                # overrides to the client.
                 object.__setattr__(
-                    request, "_max_output_tokens", run.budget.max_output_tokens_per_call
+                    request,
+                    "_max_output_tokens",
+                    int.__int__(run.budget.max_output_tokens_per_call),
                 )
             # The client's calls, copied once to plain data: every check, the
             # run and the write use only the copy (round 18).
