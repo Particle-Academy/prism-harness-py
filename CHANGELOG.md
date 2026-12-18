@@ -52,10 +52,17 @@
   the other language ports.
 - New event `run.pending_tool_settled` (`PendingToolSettled`): one per held
   call once its step is recorded, with `tool_call_id`, `tool_name`, `status`
-  (`done`, `expired` or `cancelled`) and `completed_by` (`host`; the
-  completion takes no actor). It comes after `run.cancel_requested` and
-  before `run.cancelled`, `run.held_tools_cancelled` and a resumed turn's own
-  events, the same place as in the other language ports.
+  (`done`, `expired` or `cancelled`) and `completed_by`. It comes after
+  `run.cancel_requested` and before `run.cancelled`,
+  `run.held_tools_cancelled` and a resumed turn's own events, the same place
+  as in the other language ports.
+- `AgentRuntime.complete_tool()` and `expire_pending_tools()` take a
+  keyword-only `actor` (default `"host"`): who completed or expired the call,
+  as the host authenticated it. It is stamped on the call and announced as
+  `completed_by`. A completion after the deadline, a call a cancel settled
+  and an expiry anything else finds are the host's. An actor that is not a
+  non-empty plain `str` is refused before anything is written (a `str`
+  subclass with `inconsistent_host_value`).
 
 - A durable, cross-process cancel: `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,

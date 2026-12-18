@@ -554,9 +554,13 @@ runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
   `turn_id`, `tool_call_id`, `tool_name`, `status` = `done`, `expired` or
   `cancelled`, `completed_by`, `at`): after `run.cancel_requested`, before
   `run.cancelled` or `run.held_tools_cancelled`, and before a resumed turn's
-  own events, whatever an earlier listener does. `completed_by` is `host`:
-  this port's completion names no actor, and nothing the model, the tool's
-  output or the job says is read as one. `turn_id` is always `None` here.
+  own events, whatever an earlier listener does. `completed_by` is the
+  `actor` the host named on `complete_tool()` or `expire_pending_tools()`
+  (keyword-only, default `"host"`; a non-empty plain `str`, anything else
+  refused before anything is written), and `host` for a completion after the
+  deadline, a call a cancel settled or an expiry anything else found. Nothing
+  the model, the tool's output, the job or the stored record says is read as
+  an actor. `turn_id` is always `None` here.
 - A run that ended (`failed` or `completed`) while its step was held still
   blocks the session; cancel it the same way. Then it is the HELD TOOLS that
   are cancelled, not the run: it keeps the status it ended with and gains

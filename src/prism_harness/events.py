@@ -199,11 +199,12 @@ class PendingToolSettled:
     resumed turn's own events.
 
     ``completed_by`` is WHO COMPLETED THE CALL, a trust property: the actor
-    the host names on the completing call where a port takes one, otherwise
-    ``host``, as for calls a cancel settled or that expired. This port's
-    completion takes no actor, so it is always ``host``: never a value the
-    model, the tool's output, the job or the turn that went pending
-    asserted."""
+    the host names on the completing call (``actor`` on
+    :meth:`~prism_harness.AgentRuntime.complete_tool` and
+    :meth:`~prism_harness.AgentRuntime.expire_pending_tools`), otherwise
+    ``host``, as for a completion after the deadline and calls a cancel
+    settled. Never a value the model, the tool's output, the job or the turn
+    that went pending asserted."""
 
     type: str = field(default="run.pending_tool_settled", init=False)
     session_key: str = ""

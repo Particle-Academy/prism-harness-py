@@ -3315,7 +3315,9 @@ class AgentRuntime:
             ),
         }
 
-    def complete_tool(self, session: Session, capability: str, output: object) -> CompleteOutcome:
+    def complete_tool(
+        self, session: Session, capability: str, output: object, *, actor: str = "host"
+    ) -> CompleteOutcome:
         """Complete a tool that outlasted its turn, with the capability its
         ``start`` was handed and the job's output (a string, or anything
         JSON-encodable).
@@ -3330,7 +3332,17 @@ class AgentRuntime:
         fails is reported by class and swallowed: the result stays recorded.
 
         Who may complete is the application's decision: the capability is the
-        only proof this package asks for."""
+        only proof this package asks for.
+
+        WHO COMPLETED THE CALL is ``actor``, and only that: the host
+        authenticates whoever calls this and names them here (``host``, the
+        default, names nobody). It is stamped on the call and announced as
+        ``run.pending_tool_settled``'s ``completed_by``; a completion after
+        the deadline completed nothing and is the host's, as is a call a
+        cancel settled. Never a value the output, the job or the stored
+        record asserts. An actor that is not a non-empty plain ``str`` is
+        refused before anything is read or written."""
+        by = _completing_actor(actor)
         if not well_formed(capability):
             return CompleteOutcome.UNKNOWN
         if isinstance(output, PendingTool):
@@ -3363,10 +3375,14 @@ class AgentRuntime:
                 return CompleteOutcome.UNKNOWN, None
             if deadline_of(call) <= now:
                 call["status"], call["output"] = "expired", EXPIRED_TEXT
+                # It completed nothing: the host's.
+                call["completed_by"] = _HOST_ACTOR
                 outcome = CompleteOutcome.EXPIRED
             else:
                 call["status"], call["output"] = "done", text
+                call["completed_by"] = by
                 outcome = CompleteOutcome.OK
+            # Any other call found past its deadline here is the host's.
             _expire_overdue(record, now)
             return outcome, _settle_or_keep(live, record)
 
@@ -3382,10 +3398,13 @@ class AgentRuntime:
             self._resume(session, settled)
         return outcome
 
-    def expire_pending_tools(self, session: Session) -> int:
+    def expire_pending_tools(self, session: Session, *, actor: str = "host") -> int:
         """Settle every pending call whose deadline has passed with the
         deadline error, and resume the turn once none is left. How many it
-        settled."""
+        settled. The calls it settles are attributed as :meth:`complete_tool`'s
+        are: to ``actor`` (the host by default); an actor that is not a
+        non-empty plain ``str`` is refused before anything is written."""
+        by = _completing_actor(actor)
         now = self._pending_now()
         closed: list[str] = []
 
@@ -3397,7 +3416,7 @@ class AgentRuntime:
             # settles as cancelled (G-285).
             if _settle_if_cancelled(live, record, closed) is not None or not record.get("held"):
                 return 0, None
-            count = _expire_overdue(record, now)
+            count = _expire_overdue(record, now, by)
             return count, _settle_or_keep(live, record)
 
         events: list[PendingToolSettled] = []
@@ -3789,7 +3808,11 @@ def _settled_events(live: Session, record: Mapping[str, Any]) -> list[PendingToo
         status = call.get("status")
         if status not in ("done", "expired", "cancelled"):
             continue
-        call_id, name = call.get("tool_call_id"), call.get("tool_name")
+        call_id, name, by = (
+            call.get("tool_call_id"),
+            call.get("tool_name"),
+            call.get("completed_by"),
+        )
         out.append(
             PendingToolSettled(
                 session_key=live.key(),
@@ -3800,21 +3823,40 @@ def _settled_events(live: Session, record: Mapping[str, Any]) -> list[PendingToo
                 tool_call_id=call_id if isinstance(call_id, str) else None,
                 tool_name=name if isinstance(name, str) else "",
                 status=str(status),
-                completed_by=_HOST_ACTOR,
+                # The stamp written when the call settled; the host's for
+                # anything else.
+                completed_by=str.__str__(by) if type(by) is str and by else _HOST_ACTOR,
                 at=at,
             )
         )
     return out
 
 
-def _expire_overdue(record: dict[str, Any], now: int) -> int:
-    """Settle every pending call of ``record`` past its deadline as expired."""
+def _expire_overdue(record: dict[str, Any], now: int, expirer: str = _HOST_ACTOR) -> int:
+    """Settle every pending call of ``record`` past its deadline as expired,
+    attributed to ``expirer``: the actor an explicit expiry names, the host
+    for expiry anything else finds."""
     count = 0
     for call in calls_of(record):
         if call.get("status") == "pending" and deadline_of(call) <= now:
             call["status"], call["output"] = "expired", EXPIRED_TEXT
+            call["completed_by"] = expirer
             count += 1
     return count
+
+
+def _completing_actor(actor: object) -> str:
+    """The actor a completing call names, as a plain ``str`` copy: a
+    non-empty exact ``str``. A ``str`` subclass (its reads may differ from
+    what would be stored) is refused ``inconsistent_host_value``; anything
+    else is refused as an invalid argument. Names no value."""
+    if type(actor) is not str:
+        if isinstance(actor, str):
+            raise HarnessError.inconsistent_host_value("completion actor")
+        raise TypeError("A completion actor must be a non-empty string.")
+    if actor == "":
+        raise ValueError("A completion actor must be a non-empty string.")
+    return str.__str__(actor)
 
 
 def _settle_or_keep(live: Session, record: dict[str, Any]) -> dict[str, Any] | None:
@@ -3962,6 +4004,7 @@ def _cancel_calls(live: Session, record: Mapping[str, Any]) -> list[str]:
     for call in calls:
         if call.get("status") in ("pending", "starting"):
             call["status"], call["output"] = "cancelled", CANCELLED_TEXT
+            call["completed_by"] = _HOST_ACTOR
             if isinstance(call.get("tool_call_id"), str):
                 still.append(call["tool_call_id"])
     _record_held(live, {**record, "calls": calls})

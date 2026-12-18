@@ -4,9 +4,8 @@ recorded, naming the call, how it settled and who completed it.
 The event and its place among ``run.cancel_requested``, ``run.cancelled``,
 ``run.held_tools_cancelled``, ``run.finished`` and ``run.failed`` are the
 reference's: every sequence below is the one the reference and the
-TypeScript port announce for the same steps. ``completed_by`` is ``host``
-here, the value both name when the completing call supplies no actor; this
-port's completion takes none.
+TypeScript port announce for the same steps. ``completed_by`` is the actor
+the host names on the completion or expiry, and ``host`` otherwise.
 """
 
 from __future__ import annotations
