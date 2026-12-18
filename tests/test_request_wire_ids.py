@@ -1154,7 +1154,8 @@ def test_a_usable_call_sharing_its_id_with_a_malformed_one_keeps_its_arguments_a
         ("c1", {"city": "Paris"}),
         ("c1_1", "]"),
     ]
-    paris = {"city": "Paris"} if kind == "content_blocks" else json.dumps({"city": "Paris"})
+    # A Responses item carries what ran as canonical JSON text.
+    paris = {"city": "Paris"} if kind == "content_blocks" else '{"city":"Paris"}'
     assert _replayed(kind, row) == [("c1", paris), ("c1_1", "]")]
 
 
@@ -1165,7 +1166,7 @@ def _store_extra(rig: Rig, kind: str, items: list[Any]) -> None:
     document = thread._store.get(thread._key)
     assert document is not None
     for entry in document["messages"]:
-        if entry["message"].get("type") == "assistant":
+        if entry["message"].get("type") == "assistant" and entry["message"].get("tool_calls"):
             entry["message"]["additional_content"] = {kind: items}
     thread._store.put(thread._key, document)
 
@@ -1225,24 +1226,58 @@ def test_a_responses_item_of_a_call_with_no_call_id_follows_its_call_wire_id() -
     assert answered == ["c1", "c1_1"]
 
 
-def test_an_item_with_no_tool_name_holds_no_named_call() -> None:
-    """A replayed block without a tool name never holds a call that has one:
-    it holds none, and the request is refused rather than sent."""
-    rows: list[dict[str, Any]] = [
-        {"type": "user", "content": "Cities?"},
-        {
-            **assistant([("c1", "weather", "Paris"), ("c1", "weather", "Rome")]),
-            "additional_content": {
-                "content_blocks": [
-                    {"type": "tool_use", "id": "c1", "input": {"city": "Paris"}},
-                    {"type": "tool_use", "id": "c1", "name": "weather", "input": {"city": "Rome"}},
-                ]
-            },
-        },
-        results([("c1", "weather", "Paris"), ("c1", "weather", "Rome")]),
-    ]
+@pytest.mark.parametrize("kind", ["content_blocks", "output_items"])
+@pytest.mark.parametrize("writer", ["host", "model"])
+@pytest.mark.parametrize(
+    ("name", "city", "code"),
+    [
+        ("lookup", "Paris", "unreplayable_stored_content"),
+        (None, "Paris", "unreplayable_stored_content"),
+        ("weather", "Rome", "duplicate_tool_call_id"),
+        ("lookup", "Rome", "unreplayable_stored_content"),
+    ],
+    ids=["name-differs", "no-name", "arguments-differ", "both-differ"],
+)
+def test_a_stored_item_under_a_call_id_that_is_not_that_call_is_refused_and_nothing_is_sent(
+    kind: str, writer: str, name: str | None, city: str, code: str
+) -> None:
+    """A stored block or item under a call's id with another tool name (or
+    none) is stored content that cannot be replayed, whatever its arguments;
+    one with the call's name and other arguments holds no call and
+    contradicts its result. Either way the request is refused, nothing is
+    sent, and the item is never dropped in silence."""
+    calls = [("c1", "weather", "Paris")]
+    if writer == "host":
+        rig = Rig([])
+        if kind == "output_items":
+            rig.session.using_provider("openai")
+        rig.session.thread().record(
+            [{"type": "user", "content": "Paris?"}, assistant(calls), results(calls)]
+        )
+    else:
+        rig = _model_turn_with_extra(
+            kind,
+            [LlmToolCall("c1", "weather", {"city": "Paris"})],
+            [_call_item(kind, "c1", {"city": "Paris"})],
+        )
+        rig.agent.send(rig.session, "Paris?")
+    item = _call_item(kind, "c1", {"city": city})
+    if name is None:
+        del item["name"]
+    else:
+        item["name"] = name
+    _store_extra(rig, kind, [item])
+    before = len(rig.requests)
 
     with pytest.raises(HarnessError) as refused:
-        with_wire_ids(rows)
+        rig.agent.send(rig.session, "next")
 
-    assert refused.value.code == "duplicate_tool_call_id"
+    assert refused.value.code == code
+    assert len(rig.requests) == before
+
+
+def test_the_unusable_record_is_the_one_rows_store() -> None:
+    from prism_harness.thread_rows import UNUSABLE_ARGUMENTS_RECORD
+    from prism_harness.wire_ids import _UNUSABLE
+
+    assert _UNUSABLE == UNUSABLE_ARGUMENTS_RECORD
