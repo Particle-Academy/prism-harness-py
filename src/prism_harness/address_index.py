@@ -276,6 +276,25 @@ class IndexedSessionStore:
         self._index.record(self._address, self._slot, self._kind, key)
         self._inner.put(key, payload, ttl_seconds)
 
+    def put_if_lease(
+        self,
+        key: str,
+        payload: dict[str, Any],
+        lease: Callable[[], bool],
+        ttl_seconds: float | None = None,
+    ) -> bool:
+        """Forwarded to the wrapped store's own ``put_if_lease``; a wrapped
+        store without one gets the fence's prior check only, and one warning."""
+        from prism_harness.thread import _warn_unconditional
+
+        self._index.record(self._address, self._slot, self._kind, key)
+        conditional = getattr(self._inner, "put_if_lease", None)
+        if callable(conditional):
+            return bool(conditional(key, payload, lease, ttl_seconds))
+        _warn_unconditional(self._inner)
+        self._inner.put(key, payload, ttl_seconds)
+        return True
+
     def forget(self, key: str) -> None:
         self._inner.forget(key)
 
