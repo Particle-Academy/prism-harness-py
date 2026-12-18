@@ -42,7 +42,7 @@ class AgentMode:
     #: Whether runs in this mode may keep an agent plan (G-360). Off unless set.
     plans: bool = False
     #: How many times a run in this mode asks again after a blank end_turn
-    #: (G-391.3): 0 (off) to :data:`~prism_harness.blank_turns.MAX`. A run
+    #: from 0 (off) to :data:`~prism_harness.blank_turns.MAX`. A run
     #: may lower it, never raise it.
     blank_continuations: int = blank_turns.DEFAULT_LIMIT
     #: The continuation's text: a constant from config, never built from a turn.
@@ -296,7 +296,7 @@ class ModeRegistry:
 
 
 def _blank_continuations(name: str, mode: dict[str, Any]) -> tuple[int, str]:
-    """A mode's blank end_turn continuation (G-391.3): ``blank_continuations``,
+    """A mode's blank end_turn continuation: ``blank_continuations``,
     a whole number from 0 to :data:`~prism_harness.blank_turns.MAX` (default
     1), and ``continuation_text``, a string with visible text (default
     "Please continue."). Absent or null reads as the default, as the

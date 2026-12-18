@@ -232,7 +232,7 @@ def placed_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
       requests;
     - each decision is replayed as the one that STANDS (G-401): a denial when
       any decision recorded for its approval is one;
-    - a BLANK turn (G-391.3: an assistant row carrying ``harness_blank``,
+    - a BLANK turn (an assistant row carrying ``harness_blank``,
       which the reader leaves only on a row the runtime wrote) is sent as
       :data:`~prism_harness.blank_turns.PLACEHOLDER` and nothing else, its
       thinking and empty document included; and no row mark is sent.
@@ -2826,7 +2826,7 @@ def _normalise(row: Mapping[str, Any], view: list[dict[str, Any]]) -> dict[str, 
         return tool_result_row([], [_decision(row)])
 
     # Any other row as stored, less the harness's read-only flag and the
-    # blank end_turn row marks (G-391.3): never sent.
+    # blank end_turn row marks: never sent.
     return {key: value for key, value in row.items() if key not in _NEVER_SENT}
 
 

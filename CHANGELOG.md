@@ -4,7 +4,7 @@
 
 ### Added
 
-- A blank end_turn (G-391.3): a step that ends cleanly with no visible text,
+- A blank end_turn: a step that ends cleanly with no visible text,
   no tool call and no document is no longer a clean stop. The run records
   the mode's `continuation_text` (default `Please continue.`) and asks again,
   at most `blank_continuations` times (0 to 3, default 1; a session may
@@ -16,7 +16,7 @@
   (`stopped_code` `cancelled`) reads `outcome` and `stop_reason`
   `cancelled`, never `max_steps`.
 - A blank turn is sent to the provider as one assistant message, `(no reply)`
-  (`blank_turns.PLACEHOLDER`, chosen by the G-391.3 measurement), with no
+  (`blank_turns.PLACEHOLDER`, chosen by measurement), with no
   tool call, additional content or thinking, live and on every replay. It is
   never stored: the thread keeps the blank turn empty and flagged. Only a
   row the runtime wrote is projected, and the row marks are never sent.

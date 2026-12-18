@@ -233,7 +233,7 @@ class AgentResponse:
     #: cancelled. What a model is told about a stop is chosen from this code,
     #: never from ``stopped_because`` (G-387).
     stopped_code: str | None = None
-    #: How the run ended (G-391.3): ``completed``, ``empty`` (a blank
+    #: How the run ended: ``completed``, ``empty`` (a blank
     #: end_turn the bounded continuations did not recover: the person got
     #: nothing), ``awaiting_approval``, ``max_steps``, ``max_tokens``,
     #: ``refusal`` or ``failed``. See :mod:`prism_harness.run_outcome`.
@@ -244,7 +244,7 @@ class AgentResponse:
     #: The provider's own stop reason when it is a short token. Always None
     #: from this port's client contract, which carries no raw response.
     provider_stop_reason: str | None = None
-    #: Continuations the run took after a blank end_turn (G-391.3).
+    #: Continuations the run took after a blank end_turn.
     blank_continuations: int = 0
 
     @property
@@ -775,7 +775,7 @@ class AgentRuntime:
         mode = self._modes.for_agent(session.agent).resolve(
             start_mode if isinstance(start_mode, str) else session.mode()
         )
-        # The blank end_turn limit (G-391.3): the mode's, lowered (never
+        # The blank end_turn limit: the mode's, lowered (never
         # raised) by the session. Refused here, before the run begins or any
         # provider is asked anything.
         blank_limit = blank_turns.limit_for(mode.blank_continuations, session.blank_continuations())
@@ -1684,13 +1684,13 @@ class AgentRuntime:
         that waits on approval stops the run before its next model step.
 
         ``blank_limit``: the continuations this run may take after a blank
-        end_turn (G-391.3); the mode's when not given."""
+        end_turn; the mode's when not given."""
         thread = session.thread()
         gates = plan_gates or {}
         text = ""
         finish_reason = "stop"
         limit = mode.blank_continuations if blank_limit is None else blank_limit
-        # Continuations taken so far (G-391.3).
+        # Continuations taken so far.
         used = 0
 
         while True:
@@ -1839,7 +1839,7 @@ class AgentRuntime:
             # The calls and items exactly as sealed above, the ones every
             # check read (the thread's own seal of this row is a no-op).
             row["tool_calls"] = sealed["tool_calls"]
-            # A BLANK step (G-391.3): a clean stop with nothing in it. Its
+            # A BLANK step: a clean stop with nothing in it. Its
             # row is KEPT, flagged for audit, beside the message content; the
             # flag is honoured only because the runtime writes it.
             blank = not failed_finish and blank_turns.is_blank(
@@ -1923,7 +1923,7 @@ class AgentRuntime:
 
             empty = False
             if not calls and blank:
-                # GATES, in this order (G-391.3). A cancel wins: the loop's
+                # GATES, in this order. A cancel wins: the loop's
                 # own pre-step gate ends the run on it exactly as it ends any
                 # cancelled run, with no further request.
                 if run.ledger.exhaustion_code(run.budget) == "cancelled":
@@ -2794,7 +2794,7 @@ class AgentRuntime:
         blank_continuations: int = 0,
     ) -> AgentResponse:
         """``finish_reason`` is the legacy string, already ``empty`` for a
-        run that ended on a blank end_turn (G-391.3)."""
+        run that ended on a blank end_turn."""
         reported = _reported(finish_reason, blank_continuations, empty, stopped_code)
         session.complete_run(run_id, finish_reason, called)
         # G-360: when the run is over, the plan reads the thread it left.
@@ -3211,7 +3211,7 @@ def _reported(
     stopped_code: str | None = None,
 ) -> dict[str, Any]:
     """How a run ended, as the response and ``RunFinished`` both report it
-    (G-391.3). ``provider_stop_reason`` is None: this port's client contract
+    the same way. ``provider_stop_reason`` is None: this port's client contract
     carries no raw provider response to read it from."""
     outcome, stop_reason = run_outcome.report(finish_reason, empty, stopped_code)
     return {

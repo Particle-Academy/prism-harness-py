@@ -280,14 +280,14 @@ class Session:
 
     def blank_continuations(self) -> int | None:
         """The blank end_turn continuations this session's runs asked for, if
-        they asked (G-391.3). None: the mode's own limit. A stored value that
+        they asked. None: the mode's own limit. A stored value that
         is not a whole number from 0 to 3 reads as not asked."""
         limit = self.state().get("blank_continuations")
         return limit if blank_turns.valid_limit(limit) else None
 
     def using_blank_continuations(self, limit: int) -> Session:
         """Ask for fewer blank end_turn continuations than the mode allows
-        (G-391.3). A LOWER bound only: a run that asks for more than its mode
+        (a cap). A LOWER bound only: a run that asks for more than its mode
         allows is refused when it starts, never given the larger number.
 
         :raises ValueError: outside 0..3, or not a whole number (a bool, a

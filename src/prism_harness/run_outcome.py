@@ -1,4 +1,4 @@
-"""How a run ended, in the fields every harness reports the same way (G-391.3).
+"""How a run ended, in the fields every harness reports the same way.
 
 ``stop_reason`` is the normalised provider truth: ``end_turn``,
 ``max_tokens``, ``max_turn_requests`` or ``refusal``; a failed run carries

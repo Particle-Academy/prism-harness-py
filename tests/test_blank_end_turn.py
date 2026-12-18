@@ -1,4 +1,4 @@
-"""G-391.3: a blank end_turn.
+"""A blank end_turn.
 
 A provider can end a step cleanly with nothing in it (no text a person can
 see, no tool call, no document), most often straight after tool results.
@@ -416,7 +416,7 @@ def test_a_cancel_that_lands_during_the_blank_step_wins_no_continuation_is_sent(
     limit: int,
 ) -> None:
     """The cancel is checked FIRST, before the blank_continuations bound (the
-    same order as G-391.4's continue step): with a limit left it sends no
+    same order as the step-input continue step): with a limit left it sends no
     continuation, and with none left (0) the run still ends on the cancel,
     never as a plain ``empty``."""
     context = RunContext.root("cancel-blank", RunBudget(8))
@@ -455,14 +455,14 @@ def test_a_cancel_that_lands_during_the_blank_step_wins_no_continuation_is_sent(
     assert not any(row.get(ROW_ORIGIN) == "harness" for row in rows)
 
 
-# G-285 (durable cross-process cancel) is not on this branch's base: there is
+# The durable cross-process cancel is not on this branch's base: there is
 # no Session.cancel() here, and the loop's pre-step gate ends a cancelled run
-# as budget_exhausted / stopped_code "cancelled" (the test above). Once G-285
+# as budget_exhausted / stopped_code "cancelled" (the test above). Once that cancel
 # merges, a person's cancel makes that same gate raise run_cancelled, and the
 # blank gate's cancel check reads the durable flag through
 # ledger.exhaustion_code(); this test then runs unchanged.
 @pytest.mark.skip(
-    reason="Waits on G-285: Session.cancel() and run_cancelled are not on this base yet."
+    reason="Waits on the durable cancel: Session.cancel() and run_cancelled are not here yet."
 )
 def test_a_person_s_cancel_from_another_session_during_the_blank_step_ends_run_cancelled() -> None:
     directory = tempfile.mkdtemp(prefix="prism-harness-blank-cancel-")
@@ -934,7 +934,7 @@ def test_never_sends_harness_text_right_after_tool_result_blocks() -> None:
             previous = message
 
 
-# -- the projection (G-391.3, measured 2026-12-16) -------------------------------
+# -- the projection (measured 2026-12-16) ----------------------------------------
 #
 # A blank turn is SENT as one fixed harness assistant turn, "(no reply)", and
 # STORED as what it was: empty, flagged. Live and replay send the same bytes.

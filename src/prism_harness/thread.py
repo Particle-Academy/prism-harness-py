@@ -499,7 +499,7 @@ _STEP_MARKS = (
 )
 
 
-#: The blank end_turn marks (G-391.3), on ANY row: the assistant step that
+#: The blank end_turn marks, on ANY row: the assistant step that
 #: was blank, and the continuation the harness sent after it. Honoured only
 #: on a row the harness wrote; on any other they read as absent, so a host
 #: or a tool cannot pass its own text off as the harness's.

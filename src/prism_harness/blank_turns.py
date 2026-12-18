@@ -1,4 +1,4 @@
-"""A blank end_turn (G-391.3): a model step that ended cleanly with nothing in it.
+"""A blank end_turn: a model step that ended cleanly with nothing in it.
 
 No text a person can see, no tool call, no document. Before this the run
 completed as ``stop`` with an empty answer, recorded as success.
@@ -52,7 +52,7 @@ MAX = 3
 #: ZERO WIDTH NON-JOINER, ZERO WIDTH JOINER, WORD JOINER and the BOM.
 #:
 #: Spelled out, and spelled identically in all three harnesses, never a
-#: language's own ``strip()``/``isspace()`` (the G-36 lesson): each one
+#: language's own ``strip()``/``isspace()``: each one
 #: strips a different set, so three ports would disagree on what "blank" is.
 #: Anything not listed here, U+3000 or U+180E say, is content.
 INVISIBLE: tuple[int, ...] = (
@@ -72,7 +72,7 @@ INVISIBLE: tuple[int, ...] = (
 
 _INVISIBLE = frozenset(INVISIBLE)
 
-#: What a blank turn is SENT as (G-391.3 section 10, measured 2026-12-16):
+#: What a blank turn is SENT as (measured 2026-12-16):
 #: one assistant message holding this text and nothing else (no tool call, no
 #: additional content, no thinking), live and on replay, so a continuation
 #: never lands right after tool results. Never stored, never configurable:

@@ -56,7 +56,7 @@ class RunFinished:
     #: namespace -- where :meth:`HarnessEvents.to_dict` omits it, so a legacy
     #: event keeps its shape. Unrelated to agent-integrations' presence id.
     harness_agent: str | None = None
-    #: How the run ended (G-391.3): ``completed``, ``empty``,
+    #: How the run ended: ``completed``, ``empty``,
     #: ``awaiting_approval``, ``max_steps``, ``max_tokens``, ``refusal`` or
     #: ``failed``. See :mod:`prism_harness.run_outcome`. An ``empty`` run's
     #: ``finish_reason`` reads ``empty``, never ``stop``.
@@ -71,7 +71,7 @@ class RunFinished:
 
 @dataclass(frozen=True)
 class RunContinued:
-    """A run asked the model again after a blank end_turn (G-391.3): one per
+    """A run asked the model again after a blank end_turn: one per
     continuation, before it is sent. It carries NO text, the model's or the
     continuation's; ``attempt`` of ``max`` says how far the bounded loop has
     gone. Observation only: a listener that raises never stops the run."""
