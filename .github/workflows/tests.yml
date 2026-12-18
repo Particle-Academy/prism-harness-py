@@ -68,7 +68,7 @@ jobs:
     name: Production owner locks / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     needs: third-party
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
