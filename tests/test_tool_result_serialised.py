@@ -470,3 +470,62 @@ def test_a_result_whose_text_is_too_large_to_record_is_refused_while_the_copy_is
     keyed = {"x" * (MAX_RESULT_TEXT + 1): 1}
     with pytest.raises(TypeError):
         _storage_copy(keyed)
+
+
+class _Steering(type):
+    """A metaclass that answers str's own methods for a class keeping its own."""
+
+    looked = 0
+
+    def __getattribute__(cls, name: str) -> Any:
+        _Steering.looked += 1
+        if name in ("__hash__", "__eq__"):
+            return getattr(str, name)
+        return type.__getattribute__(cls, name)
+
+
+class _SteeredKey(str, metaclass=_Steering):
+    hashed = 0
+
+    def __hash__(self) -> int:
+        _SteeredKey.hashed += 1
+        return str.__hash__(self)
+
+
+class _PlainSub(str):
+    pass
+
+
+@pytest.mark.parametrize("make", [_SteeredKey, _PlainSub])
+def test_an_ordered_mapping_keyed_by_anything_but_exact_str_is_refused_unread(
+    make: Callable[[str], str],
+) -> None:
+    from prism_harness.runtime import _storage_copy
+
+    ordered: OrderedDict[Any, Any] = OrderedDict()
+    ordered[make("a")] = 1
+    _Steering.looked = _SteeredKey.hashed = 0
+    with pytest.raises(TypeError):
+        _storage_copy(ordered)
+    assert (_Steering.looked, _SteeredKey.hashed) == (0, 0)
+
+
+class _Wide(str):
+    pass
+
+
+def test_a_container_or_text_too_large_to_record_is_refused_before_it_is_copied() -> None:
+    from prism_harness.runtime import MAX_RESULT_TEXT, MAX_RESULT_VALUES, _storage_copy
+
+    wide_list: list[Any] = [None] * (MAX_RESULT_VALUES + 1)
+    wide_map = dict.fromkeys(map(str, range(MAX_RESULT_VALUES + 1)))
+    long_text = _Wide("x" * (MAX_RESULT_TEXT + 1))
+    for value in (wide_list, tuple(wide_list), wide_map, long_text):
+        tracemalloc.start()
+        try:
+            with pytest.raises(TypeError):
+                _storage_copy(value)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak < 2 * 1024 * 1024
