@@ -188,7 +188,7 @@ class LlmRequest:
 
     @property
     def step_deadline(self) -> float | None:
-        """The longest this step may take, in seconds (G-430), when one applies:
+        """The longest this step may take, in seconds, when one applies:
         the caller's, the mode's or the runtime's ``step_deadline``, cut to the
         run's remaining ``max_seconds``. A client on prism-ai-core passes it as
         ``client_options={"timeout": ...}``. A result returned after it is
@@ -260,7 +260,7 @@ class AgentResponse:
 
     @property
     def partial_text(self) -> str | None:
-        """Set only when the run's time ran out DURING a model step (G-430): the
+        """Set only when the run's time ran out DURING a model step: the
         text that step delivered, from a client error's ``partial_text`` (a
         result that came back too late is refused, never returned here). Not in
         the thread; it never replays as an answer. Model output: untrusted data. Absent from dataclass
@@ -347,7 +347,7 @@ class RuntimeConfig(TypedDict, total=False):
     #: Positive finite USD this NAMED agent may spend per root run tree, against
     #: the tree's own ledger. Read only from ``agents=``; no per-day window.
     spend_ceiling: float | None
-    #: The longest one model step may take, in seconds (G-430): 0.001 to 86400.
+    #: The longest one model step may take, in seconds: 0.001 to 86400.
     #: A mode's ``step_deadline`` and ``Session.with_step_deadline()`` outrank
     #: it; the run's remaining ``max_seconds`` always cuts it.
     step_deadline: float | None
@@ -1743,7 +1743,7 @@ class AgentRuntime:
                 object.__setattr__(
                     request, "_max_output_tokens", run.budget.max_output_tokens_per_call
                 )
-            # Recomputed before every step: the run's remaining time shrinks (G-430).
+            # Recomputed before every step: the run's remaining time shrinks.
             deadline = step_deadline_for(self._requested_step_deadline(session, mode), run)
             if deadline is not None:
                 object.__setattr__(request, "_step_deadline", deadline.seconds)
@@ -2758,7 +2758,7 @@ class AgentRuntime:
             raise HarnessError.structured_schema_violation(response.text, problems)
 
     def _requested_step_deadline(self, session: Session, mode: AgentMode) -> float | None:
-        """The step deadline this session's run asks for (G-430): this object's,
+        """The step deadline this session's run asks for: this object's,
         the mode's, the agent's or the runtime's. Validated before the run began."""
         if session.step_deadline() is not None:
             return session.step_deadline()
@@ -2777,7 +2777,7 @@ class AgentRuntime:
         partial_text: str | None,
         stopped_by: str,
     ) -> AgentResponse:
-        """A step cut to the run's remaining time ran out (G-430): the run ends
+        """A step cut to the run's remaining time ran out: the run ends
         exactly as the between-steps check ends a spent time budget.
 
         The stop is decided here as ``time``, never re-derived from the ledger:
@@ -3122,7 +3122,7 @@ def _nothing() -> None:
 
 
 #: The step deadline errors this runtime raised itself, by identity, with the
-#: run that raised each and the label it records on that run's row (G-430).
+#: run that raised each and the label it records on that run's row.
 #: An error a client built (a forged ``step_deadline_exceeded``, say) is never
 #: in it, so the run row never takes a label from anywhere but the runtime;
 #: and one run's error re-raised by another run's client labels neither.
@@ -3142,7 +3142,7 @@ def _branded(error: HarnessError, run_id: str, label: str) -> HarnessError:
 
 def _deadline_failure(error: BaseException, run_id: str) -> str | None:
     """The label a step deadline recorded for ``error`` on ``run_id``'s own
-    row (G-430): only for an error this runtime raised itself for that run,
+    row: only for an error this runtime raised itself for that run,
     matched by identity, never read from the error, and read once."""
     with _DEADLINE_LABELS_LOCK:
         entry = _DEADLINE_LABELS.pop(id(error), None)

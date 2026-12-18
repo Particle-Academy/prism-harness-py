@@ -166,7 +166,7 @@ class Session:
         self._cached_state: dict[str, Any] | None = None
         self._resolution_only = False
         self._resolved_mode: str | None = None
-        # This object's step deadline (G-430); never stored.
+        # This object's step deadline; never stored.
         self._step_deadline: float | None = None
         # The runner start whose OWN run uses this Session object (G-387
         # round 11), and which Session objects count as this one: the
@@ -273,7 +273,7 @@ class Session:
 
     def with_step_deadline(self, seconds: float | None) -> Session:
         """Hold every model step of the calls made through THIS object to
-        ``seconds`` (G-430): from 0.001 to 86400, or None to clear it. It
+        ``seconds``: from 0.001 to 86400, or None to clear it. It
         outranks the mode's and the runtime's ``step_deadline``, and never the
         run's remaining ``max_seconds``.
 
@@ -1182,7 +1182,7 @@ class Session:
         recording them a second time here, ungated, would quietly undo that
         decision for everyone who installed both.
 
-        ``deadline_failure`` (G-430) is the CLASS label of a client error a
+        ``deadline_failure`` is the CLASS label of a client error a
         step deadline replaced, never its message; written only when set.
         """
         return self._finish_run(

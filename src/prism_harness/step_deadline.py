@@ -1,4 +1,4 @@
-"""The deadline of one model step (G-430).
+"""The deadline of one model step.
 
 How long one call of the model client may take. Requested by the caller
 (:meth:`Session.with_step_deadline`), else the mode's ``step_deadline``, else

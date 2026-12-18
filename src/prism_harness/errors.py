@@ -50,7 +50,7 @@ class ErrorCode(str, Enum):
     AGENT_SPEND_CEILING_EXCEEDED = "agent_spend_ceiling_exceeded"
     #: A call under a cost cap reported no cost, so the cap cannot be enforced.
     BUDGET_UNPRICED = "budget_unpriced"
-    #: A model step did not finish within its own step deadline (G-430). Never a
+    #: A model step did not finish within its own step deadline. Never a
     #: run's spent time budget, which ends the run as ``budget_exhausted``.
     STEP_DEADLINE_EXCEEDED = "step_deadline_exceeded"
     #: A failed model step is terminal and cannot authorize tool execution.
@@ -131,10 +131,10 @@ class HarnessError(Exception):
         #: Every way a document missed its schema, rather than only the first.
         self.problems: list[str] = list(problems)
         #: The text a model step had delivered when its deadline stopped it
-        #: (G-430), when its client said; None otherwise. NOT in the thread:
+        #: when its client said; None otherwise. NOT in the thread:
         #: the step never finished. It is model output: untrusted data.
         self.partial_text = partial_text or None
-        #: The class label of a client error a step deadline replaced (G-430).
+        #: The class label of a client error a step deadline replaced.
         self.deadline_failure: str | None = None
 
     def __repr__(self) -> str:
@@ -297,7 +297,7 @@ class HarnessError(Exception):
     def step_deadline_exceeded(
         cls, seconds: float, partial_text: str | None, stopped_by: str | None = None
     ) -> HarnessError:
-        """One model step ran past its own deadline (G-430). ``stopped_by`` is
+        """One model step ran past its own deadline. ``stopped_by`` is
         the class label of the client error the deadline replaced (never its
         message), recorded on the failed run row as ``deadline_failure``."""
         shown = f"{seconds:.3f}".rstrip("0").rstrip(".")

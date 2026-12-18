@@ -41,7 +41,7 @@ class AgentMode:
     agents: list[str] = field(default_factory=list)
     #: Whether runs in this mode may keep an agent plan (G-360). Off unless set.
     plans: bool = False
-    #: The longest one model step in this mode may take, in seconds (G-430);
+    #: The longest one model step in this mode may take, in seconds;
     #: None leaves it to the agent or runtime ``step_deadline``.
     step_deadline: float | None = None
 
@@ -339,7 +339,7 @@ def _provider_options(name: str, declared: object) -> dict[str, Any]:
 
 
 def _mode_step_deadline(name: str, declared: object) -> float | None:
-    """A mode's step deadline, refused as a malformed mode when it is not one (G-430)."""
+    """A mode's step deadline, refused as a malformed mode when it is not one."""
     try:
         return step_deadline_seconds(declared, f"harness mode [{name}]")
     except (TypeError, ValueError) as refused:

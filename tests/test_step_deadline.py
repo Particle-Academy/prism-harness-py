@@ -1,4 +1,4 @@
-"""G-430: a per-step deadline, from the caller, else the run's remaining
+"""A per-step deadline, from the caller, else the run's remaining
 max_seconds.
 
 Every test enters at ``send()`` / ``send_structured()`` and reads what reached
@@ -423,7 +423,7 @@ def test_a_result_inside_the_deadline_is_recorded_as_usual(clock: FakeClock) -> 
     assert len(assistant_rows(session)) == 1
 
 
-# -- only a deadline is relabelled (G-430 review) ------------------------------
+# -- only a deadline is relabelled ---------------------------------------------
 
 
 class AuthFailure(Exception):
