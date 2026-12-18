@@ -26,7 +26,7 @@ from test_pending_tools import (
 )
 from test_pending_tools_durable_cancel import _hold_session_lock
 
-from prism_harness import AgentRuntime, CancelOutcome, HarnessEvents, ToolRegistry
+from prism_harness import AgentRuntime, CancelOutcome, HarnessError, HarnessEvents, ToolRegistry
 from prism_harness.pending_tools import CompleteOutcome
 
 _ORDERED = (
@@ -195,3 +195,120 @@ def test_a_run_cancelled_while_its_step_ran_announces_its_settled_calls_before_i
         runtime.send(world.session, "go")
 
     assert _order(world) == ["requested:running", "settled:cancelled:host", "run.cancelled"]
+
+
+# -- who completed the call: the actor the host names --------------------------
+
+
+class _Name(str):
+    """A str subclass: its reads can differ from what would be stored."""
+
+
+def test_a_completion_is_attributed_to_the_actor_the_host_names() -> None:
+    world = World()
+    writer = Writer()
+    runtime = world.runtime(Script(calls(("c1", DOC)), done("after")), writer)
+    runtime.send(world.session, "go")
+
+    assert runtime.complete_tool(
+        world.session, writer.capabilities[0], "the doc", actor="worker-2"
+    ) is (CompleteOutcome.OK)
+
+    [event] = _settled(world)
+    assert event["status"] == "done" and event["completed_by"] == "worker-2"
+    assert type(event["completed_by"]) is str
+
+
+def test_a_completion_naming_no_actor_is_the_hosts() -> None:
+    world = World()
+    writer = Writer()
+    runtime = world.runtime(Script(calls(("c1", DOC), ("c2", DOC)), done("after")), writer)
+    runtime.send(world.session, "go")
+
+    runtime.complete_tool(world.session, writer.capabilities[0], "one", actor="worker-2")
+    # The call still pending keeps its own stamp: none yet.
+    record = world.stored_record()
+    assert record is not None
+    stamps = {call.get("tool_call_id"): call.get("completed_by") for call in record["calls"]}
+    assert stamps == {"c1": "worker-2", "c2": None}
+    runtime.complete_tool(world.session, writer.capabilities[1], "two")
+
+    assert [(e["tool_call_id"], e["completed_by"]) for e in _settled(world)] == [
+        ("c1", "worker-2"),
+        ("c2", "host"),
+    ]
+
+
+def test_a_completion_after_the_deadline_is_the_hosts_whoever_it_names() -> None:
+    world = World()
+    writer = Writer(deadline=60)
+    runtime = world.runtime(Script(calls(("c1", DOC)), done("after")), writer)
+    runtime.send(world.session, "go")
+    world.clock.now += 120
+
+    assert runtime.complete_tool(
+        world.session, writer.capabilities[0], "late", actor="worker-2"
+    ) is (CompleteOutcome.EXPIRED)
+
+    assert [(e["status"], e["completed_by"]) for e in _settled(world)] == [("expired", "host")]
+
+
+def test_an_expiry_is_attributed_to_the_actor_the_host_names() -> None:
+    world = World()
+    writer = Writer(deadline=60)
+    runtime = world.runtime(Script(calls(("c1", DOC)), done("after")), writer)
+    runtime.send(world.session, "go")
+    world.clock.now += 120
+
+    assert runtime.expire_pending_tools(world.session, actor="sweeper") == 1
+
+    assert [(e["status"], e["completed_by"]) for e in _settled(world)] == [("expired", "sweeper")]
+
+
+def test_a_call_a_cancel_settled_is_the_hosts_whoever_completes_it() -> None:
+    world = World()
+    writer = Writer()
+    runtime = world.runtime(Script(calls(("c1", DOC)), done("never")), writer)
+    held = runtime.send(world.session, "go")
+    assert held.run_id is not None
+    _acquired, let_go = _hold_session_lock(world)
+    try:
+        runtime.cancel(world.session, held.run_id)
+    finally:
+        let_go()
+
+    runtime.complete_tool(world.session, writer.capabilities[0], "late", actor="worker-2")
+
+    assert _order(world) == [
+        "requested:awaiting_tool",
+        "run.cancelled",
+        "settled:cancelled:host",
+    ]
+
+
+@pytest.mark.parametrize("actor", ["", None, 7, b"worker", _Name("worker-2")])
+@pytest.mark.parametrize("entry", ["complete", "expire"])
+def test_an_actor_that_is_not_a_non_empty_plain_str_is_refused_before_anything_is_written(
+    actor: object, entry: str
+) -> None:
+    world = World()
+    writer = Writer(deadline=60)
+    runtime = world.runtime(Script(calls(("c1", DOC)), done("after")), writer)
+    runtime.send(world.session, "go")
+    world.clock.now += 120
+    record_before = world.stored_record()
+    before = len(world.seen)
+
+    with pytest.raises((HarnessError, TypeError, ValueError)) as refused:
+        if entry == "complete":
+            runtime.complete_tool(world.session, writer.capabilities[0], "x", actor=actor)  # type: ignore[arg-type]
+        else:
+            runtime.expire_pending_tools(world.session, actor=actor)  # type: ignore[arg-type]
+
+    if isinstance(actor, _Name):
+        assert isinstance(refused.value, HarnessError)
+        assert refused.value.code == "inconsistent_host_value"
+    else:
+        assert "completion actor" in str(refused.value)
+    assert world.stored_record() == record_before
+    assert world.seen[before:] == []
