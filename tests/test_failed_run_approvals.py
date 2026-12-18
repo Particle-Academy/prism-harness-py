@@ -588,20 +588,49 @@ def test_refuses_a_step_this_build_parked_once_the_asking_run_lost_its_record_ev
     assert _last_results(rig).get("alpha") == UNACCOUNTED
 
 
-@pytest.mark.skip(
-    reason="needs the park stamp (harness_unsupplied), which this port gains with the round-18 PR"
-)
+def _code(error: BaseException | None) -> str | None:
+    if not isinstance(error, HarnessError):
+        return None
+    return str(getattr(error.code, "value", error.code))
+
+
 def test_refuses_a_step_this_build_parked_whose_mark_was_removed_even_with_its_record_intact() -> (
     None
 ):
-    raise AssertionError("pending the park stamp")
+    rig = _rig(revoked=None)
+    step = _step_row(rig.session())
+    assert isinstance(step.message.get(UNSUPPLIED), list)
+    # The stamp says this build parked it, so a missing mark is never legacy.
+    _edit_step(rig, lambda message: {k: v for k, v in message.items() if k != PARK_MARK})
+    rig.approve_all()
+    rig.resume()
+
+    assert rig.handlers == {"alpha": 0, "bravo": 0, "charlie": 0}
+    assert _last_results(rig).get("alpha") == UNACCOUNTED
 
 
-@pytest.mark.skip(
-    reason="needs the park stamp (harness_unsupplied), which this port gains with the round-18 PR"
-)
 def test_refuses_a_marked_step_that_lost_its_stamp_as_tampered_never_as_legacy() -> None:
-    raise AssertionError("pending the park stamp")
+    rig = _rig(revoked=None)
+    _edit_step(rig, lambda message: {k: v for k, v in message.items() if k != UNSUPPLIED})
+    rig.approve_all()
+    error = rig.resume()
+
+    assert _code(error) == "offer_probe_required"
+    assert rig.handlers == {"alpha": 0, "bravo": 0, "charlie": 0}
+
+
+def test_refuses_a_marked_step_whose_offer_record_no_longer_matches_the_parking_write() -> None:
+    rig = _rig(revoked=None)
+    step = _step_row(rig.session())
+    names = step.message.get("harness_tool_names")
+    assert isinstance(names, list) and len(names) > 1
+    # The offer record edited after the park; the mark and the stamp kept.
+    _edit_step(rig, lambda message: {**message, "harness_tool_names": names[:1]})
+    rig.approve_all()
+    error = rig.resume()
+
+    assert _code(error) == "offer_probe_required"
+    assert rig.handlers == {"alpha": 0, "bravo": 0, "charlie": 0}
 
 
 # No public method writes a park record from values a caller passes: the mark
