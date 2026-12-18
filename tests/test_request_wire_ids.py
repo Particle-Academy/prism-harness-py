@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import itertools
 import json
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
@@ -368,7 +369,7 @@ def assistant(calls: list[tuple[str, str, str]]) -> dict[str, Any]:
     }
 
 
-def results(entries: list[tuple[str, str | None, str]]) -> dict[str, Any]:
+def results(entries: Sequence[tuple[str, str | None, str]]) -> dict[str, Any]:
     return {
         "type": "tool_result",
         "tool_results": [
@@ -1072,6 +1073,7 @@ def test_a_stored_row_whose_same_id_items_are_in_another_order_binds_each_by_its
     ]
     thread = rig.session.thread()
     document = thread._store.get(thread._key)
+    assert document is not None
     for entry in document["messages"]:
         if entry["message"].get("type") == "assistant":
             entry["message"]["additional_content"] = {kind: swapped}

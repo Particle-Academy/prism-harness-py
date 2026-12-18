@@ -104,7 +104,9 @@
   16-character hash. A Responses item id and call id are renamed the same
   way (the item id keeps its `fc_` prefix). Each result, each approval
   request in the request and each replayed `tool_use` block or
-  `function_call` item names its own call's wire id. Only the request
+  `function_call` item names its own call's wire id; where an id repeats in
+  a row, a replayed block or item goes with the call that has its id, tool
+  name and arguments, whatever order the row stores them in. Only the request
   changes: stored rows keep their ids, an approval stays bound to the stored
   call, and each request is sent again unchanged at the start of the next.
   `request_view()` returns what a request sends.

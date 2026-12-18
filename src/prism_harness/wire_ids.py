@@ -290,52 +290,104 @@ def _request_counts(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, int], 
 
 def _unheld(row: Mapping[str, Any]) -> list[_Loose]:
     """A row's replayed ``tool_use`` blocks and ``function_call`` items that
-    hold none of its calls: the n-th with an id holds the n-th call with that
-    id (as :func:`_with_replayed_ids` ties them), and any beyond those holds
-    none."""
+    hold none of its calls, tied as :func:`_with_replayed_ids` ties them."""
     extra = row.get("additional_content")
     if not isinstance(extra, dict):
         return []
     listed = row.get("tool_calls")
     calls = [
-        call["id"]
+        _Loose(
+            id=call["id"],
+            call_id=None,
+            name=call["name"] if isinstance(call.get("name"), str) else None,
+            arguments_key=None
+            if call.get("arguments_malformed") is True
+            else _canonical_key(call.get("arguments")),
+        )
         for call in (listed if isinstance(listed, list) else [])
         if isinstance(call, dict) and isinstance(call.get("id"), str)
     ]
     found: list[_Loose] = []
-    for key, kind, arguments in (
-        ("content_blocks", "tool_use", "input"),
-        ("output_items", "function_call", "arguments"),
-    ):
+    for key, kind in (("content_blocks", "tool_use"), ("output_items", "function_call")):
         items = extra.get(key)
-        seen: dict[str, int] = {}
-        for item in items if isinstance(items, list) else []:
-            if (
-                not isinstance(item, dict)
-                or item.get("type") != kind
-                or not isinstance(item.get("id"), str)
-            ):
+        if not isinstance(items, list):
+            continue
+        held = _holders(items, kind, calls)
+        for at, item in enumerate(items):
+            if at in held or not _is_item(item, kind):
                 continue
-            index = seen.get(item["id"], 0)
-            seen[item["id"]] = index + 1
-            if index < calls.count(item["id"]):
-                continue
-            value = item.get(arguments)
-            if isinstance(value, str):
-                try:
-                    value = json.loads(value)
-                except ValueError:
-                    value = None
+            name, arguments_key = _item_identity(item, kind)
             call_id = item.get("call_id") if kind == "function_call" else None
             found.append(
                 _Loose(
                     id=item["id"],
                     call_id=call_id if isinstance(call_id, str) else None,
-                    name=item["name"] if isinstance(item.get("name"), str) else None,
-                    arguments_key=_canonical_key(value),
+                    name=name,
+                    arguments_key=arguments_key,
                 )
             )
     return found
+
+
+def _is_item(item: object, kind: str) -> bool:
+    """Whether ``item`` is a ``tool_use`` block or ``function_call`` item
+    (``kind``) with an id."""
+    return isinstance(item, dict) and item.get("type") == kind and isinstance(item.get("id"), str)
+
+
+def _item_identity(item: Mapping[str, Any], kind: str) -> tuple[str | None, str | None]:
+    """A replayed item's tool name and its arguments in canonical JSON."""
+    name = item.get("name") if isinstance(item.get("name"), str) else None
+    value = item.get("input" if kind == "tool_use" else "arguments")
+    if kind == "function_call" and isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = None
+    return name, _canonical_key(value)
+
+
+def _holders(
+    items: Sequence[Any], kind: str, calls: Sequence[_TurnCall | _Loose]
+) -> dict[int, int]:
+    """Which call each replayed item holds, as item index to call index. An
+    item goes with a call that has its id, its name and its arguments, in
+    the order both appear; only one that matches none of those calls takes
+    the next call with its id that no other item holds. An item left over
+    holds none."""
+    held: dict[int, int] = {}
+    taken: set[int] = set()
+    loose: list[int] = []
+    for at, item in enumerate(items):
+        if not _is_item(item, kind):
+            continue
+        name, key = _item_identity(item, kind)
+        match = next(
+            (
+                n
+                for n, c in enumerate(calls)
+                if n not in taken
+                and c.id == item["id"]
+                and key is not None
+                and c.arguments_key == key
+                and (name is None or c.name is None or c.name == name)
+            ),
+            None,
+        )
+        if match is None:
+            loose.append(at)
+            continue
+        taken.add(match)
+        held[at] = match
+    for at in loose:
+        match = next(
+            (n for n, c in enumerate(calls) if n not in taken and c.id == items[at]["id"]),
+            None,
+        )
+        if match is not None:
+            taken.add(match)
+            held[at] = match
+    return held
 
 
 def _contradicts(call: _TurnCall | _Loose, result: Mapping[str, Any]) -> bool:
@@ -387,28 +439,17 @@ def _request_as_sent(request: Any, calls: Sequence[_TurnCall]) -> Any:
 
 def _with_replayed_ids(additional: Mapping[str, Any], calls: Sequence[_TurnCall]) -> dict[str, Any]:
     """Provider content replayed with a row, each tool call it carries named
-    by that call's wire ids: the n-th ``tool_use`` block with an id answers
-    the n-th call with that id; a ``function_call`` item likewise, by its id,
-    with its call_id renamed as its call's result id."""
+    by its own call's wire ids (the call :func:`_holders` ties it to); a
+    ``function_call`` item's call_id is renamed as its call's result id."""
 
     def rename(items: list[Any], kind: str) -> list[Any]:
-        seen: dict[str, int] = {}
+        held = _holders(items, kind, calls)
         out: list[Any] = []
-        for item in items:
-            if (
-                not isinstance(item, dict)
-                or item.get("type") != kind
-                or not isinstance(item.get("id"), str)
-            ):
+        for at, item in enumerate(items):
+            if at not in held:
                 out.append(item)
                 continue
-            index = seen.get(item["id"], 0)
-            seen[item["id"]] = index + 1
-            same = [c for c in calls if c.id == item["id"]]
-            if index >= len(same):
-                out.append(item)
-                continue
-            call = same[index]
+            call = calls[held[at]]
             renamed = {**item, "id": call.wire}
             if (
                 kind == "function_call"
