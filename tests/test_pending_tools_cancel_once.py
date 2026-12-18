@@ -237,3 +237,70 @@ def test_no_reader_finds_the_run_ended_before_its_calls_are_settled(
 
     assert seen_at_end == [(False, [INTERRUPTED])]
     assert _cancelled_events(world, run_id) == 1
+
+
+# -- the same announcements as every other port -----------------------------------
+
+#: The run events a cancel of a waiting run announces, in the order the
+#: reference and the TypeScript port announce them.
+_CANCEL_EVENTS = ("run.cancel_requested", "run.cancelled", "run.finished", "run.failed")
+
+
+def _run_events(world: World, run_id: str, since: int = 0) -> list[str]:
+    return [
+        event.type
+        for event in world.seen[since:]
+        if getattr(event, "type", None) in _CANCEL_EVENTS
+        and getattr(event, "run_id", None) == run_id
+    ]
+
+
+def test_a_waiting_run_cancelled_directly_is_announced_requested_then_cancelled() -> None:
+    world = World()
+    runtime, writer, run_id = _waiting(world)
+    before = len(world.seen)
+
+    assert runtime.cancel(world.session, run_id) is CancelOutcome.OK
+    assert _run_events(world, run_id, before) == ["run.cancel_requested", "run.cancelled"]
+
+    # Whatever settles it afterwards announces nothing more.
+    runtime.complete_tool(world.session, writer.capabilities[0], "The report.")
+    runtime.expire_pending_tools(world.session)
+    assert runtime.cancel(world.session, run_id) is CancelOutcome.NOT_RUNNING
+    assert _stored_status(world) == "cancelled"
+    assert _run_events(world, run_id, before) == ["run.cancel_requested", "run.cancelled"]
+
+
+def test_a_waiting_run_cancelled_directly_while_its_session_is_busy_is_announced_at_the_cancel() -> (
+    None
+):
+    """The cancel cannot settle the calls (another request holds the
+    session): its run.cancelled is announced at the cancel all the same, as
+    the reference does, and the settle that ends the run later announces no
+    second one."""
+    world = World()
+    runtime, writer, run_id = _waiting(world)
+    before = len(world.seen)
+
+    _flagged_but_unsettled(world, runtime, run_id)
+    assert _run_events(world, run_id, before) == ["run.cancel_requested", "run.cancelled"]
+
+    runtime.complete_tool(world.session, writer.capabilities[0], "The report.")
+    runtime.complete_tool(world.session, writer.capabilities[0], "Again.")
+    assert _stored_status(world) == "cancelled"
+    assert world.results_for("c1") == [INTERRUPTED]
+    assert _run_events(world, run_id, before) == ["run.cancel_requested", "run.cancelled"]
+
+
+def test_a_waiting_runs_one_announcement_is_claimed_in_the_session_durable_store() -> None:
+    """``<sessionKey>:cancel-announced`` = ``{"runs": {"<runId>": "<iso8601>"}}``,
+    beside the cancel flags, the record every port keeps."""
+    world = World()
+    runtime, _writer, run_id = _waiting(world)
+
+    _flagged_but_unsettled(world, runtime, run_id)
+
+    record = Files(world.directory).get(f"{world.session.key()}:cancel-announced")
+    assert isinstance(record, dict) and list(record) == ["runs"]
+    assert list(record["runs"]) == [run_id]
+    assert isinstance(record["runs"][run_id], str)
