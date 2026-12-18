@@ -1,19 +1,20 @@
 """A refused call's provider items are stored sealed at every depth.
 
-An item naming a call whose arguments cannot be used is stored with every
-argument field ("arguments", "input", "partial_json", "args", "parameters"),
-at ANY depth inside it, replaced by the core marker: a nested item inside
-it, an argument field kept under another key of it, and an item naming the
-call nested inside a wrapper item or kept under a key that is not a list.
-Nothing else of the item changes. A row whose calls all run is stored
-exactly as written.
+An item naming a call whose arguments cannot be used is stored with its
+identity keys only ("type", "id", "call_id", "name", "status") and its
+argument fields ("arguments", "input", "partial_json", "args",
+"parameters", and a Chat Completions "function"'s "arguments") as the core
+marker; every other key of it is dropped. That holds for an item at any
+depth: nested inside a wrapper item, or kept under a key that is not a
+list. A wrapper that only holds such an item keeps everything else. A row
+whose calls all run is stored exactly as written.
 
 Entered where the real callers enter: the runtime storing a model's step
 (``AgentRuntime.send``) and a host's ``thread().record``; every stored byte
 is scanned, and every later request.
 
-The expected stored form is the shape built with the marker in every place
-the raw text was written: an oracle on output, not a copy of the rule.
+The expected stored forms are written out by hand: an oracle on output, not
+a copy of the rule.
 """
 
 from __future__ import annotations
@@ -94,11 +95,50 @@ SHAPES: dict[str, Callable[[str], dict[str, Any]]] = {
     "call-item-under-a-key-that-is-not-a-list": lambda a: {
         "provider_state": {"last": _fc(a), "cursor": "kept"}
     },
+    "other-key-on-the-item": lambda a: {"output_items": [_fc(a, raw_text=a, note="x")]},
     "wrapper-naming-the-call-by-another-link": lambda a: {
         "output_items": [
             {"type": "wrapper", "tool_call_id": "fc_1", "payload": {"arguments": a, "k": "kept"}}
         ]
     },
+}
+
+
+#: A refused call's item as stored: its identity and its sealed arguments.
+_BASE = _fc(SEALED)
+
+#: Each shape as stored once its call is refused.
+REFUSED: dict[str, dict[str, Any]] = {
+    "nested-item-in-the-item": {"output_items": [_BASE]},
+    "nested-item-in-a-list-of-the-item": {"output_items": [_BASE]},
+    "call-item-in-a-wrapper": {
+        "output_items": [{"id": "blk", "type": "wrapper", "content": [_BASE]}]
+    },
+    "call-item-two-wrappers-deep": {
+        "output_items": [
+            {"type": "outer", "content": [{"type": "inner", "items": [_BASE], "n": 1}]}
+        ]
+    },
+    "tool-use-block-in-a-wrapper": {
+        "content_blocks": [
+            {
+                "type": "group",
+                "blocks": [
+                    {"type": "text", "text": "kept"},
+                    {"type": "tool_use", "id": "fc_1", "name": "clock", "input": SEALED},
+                ],
+            }
+        ]
+    },
+    "argument-field-under-another-key": {"output_items": [_BASE]},
+    "other-argument-names-on-the-item": {
+        "output_items": [{**_BASE, "args": SEALED, "parameters": SEALED}]
+    },
+    "call-item-under-a-key-that-is-not-a-list": {
+        "provider_state": {"last": _BASE, "cursor": "kept"}
+    },
+    "other-key-on-the-item": {"output_items": [_BASE]},
+    "wrapper-naming-the-call-by-another-link": {"output_items": [{"type": "wrapper"}]},
 }
 
 
@@ -192,7 +232,7 @@ def test_the_runtime_stores_a_refused_calls_items_sealed_at_every_depth(shape: s
     assert ran == 0
     assert step["tool_calls"][0]["arguments"] == SEALED
     assert step["tool_calls"][0]["arguments_malformed"] is True
-    assert step["additional_content"] == SHAPES[shape](SEALED)
+    assert step["additional_content"] == REFUSED[shape]
     assert [text for text in _stored_strings(directory) if TOKEN in text] == []
     assert [text for text in later if TOKEN in text] == []
 
@@ -202,7 +242,7 @@ def test_a_host_row_stores_a_refused_calls_items_sealed_at_every_depth(shape: st
     row, directory = _record(SHAPES[shape](RAW), RAW)
     assert row["tool_calls"][0]["arguments"] == SEALED
     assert row["tool_calls"][0]["arguments_malformed"] is True
-    assert row["additional_content"] == SHAPES[shape](SEALED)
+    assert row["additional_content"] == REFUSED[shape]
     assert [text for text in _stored_strings(directory) if TOKEN in text] == []
 
 
