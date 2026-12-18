@@ -22,8 +22,8 @@ import pytest
 from prism_harness import HarnessError
 
 FILE = Path(__file__).parent / "fixtures" / "harness-wire-id-vectors.json"
-#: prism-parity 159fe70, line endings as LF.
-PINNED = "b1d0243e2b9f1a71f3bc6df28e7ef232152fbb2f6257722597ae5df6b90c4a27"
+#: prism-parity 91ab26c, line endings as LF.
+PINNED = "0fafe87014c7c8cf02a7b4dbccd1e3c54d82b612d954ee083b1e22603343d60c"
 
 TEXT = FILE.read_text(encoding="utf-8")
 VECTORS: dict[str, Any] = json.loads(TEXT)
@@ -163,6 +163,8 @@ WHOLE_REQUEST = [
     "core-stored-block-without-call-repeats-id-contradiction-later-step",
     "core-stored-block-without-call-repeats-id-contradiction-own-step",
     "core-stored-item-without-call-repeats-call-id-contradiction",
+    "core-responses-call-id-falls-back-to-id-contradiction",
+    "core-responses-call-id-falls-back-to-id-contradiction-reversed",
 ]
 
 
@@ -234,6 +236,23 @@ def test_a_result_contradicting_a_call_whose_id_repeats_anywhere_in_the_request_
 
     assert refused.value.code == "duplicate_tool_call_id"
     assert json.dumps(rows) == before
+
+
+def test_a_stored_item_with_no_call_id_is_left_to_core_which_refuses_it_as_an_invalid_id() -> None:
+    """The vector's refusal (``invalid_tool_call_id``) is core's, made when
+    it reads the stored item: the request view has no call id to judge it by
+    and never refuses it under another code first, so core's own order holds
+    (an invalid id before any pairing refusal)."""
+    vector = next(
+        v
+        for v in VECTORS["core"]["vectors"]
+        if v["id"] == "core-responses-stored-item-without-call-id"
+    )
+    assert vector["expected"] == {"refused": "invalid_tool_call_id"}
+    rows = core_rows(vector["messages"])
+    sent = sent_rows(rows)
+    stored = sent[1]["additional_content"]["output_items"][0]
+    assert "call_id" not in stored and stored["id"] == "x"
 
 
 #: Ids drawn from a small pool with lookalikes, long ids and characters
