@@ -28,6 +28,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from prism.errors import PrismError
 from prism.providers.anthropic.maps import map_messages as anthropic_map
 from prism.providers.mistral.maps import map_messages as chat_map
 from prism.providers.openai.maps import map_messages as responses_map
@@ -478,7 +479,7 @@ def test_a_sealing_row_is_stored_as_these_exact_bytes(case: str) -> None:
         ),
         (
             {"type": ["function_call"], "call_id": "call_1", "arguments": RAW},
-            {"type": ["function_call"], "call_id": "call_1"},
+            {"call_id": "call_1"},
         ),
         ({"call_id": "call_1", "arguments": RAW}, {"call_id": "call_1"}),
     ],
@@ -574,6 +575,8 @@ NOT_TEXT: dict[str, tuple[str, Any]] = {
     "number-under-status": ("status", 7),
     "str-subclass-under-name": ("name", _Text(RAW)),
     "custom-object-under-status": ("status", _Shown()),
+    "list-under-tool_use_id": ("tool_use_id", [RAW]),
+    "object-under-type": ("type", {"x": RAW}),
 }
 
 
@@ -669,10 +672,13 @@ def test_a_models_identity_value_that_is_not_text_never_reaches_the_wire(
         assert TOKEN not in repr(request.messages)
         messages = [message_from_dict(m) for m in request.messages]
         plain = [m for m in messages if not isinstance(m, SystemMessage)]
-        if listed == "content_blocks":
-            body: Any = anthropic_map(plain)
-        elif listed == "output_items":
-            body = responses_map(messages)
-        else:
-            body = chat_map(plain, [])
+        try:
+            if listed == "content_blocks":
+                body: Any = anthropic_map(plain)
+            elif listed == "output_items":
+                body = responses_map(messages)
+            else:
+                body = chat_map(plain, [])
+        except PrismError:
+            continue  # core refuses the request: nothing is sent
         assert TOKEN not in json.dumps(body, default=str)
