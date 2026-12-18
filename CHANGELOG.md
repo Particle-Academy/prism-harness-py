@@ -108,7 +108,9 @@
   tool call id, also in a `tool_approval_request` row's `approvals`, read by
   their `id` too; a tool result's tool call id, tool name and result id, also
   a single-result `tool_result` row's own `tool_call_id`, `name` and
-  `tool_call_result_id`; a decision's approval id,
+  `tool_call_result_id`; the id, call id and name of each provider item an
+  assistant row's `additional_content` carries in `output_items`,
+  `content_blocks` or `tool_calls`; a decision's approval id,
   listed, as a `tool_approval_response` row's own or as a row's single
   `tool_approval_response` field, in a row, from a model client, or passed to
   `record_approval` or `AgentRuntime.decide`) must be exactly a `str`.
@@ -272,7 +274,7 @@
   with none. Within a step's results each result answers one call (its own
   call first), is sent with that call's ids, and one that answers no call is
   not sent, so every request a provider is sent answers each call once, in
-  that step's own result run (G-387 round 17).
+  that step's own result run.
 - Of two results for one call, the first stands in what a provider is sent,
   the one every outcome reader counts; a later one is left out.
 - A turn that parked but whose step a row replaced before it returned is not
@@ -301,7 +303,7 @@
 - The readers' shared index is reused only while a list still holds the same
   rows, so a list edited in place is read afresh.
 
-- One authority for a run's step allowance (G-387). How many model steps a run
+- One authority for a run's step allowance. How many model steps a run
   may take is worked out once, when the run begins, by the pure
   `RunBudgets.allowance` (`prism_harness.run_budgets`), and every consumer
   reads that one answer: the loop's step gate, the paused row, a runner start's

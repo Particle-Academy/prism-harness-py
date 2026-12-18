@@ -63,6 +63,15 @@ _FIELD_IDS = {
     "approvals": ("id", "approval_id", "tool_call_id"),
 }
 
+#: The provider item lists an assistant row's ``additional_content`` may
+#: carry, and the identifier fields each item names a call by (a Chat
+#: Completions entry also by its ``function.name``).
+_ITEM_IDS = {
+    "output_items": ("id", "call_id", "name"),
+    "content_blocks": ("id", "name"),
+    "tool_calls": ("id", "name"),
+}
+
 #: A 0.1.0 result row (``type: tool_result`` with no ``tool_results`` list)
 #: carries its one result in its own fields, read by these names.
 _LEGACY_RESULT_IDS = ("tool_call_id", "name", "tool_call_result_id")
@@ -100,6 +109,32 @@ def stored_ids_exact(row: Any) -> None:
         _exact_ids(row, DECISION)
     if _legacy_result(row):
         _exact_ids(row, TOOL_RESULT, _LEGACY_RESULT_IDS)
+    _provider_item_ids_exact(row)
+
+
+def _provider_item_ids_exact(row: Any) -> None:
+    """Each identifier of every provider item ``row``'s ``additional_content``
+    carries (:data:`_ITEM_IDS`), as JSON reads it, checked by
+    :func:`exact_text` as a tool call's: an item is tied to its call by
+    these, so one that is not exactly a ``str`` is refused, never cast."""
+    if not isinstance(row, dict):
+        return
+    content = row.get("additional_content")
+    if not isinstance(content, dict):
+        return
+    try:
+        fields = dict(content) if type(content) is dict else dict(content.items())
+    except (TypeError, ValueError):
+        raise HarnessError.unserialisable_value() from None
+    for key, names in _ITEM_IDS.items():
+        listed = fields.get(key)
+        if not isinstance(listed, list | tuple):
+            continue
+        for item in _as_json_reads(listed):
+            _exact_ids(item, TOOL_CALL, names)
+            if isinstance(item, dict) and key == "tool_calls":
+                function = item.get("function")
+                _exact_ids(function, TOOL_CALL, ("name",))
 
 
 def _legacy_result(row: dict[str, Any]) -> bool:
@@ -175,6 +210,7 @@ def host_row(row: Any) -> Any:
     if _legacy_result(fields):
         # The row IS its one result: its ids read as the readers read them.
         _exact_ids(fields, TOOL_RESULT, _LEGACY_RESULT_IDS)
+    _provider_item_ids_exact(fields)
     return entry_form(fields)
 
 
