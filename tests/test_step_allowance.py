@@ -111,13 +111,16 @@ class World:
             "tool-run", RunBudget(100)
         )
         self._call = 0
-        self.harness = self._harness()
+        # The runtime first: the harness registers it, so a step a host parks
+        # on a session it hands out records what the runtime supplies (G-493).
         self.runtime = self._runtime()
+        self.harness = self._harness()
 
     def _harness(self) -> PrismHarness:
         return PrismHarness(
             drivers={"files": lambda: FileSessionStore(self.directory)},
             stores={"ephemeral": "files", "durable": "files"},
+            runtime=self.runtime,
         )
 
     def _runtime(self) -> AgentRuntime:
@@ -154,8 +157,8 @@ class World:
 
     def fresh(self) -> World:
         """A new worker: new harness and runtime objects, the same disk."""
-        self.harness = self._harness()
         self.runtime = self._runtime()
+        self.harness = self._harness()
         return self
 
     def _client(self, request: LlmRequest) -> LlmResponse:
