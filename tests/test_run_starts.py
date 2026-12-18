@@ -66,8 +66,13 @@ def stored(world: World) -> dict[str, str]:
 
 def child_records(world: World) -> dict[str, str]:
     """The children's records (binding, count, refs, thread, run state, run
-    history), byte for byte."""
-    return {key: text for key, text in stored(world).items() if "::sub::" in key}
+    history), byte for byte. Not the session's run lease (``:lease``, G-387
+    round 18): lock state a live turn holds and drops, like the lock itself."""
+    return {
+        key: text
+        for key, text in stored(world).items()
+        if "::sub::" in key and not key.endswith(":lease")
+    }
 
 
 def tree_records(world: World) -> dict[str, str]:

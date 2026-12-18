@@ -39,7 +39,8 @@ class MemorySessionStore:
         # lock for the same key would each build one and neither would exclude
         # the other -- the check-then-act race the lock exists to prevent, one
         # level up.
-        self._guard = threading.Lock()
+        # Re-entrant: a lease check inside put_if_lease may read this store.
+        self._guard = threading.RLock()
 
     def durability(self) -> Durability:
         return Durability.VOLATILE
@@ -72,6 +73,22 @@ class MemorySessionStore:
                 payload=copy.deepcopy(payload),
                 expires_at=None if ttl_seconds is None else time.monotonic() + ttl_seconds,
             )
+
+    def put_if_lease(
+        self,
+        key: str,
+        payload: dict[str, Any],
+        lease: Callable[[], bool],
+        ttl_seconds: float | None = None,
+    ) -> bool:
+        """:meth:`put`, only while ``lease()`` holds, checked in the same hold
+        as the write: nothing else reads or writes this store between the
+        check and the write. False, and nothing written, when it does not."""
+        with self._guard:
+            if not lease():
+                return False
+            self.put(key, payload, ttl_seconds)
+            return True
 
     def forget(self, key: str) -> None:
         with self._guard:

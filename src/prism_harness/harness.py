@@ -198,6 +198,7 @@ class PrismHarness:
             self._max_addresses,
             options.get("default_scope", self._default_scope),
             self._run_owners,
+            self._runtime,
         )
 
     def tasks(self, list: str | None = None, agent: str | None = None) -> StoreTaskSource:
@@ -258,7 +259,9 @@ class PendingSession:
         max_addresses_per_participant: int | None = None,
         default_scope: str = "default",
         run_owners: RunOwners | None = None,
+        runtime: AgentRuntime | None = None,
     ) -> None:
+        self._runtime = runtime
         self._participant = participant
         self._run_owners = run_owners
         self._stores = stores
@@ -282,6 +285,7 @@ class PendingSession:
             self._max_addresses,
             self._default_scope,
             self._run_owners,
+            self._runtime,
         )
 
     def session(self, scope: str | None = None) -> Session:
@@ -297,7 +301,7 @@ class PendingSession:
             else (self._participant if self._actor is None else self._actor)
         )
         durable = self._stores.durable()
-        return Session(
+        session = Session(
             participant=self._participant,
             scope=self._default_scope if scope is None else scope,
             ephemeral=self._stores.ephemeral(),
@@ -312,6 +316,9 @@ class PendingSession:
             ),
             run_owners=self._run_owners,
         )
+        # The harness's runtime says which tools a step this session parks is
+        # supplied (G-387 round 18, G-493).
+        return session if self._runtime is None else session._served_by(self._runtime)
 
 
 class AgentHarness:
