@@ -428,3 +428,64 @@ def test_an_items_arguments_are_stored_as_the_marker_text(kind: str, field: str)
     assert stored["additional_content"]["content_blocks"] == [
         {"type": kind, "id": "fc_1", "name": "clock", field: SEALED, "status": "done"}
     ]
+
+
+#: The identity-only stored form, exactly as prism-parity's thread-rows
+#: contract defines it (``refusedItemForm``, feat/provider-item-identity-keys
+#: at 4f82642): its argument key is kept as the marker only on an exactly
+#: matching type, and a relabelled or custom item keeps its identity alone.
+STORED_BYTES: dict[str, str] = {
+    "thr-0066": (
+        '[{"type":"assistant","content":"","tool_calls":[{"id":"fc_1","name":"clock","arguments":"]","arguments_malformed":true,"result_id":"call_1","reasoning_id":null,"reasoning_summary":null}],"additional_content":{"output_items":[{"id":"fc_1","type":"Function_Call","status":"completed","call_id":"call_1","name":"clock"},{"id":"ctc_other","type":"custom_tool_call","call_id":"call_other","name":"grammar","input":"free text kept { [ as written"}]},"tool_approval_requests":[]}]'
+    ),
+    "thr-0067": (
+        '[{"type":"assistant","content":"","tool_calls":[{"id":"toolu_1","name":"clock","arguments":"]","arguments_malformed":true,"result_id":"toolu_1","reasoning_id":null,"reasoning_summary":null}],"additional_content":{"content_blocks":[{"type":"tool_use","id":"toolu_1","name":"clock","input":"]"}]},"tool_approval_requests":[]}]'
+    ),
+    "thr-0068": (
+        '[{"type":"assistant","content":"","tool_calls":[{"id":"fc_1","name":"clock","arguments":"]","arguments_malformed":true,"result_id":"call_1","reasoning_id":null,"reasoning_summary":null}],"additional_content":{"output_items":[{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_1","name":"clock","arguments":"]"},{"id":"ctc_1","type":"custom_tool_call","status":"completed","call_id":"call_1","name":"clock"},{"id":"ctc_other","type":"custom_tool_call","call_id":"call_other","name":"grammar","input":"free text kept { [ as written"}]},"tool_approval_requests":[]}]'
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(STORED_BYTES))
+def test_a_sealing_row_is_stored_as_these_exact_bytes(case: str) -> None:
+    from test_thread_rows_corpus import CORPUS, rows_for
+
+    written = next(entry for entry in CORPUS["cases"] if entry["id"] == case)
+    produced = json.dumps(rows_for(written), ensure_ascii=False, separators=(",", ":"))
+    assert produced == STORED_BYTES[case]
+
+
+@pytest.mark.parametrize(
+    ("item", "stored"),
+    [
+        (
+            {"type": "Function_Call", "id": "fc_1", "call_id": "call_1", "arguments": RAW},
+            {"type": "Function_Call", "id": "fc_1", "call_id": "call_1"},
+        ),
+        (
+            {"type": "tool_use", "id": "fc_1", "input": RAW, "arguments": RAW},
+            {"type": "tool_use", "id": "fc_1", "input": SEALED},
+        ),
+        (
+            {"type": "function_call", "id": "fc_1", "arguments": RAW, "input": RAW},
+            {"type": "function_call", "id": "fc_1", "arguments": SEALED},
+        ),
+        (
+            {"type": "custom_tool_call", "call_id": "call_1", "input": RAW},
+            {"type": "custom_tool_call", "call_id": "call_1"},
+        ),
+        (
+            {"type": ["function_call"], "call_id": "call_1", "arguments": RAW},
+            {"type": ["function_call"], "call_id": "call_1"},
+        ),
+        ({"call_id": "call_1", "arguments": RAW}, {"call_id": "call_1"}),
+    ],
+    ids=["case-varied", "tool_use", "function_call", "custom", "non-text-type", "no-type"],
+)
+def test_the_argument_key_is_kept_only_on_its_exact_type(
+    item: dict[str, Any], stored: dict[str, Any]
+) -> None:
+    row, directory = _record({"output_items": [item]}, RAW)
+    assert row["additional_content"]["output_items"] == [stored]
+    assert [text for text in _stored_strings(directory) if TOKEN in text] == []
