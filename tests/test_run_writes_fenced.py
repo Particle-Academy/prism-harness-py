@@ -925,11 +925,12 @@ def test_a_plan_hook_that_reconciles_after_the_lease_is_lost_is_refused(
     with first.run_lease(60):
         take_over(open_session())
         before = first.plan_store().get(key)
-        call = (
-            (lambda: plans.context(first, "new message", "work"))
-            if hook == "context"
-            else (lambda: getattr(plans, hook)(first))
-        )
+
+        def call() -> object:
+            if hook == "context":
+                return plans.context(first, "new message", "work")
+            return getattr(plans, hook)(first)
+
         error = raises_lost(call)
     assert _code(error) == "session_lock_lost"
     assert first.plan_store().get(key) == before
