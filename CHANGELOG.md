@@ -576,7 +576,10 @@
   approval request reuses an earlier approval id for another call is treated
   as undecided: the turn that writes it parks, no decision can be recorded
   for it under that id, and a resume answers it "No approval response
-  provided" without running it.
+  provided" without running it. A changed copy of a waiting step recorded
+  while its approved call runs stops the resume with `run_not_permitted`
+  (`parked_elsewhere`); a copy that differs only in how a number is written
+  (`1.0` for `1`, `-0.0` for `0`) is the same step.
 
 ### Parity
 

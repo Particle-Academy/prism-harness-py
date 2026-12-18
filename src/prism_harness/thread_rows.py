@@ -11,6 +11,7 @@ prism-parity's ``harness-thread-rows`` corpus pins it.
 from __future__ import annotations
 
 import functools
+import itertools
 import json
 import math
 import operator
@@ -814,7 +815,8 @@ def _copy_key(call: object) -> tuple[str, str, str] | None:
         arguments = {}  # no arguments (coordinator ruling, round 18)
     elif isinstance(raw, str):
         try:
-            arguments = json.loads(raw)
+            # NaN and Infinity are not JSON: such text is keyed as text.
+            arguments = json.loads(raw, parse_constant=_not_json)
         except ValueError:
             arguments = None
         if not isinstance(arguments, (dict, list)):
@@ -824,6 +826,10 @@ def _copy_key(call: object) -> tuple[str, str, str] | None:
     elif not isinstance(raw, (dict, list)):
         return (call["id"], name, _RAW_ARGUMENTS + json.dumps(raw))
     return (call["id"], name, _canonical(arguments))
+
+
+def _not_json(name: str) -> Any:
+    raise ValueError(f"{name} is not valid JSON")
 
 
 #: The marker a call key gives arguments that are no object or list: never a
@@ -2919,8 +2925,50 @@ def _fold(
 
 
 def _canonical(value: Any) -> str:
-    """The arguments as one canonical string: sorted keys, no whitespace."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    """The arguments as one canonical string for COMPARISON: sorted keys, no
+    whitespace, and one spelling per number (:func:`_comparable`). Never
+    stored; what is stored keeps the bytes it was given.
+
+    A value holding a non-finite number (NaN, an infinity) is equal to
+    nothing, itself included: its key is unique and never canonical JSON."""
+    try:
+        comparable = _comparable(value)
+    except _NonFinite:
+        return f"\x00unequal:{next(_UNEQUAL)}"
+    return json.dumps(comparable, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+#: The largest magnitude below which every integer has an exact float.
+_EXACT_FLOAT_INTEGERS = 2**53
+
+#: A fresh number for each key that must equal no other.
+_UNEQUAL = itertools.count()
+
+
+class _NonFinite(Exception):
+    """A value holds NaN or an infinity."""
+
+
+def _comparable(value: Any) -> Any:
+    """``value`` with each number written one way, recursively through maps
+    and lists: a finite float with an integral value of magnitude at most
+    2**53 is the equal int (``1.0`` is ``1``, ``-0.0`` is ``0``). Any other
+    float stays a float, an int keeps every digit (never passed through a
+    float), and a boolean stays a boolean (``true`` is not ``1``). A
+    non-finite float raises :class:`_NonFinite`."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise _NonFinite
+        if value.is_integer() and abs(value) <= _EXACT_FLOAT_INTEGERS:
+            return int(value)
+        return value
+    if isinstance(value, Mapping):
+        return {key: _comparable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_comparable(item) for item in value]
+    return value
 
 
 def _decision(value: Mapping[str, Any]) -> dict[str, Any]:
