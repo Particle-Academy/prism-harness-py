@@ -142,6 +142,8 @@ def test_a_parked_structured_response_carries_no_raw_steps() -> None:
         # G-387 round 18 (A20): a flag, the reference's decidedAwaitingResume.
         "decided_awaiting_resume",
         "structured",
+        # A count of the person's undelivered injected messages; never their text.
+        "injections_carried",
     }
     session = a_session()
     response = runtime(scripted([anthropic_step(LlmToolCall("c1", "echo", {}))])).send_structured(
@@ -151,6 +153,7 @@ def test_a_parked_structured_response_carries_no_raw_steps() -> None:
     assert response.finish_reason == "awaiting_approval"
     assert response.structured is None
     assert type(response.steps) is int
+    assert type(response.injections_carried) is int
 
 
 # -- the PHP 0.26.10 audit's directed tests (a) and (d) ----------------------------

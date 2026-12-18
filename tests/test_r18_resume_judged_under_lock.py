@@ -55,9 +55,13 @@ def _host_session(world: World) -> Any:
     )
 
 
-def _new_step(session: Any, approved: bool, *, denied_sibling: bool = False) -> None:
+def _new_step(
+    session: Any, approved: bool, *, denied_sibling: bool = False, deny_only: bool = False
+) -> None:
     """Step B: gated call c9 (x), decided ``approved``; with
-    ``denied_sibling``, also gated call c8 (y), denied."""
+    ``denied_sibling``, also gated call c8 (y), denied. With ``deny_only``
+    (a step that can only be denied), the approval is refused when it is
+    made, ``offer_probe_required``, and nothing is written."""
     calls = [{"id": "c9", "name": "x", "arguments": {}}]
     requests = [{"approval_id": "a9", "tool_call_id": "c9", "arguments_format": 1}]
     if denied_sibling:
@@ -74,7 +78,12 @@ def _new_step(session: Any, approved: bool, *, denied_sibling: bool = False) -> 
             },
         ]
     )
-    record_approval(session, "a9", approved, None if approved else "no")
+    if deny_only and approved:
+        with pytest.raises(HarnessError) as refused:
+            record_approval(session, "a9", True)
+        assert harness_code(refused.value) == "offer_probe_required"
+    else:
+        record_approval(session, "a9", approved, None if approved else "no")
     if denied_sibling:
         record_approval(session, "a8", False, "no")
 
@@ -134,13 +143,13 @@ def test_a_step_that_can_only_be_denied_once_the_lock_is_held_never_runs_an_appr
 ) -> None:
     # Read without the lock: step A, with its record, denied, so the resume
     # may answer it. Before the lock: a host with no runtime parks step B,
-    # with no record, and approves it.
+    # with no record, and tries to approve it (refused when it is made).
     world = World()
     _parked(world, record=True)
     record_approval(world.session(), "a1", False, "no")
 
     _resume_is_refused_with_nothing_written(
-        world, monkeypatch, lambda: _new_step(_host_session(world), True)
+        world, monkeypatch, lambda: _new_step(_host_session(world), True, deny_only=True)
     )
     assert "c9" not in world.outcomes()
 

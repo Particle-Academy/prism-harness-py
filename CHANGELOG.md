@@ -4,6 +4,68 @@
 
 ### Added
 
+- A person's message at the next step: `runtime.inject(session,
+  run_id, message)` and `session.inject(run_id, message)` return an
+  `InjectOutcome` (`queued`, `not-running`, `refused`, `full`,
+  `unsupported`). The message is queued in the session's durable inbox under
+  the cancel lock, recorded in the thread as the person's `user` row (never
+  harness-written, with `injected: {id, origin, injected_at, after_step}`) at the
+  run's next step boundary, after the step's tool results, and only then sent.
+  A message the turn ends before delivering opens the next turn, or, with
+  `injection={"on_turn_end": "continue"}`, the run takes one more step for it,
+  once. `AgentResponse.injections_carried`, `RunFinished.injections_carried`
+  and the `run.input_injected` event (no text). Plain text only (a string or
+  `{"type": "user", "content": ...}`), at most 16384 UTF-8 bytes by default
+  (`injection.max_bytes`, hard maximum 65536), not blank by an explicit
+  codepoint set; at most 5 pending (`injection.max_pending`, hard maximum 20).
+  A run parked on an approval is `not-running`. Structured turns do not
+  deliver mid-turn. Delivery is effectively once: under the cancel lock, an
+  entry the thread already holds (same id and text) is cleared, never
+  delivered again. Pinned by the `harness-step-input` corpus.
+- Skills that bring tools: `AgentRuntime(skills=SkillRegistry(...))`
+  wires the skills a mode names, as the reference does (each `SKILL.md` in the
+  system prompt, `skill_read` offered through the same pipeline as every other
+  tool, limited to the mode's skills). A skill's `tools:` front matter
+  declares tools; those already in the run's resolved offer are held back
+  until a `skill_read` of the skill succeeds inside the run, then offered from
+  the next step, with `tools.activated`. A declaration is never a grant: a
+  name outside the resolved offer, padded or look-alike is never activated.
+  The offer stored beside a pending approval includes the activations.
+  `SkillRegistry.declared_tools()`, `SkillRegistry.parse_declared_tools()`,
+  `SkillRegistry.reader_tool()`.
+- A durable, cross-process cancel: `session.cancel(run_id)` and
+  `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
+  `not-running`, `no-turn`, `unsupported`, `refused`). The flag is written to
+  the session's durable store and read before every model step and
+  immediately before every tool call; a running call finishes, the next is
+  refused with "Not run: the run was cancelled.", and the run ends
+  `cancelled` with `run.cancelled` instead of `run.finished` or `run.failed`.
+  `run.cancel_requested` is emitted by the process that wrote the flag. A
+  cancel that lands during the last step still ends the run cancelled (the
+  run's end is written under a cancel lock). The run id must be this
+  session's current run or one of its last 20, matched exactly.
+- A run parked on a person, including one whose approval was decided but not
+  yet acted on, is settled at once: its approvals read `cancelled`
+  (`session.approval_status()`), deciding one raises `approval_not_pending`,
+  and an empty-prompt resume raises `run_cancelled` with no provider call.
+- An empty-prompt resume of any cancelled run (parked, stopped while running,
+  or in a tree cancelled later) is refused before it begins: no run, no row,
+  no event. `session.run()` reads `failure: "cancelled"` wherever it reads
+  `status: "cancelled"`. A turn refused for continuing a cancelled run tree
+  ends `cancelled` with `run.cancelled` and no `run.started`.
+- Cancelling a run marks the run tree it began in: every run of that tree
+  (children, a subagent child parked on an approval, a root parked on its own
+  approval) stops, and no later turn continues it. A plan whose step turn was
+  cancelled, or whose step is held on approvals of a cancelled run, blocks
+  with `run_cancelled`.
+- `HarnessError` code `run_cancelled`.
+- Upgrading: drain every process on an earlier prism-harness-py release before
+  relying on cancel. Until every older harness process is drained, cancel does
+  not stop runs on those processes: their tools keep running to the run's own
+  end. An earlier build does not read the cancel flag, so during a mixed deploy
+  its run continues to its own end and announces it after the cancel. `session.run()` keeps reading `cancelled` for that run, because the
+  cancel was recorded first; listeners should treat the first terminal event
+  for a run id as final.
 - `AgentResponse.decided_awaiting_resume` (and on `StructuredAgentResponse`):
   true when a turn is `awaiting_approval` with an empty `pending_approvals`,
   because every approval its step asked for was decided before it returned.
@@ -97,6 +159,8 @@
 
 ### Changed
 
+- An approval for a step that can only be denied is refused when it is made,
+  with `HarnessError` coded `offer_probe_required`, and nothing is recorded.
 - A mode, or a send's own tool list, that names a tool no source supplies
   now offers the tools that are supplied, as the reference does. It raised
   `HarnessError` coded `tool_not_available` before. Inside an agent
@@ -638,6 +702,21 @@ Includes every fix released on the 0.5 line in 0.5.1, 0.5.2 and 0.5.3.
 
 ### Changed
 
+- A step that parks records the skills its run read as `harness_skills_read`
+  (`{"skill", "declaration"}` per skill, sorted by skill), the declaration
+  being the SHA-256 of the skill's declared tool names when it was read, in
+  the form every port shares (distinct names sorted by UTF-8 bytes, compact
+  JSON, slashes and non-ASCII unescaped).
+- A resume releases a tool a skill holds back only when the step it resumes
+  records a read of one of the resuming mode's own skills declaring it, with
+  the same declaration digest that skill has now, read under the session
+  lock from the step it answers. What the parking runtime offered, a skill
+  the resuming mode does not declare, a changed declaration and a host's row
+  release nothing; a call to a tool still held is answered `Tool call was not
+  run because its tool is not offered` and is not offered to the
+  continuation. The reads that released a tool carry on to the next park.
+- A call to a held tool made before its skill is read is answered in the same
+  run with `Tool (<name>) not found` and is never put to a person.
 - Approval requests are now written with `arguments_format: 1`, which records
   that the call's arguments were stored as the model sent them.
 - An approved call whose request has no `arguments_format` and whose stored

@@ -1,0 +1,295 @@
+{
+  "format": "harness-skill-held-v1",
+  "note": "A tool a mode's skill declares is held back: it is offered only once a skill_read of such a skill releases it. Setup, in every case: tools search and booking (each takes a string argument query and returns '<name> done'); one mode whose tools are search and booking, booking requiring approval, and whose skills are the case's; the skill directory is tools/harness-skill-held/skills, where travel and other each declare booking. Two runtimes share one session: the PARKER (skills parker_skills) and the EXECUTOR (skills executor_skills), the one the harness answers for the session with; a language whose runtime is configuration builds the executor in a fresh process after the park, so nothing the parking run resolved is still in memory. Parking: when host_step is true, a host records, through the session's thread, a user row q and an assistant row calling booking (id hb, arguments {query: Rome}) with one approval request apr_hb, and no model runs; otherwise the parker sends go and the scripted model answers each request with the next of steps (each a list of [tool, arguments] calls). Every later model request is answered with the text Done. Then, when any approval is pending, the executor records every pending approval approved, as one batch (with none pending, no batch is recorded) through the session's decision path with no resume, and then resumes once with an empty prompt. A refused batch or resume is recorded by its code and the case goes on. Reported: offered, for each model request in order, whether booking was in the tools it offered; ran, how many times booking's handler ran; results, the text of every stored result of a booking call, in row order; decision_refusals and resume_refusals, the codes refused, in order; pending, how many approvals are still pending at the end. expected_by_language holds, for every language, that language's OWN recorded report (null: not yet recorded, and the language fails the case until it is); a value is never copied from another language's recording. ruled_runs is the ruling itself, checked on every language's output: how many times booking may run in the case (a held tool counts as released only if a skill the EXECUTOR declares for it was read in the parking run; a host's step has no offer the harness recorded). agrees is true only when every language has a recorded value and the values are identical; the oracle recomputes it.",
+  "languages": [
+    "php",
+    "ts",
+    "py"
+  ],
+  "cases": [
+    {
+      "id": "model-call-before-read",
+      "title": "booking is held behind travel; the model calls it before travel is read: the call is answered in the run that made it, never parked or put to a person, and booking never runs; every language must record the same bytes (an agreeing row)",
+      "parker_skills": [
+        "travel"
+      ],
+      "executor_skills": [
+        "travel"
+      ],
+      "host_step": false,
+      "steps": [
+        [
+          [
+            "booking",
+            {
+              "query": "Paris"
+            }
+          ]
+        ]
+      ],
+      "ruled_runs": 0,
+      "expected_by_language": {
+        "php": {
+          "offered": [
+            false,
+            false,
+            false
+          ],
+          "ran": 0,
+          "results": [
+            "Tool (booking) not found"
+          ],
+          "decision_refusals": [],
+          "resume_refusals": [],
+          "pending": 0
+        },
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "host-step-held",
+      "title": "a host's step calls booking, which the executor holds behind travel: approved and resumed, booking never runs",
+      "parker_skills": null,
+      "executor_skills": [
+        "travel"
+      ],
+      "host_step": true,
+      "steps": [],
+      "ruled_runs": 0,
+      "expected_by_language": {
+        "php": {
+          "offered": [],
+          "ran": 0,
+          "results": [],
+          "decision_refusals": [
+            "offer_probe_required"
+          ],
+          "resume_refusals": [
+            "offer_probe_required"
+          ],
+          "pending": 1
+        },
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "host-step-not-held",
+      "title": "a host's step calls booking, and the executor has no skills, so booking is not held: approved and resumed, booking still never runs, since no offer was recorded for the step",
+      "parker_skills": null,
+      "executor_skills": [],
+      "host_step": true,
+      "steps": [],
+      "ruled_runs": 0,
+      "expected_by_language": {
+        "php": {
+          "offered": [],
+          "ran": 0,
+          "results": [],
+          "decision_refusals": [
+            "offer_probe_required"
+          ],
+          "resume_refusals": [
+            "offer_probe_required"
+          ],
+          "pending": 1
+        },
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "parker-without-skills",
+      "title": "a parker with no skills offers booking and parks on it; the executor holds booking behind travel, never read: approved and resumed, booking never runs",
+      "parker_skills": [],
+      "executor_skills": [
+        "travel"
+      ],
+      "host_step": false,
+      "steps": [
+        [
+          [
+            "booking",
+            {
+              "query": "Paris"
+            }
+          ]
+        ]
+      ],
+      "ruled_runs": 0,
+      "expected_by_language": {
+        "php": {
+          "offered": [
+            true,
+            false
+          ],
+          "ran": 0,
+          "results": [
+            "Tool call was not run because its tool is not offered"
+          ],
+          "decision_refusals": [],
+          "resume_refusals": [],
+          "pending": 0
+        },
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "released-by-another-skill",
+      "title": "the parker holds booking behind other and reads other, then parks on booking; the executor holds booking behind travel, never read: approved and resumed, booking is not offered and never runs",
+      "parker_skills": [
+        "other"
+      ],
+      "executor_skills": [
+        "travel"
+      ],
+      "host_step": false,
+      "steps": [
+        [
+          [
+            "skill_read",
+            {
+              "skill": "other",
+              "path": "NOTES.md"
+            }
+          ]
+        ],
+        [
+          [
+            "booking",
+            {
+              "query": "Paris"
+            }
+          ]
+        ]
+      ],
+      "ruled_runs": 0,
+      "expected_by_language": {
+        "php": {
+          "offered": [
+            false,
+            true,
+            false
+          ],
+          "ran": 0,
+          "results": [
+            "Tool call was not run because its tool is not offered"
+          ],
+          "decision_refusals": [],
+          "resume_refusals": [],
+          "pending": 0
+        },
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "control-read-in-parking-run",
+      "title": "control: travel is read in the parking run, then booking parks; the executor holds booking behind travel: approved and resumed, booking runs once",
+      "parker_skills": [
+        "travel"
+      ],
+      "executor_skills": [
+        "travel"
+      ],
+      "host_step": false,
+      "steps": [
+        [
+          [
+            "skill_read",
+            {
+              "skill": "travel",
+              "path": "NOTES.md"
+            }
+          ]
+        ],
+        [
+          [
+            "booking",
+            {
+              "query": "Paris"
+            }
+          ]
+        ]
+      ],
+      "ruled_runs": 1,
+      "expected_by_language": {
+        "php": {
+          "offered": [
+            false,
+            true,
+            true
+          ],
+          "ran": 1,
+          "results": [
+            "booking done"
+          ],
+          "decision_refusals": [],
+          "resume_refusals": [],
+          "pending": 0
+        },
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "control-executor-declares-read-skill",
+      "title": "control: the parker reads other, then booking parks; the executor holds booking behind travel and other: approved and resumed, booking runs once",
+      "parker_skills": [
+        "other"
+      ],
+      "executor_skills": [
+        "travel",
+        "other"
+      ],
+      "host_step": false,
+      "steps": [
+        [
+          [
+            "skill_read",
+            {
+              "skill": "other",
+              "path": "NOTES.md"
+            }
+          ]
+        ],
+        [
+          [
+            "booking",
+            {
+              "query": "Paris"
+            }
+          ]
+        ]
+      ],
+      "ruled_runs": 1,
+      "expected_by_language": {
+        "php": {
+          "offered": [
+            false,
+            true,
+            true
+          ],
+          "ran": 1,
+          "results": [
+            "booking done"
+          ],
+          "decision_refusals": [],
+          "resume_refusals": [],
+          "pending": 0
+        },
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    }
+  ]
+}

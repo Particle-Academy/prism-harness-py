@@ -207,16 +207,19 @@ def test_a_child_parked_by_released_v0_5_3_is_refused_on_an_approving_resume_and
     None
 ):
     """v0.5.3 recorded no offer the harness can verify (its stored entries
-    carry no harness flag, so its row reads as a host's): a resume that
-    approves is refused ``offer_probe_required``, with no model step and no
-    tool run, and nothing is written."""
+    carry no harness flag, so its row reads as a host's): an approval is
+    refused ``offer_probe_required`` when it is made, and so is the resume,
+    with no model step and no tool run, and nothing is written."""
     world = released_world()
     child = world.child("worker")
     waiting = world.pending(child)
     assert len(waiting) == 1
     assert child.child_ceiling_state() == ("absent", None)
-    record_approval(world.child("worker"), waiting[0], True)
     before = [entry.message for entry in world.child("worker").thread().messages()]
+    with pytest.raises(HarnessError) as approving:
+        record_approval(world.child("worker"), waiting[0], True)
+    assert approving.value.code == "offer_probe_required"
+    assert [entry.message for entry in world.child("worker").thread().messages()] == before
 
     with pytest.raises(HarnessError) as refused:
         world.fresh().runtime.send(world.child("worker"), "")

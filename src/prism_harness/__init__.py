@@ -14,14 +14,18 @@ from prism_harness.events import (
     HarnessEvent,
     HarnessEvents,
     HarnessListener,
+    RunCancelled,
+    RunCancelRequested,
     RunFailed,
     RunFinished,
+    RunInputInjected,
     RunStarted,
     ToolApprovalAsked,
     ToolApprovalExpired,
     ToolApproved,
     ToolAutoAllowed,
     ToolDenied,
+    ToolsActivated,
 )
 from prism_harness.harness import AgentHarness, AgentHarnessConfig, PendingSession, PrismHarness
 from prism_harness.modes import AgentMode, ModeRegistry
@@ -50,7 +54,7 @@ from prism_harness.runtime import (
     StructuredAgentResponse,
     record_approval,
 )
-from prism_harness.session import Participant, Session
+from prism_harness.session import CancelOutcome, InjectOutcome, Participant, Session
 from prism_harness.skills import SkillRegistry
 from prism_harness.stores.base import Durability, SessionStore
 from prism_harness.stores.file import FileSessionStore
@@ -136,6 +140,7 @@ __all__ = [
     "AgentTaskSource",
     "AuthorizedTool",
     "CallPolicy",
+    "CancelOutcome",
     "ChildBinding",
     "DoctorFinding",
     "DoctorReport",
@@ -149,6 +154,7 @@ __all__ = [
     "HarnessTool",
     "IndexLockScopeUnsupported",
     "IndexRecoveryRequired",
+    "InjectOutcome",
     "LlmClient",
     "LlmRequest",
     "LlmResponse",
@@ -173,9 +179,12 @@ __all__ = [
     "PrismHarness",
     "RegistrationCollision",
     "RunBudget",
+    "RunCancelRequested",
+    "RunCancelled",
     "RunContext",
     "RunFailed",
     "RunFinished",
+    "RunInputInjected",
     "RunLedger",
     "RunStarted",
     "RuntimeConfig",
@@ -212,6 +221,7 @@ __all__ = [
     "ToolProvider",
     "ToolRegistry",
     "ToolTier",
+    "ToolsActivated",
     "admit_attachments",
     "args_digest",
     "assistant_row",
