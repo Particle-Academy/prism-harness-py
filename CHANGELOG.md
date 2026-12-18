@@ -97,6 +97,51 @@
 
 ### Changed
 
+- A request now sends each tool call under an id no earlier row of the
+  request used. The first use of an id is sent as stored; a later call with
+  that id is sent as `<id>_<n>`, or, when the id has characters outside
+  `[A-Za-z0-9_-]` or would pass 64 characters, as a prefix of it and a
+  16-character hash. A Responses item id and call id are renamed the same
+  way (the item id keeps its `fc_` prefix). Each result, each approval
+  request in the request and each replayed `tool_use` block or
+  `function_call` item names its own call's wire id; where an id repeats in
+  a row, a replayed block or item goes with the call that has its id, tool
+  name and arguments (or, both stored as unusable, the marker), whatever
+  order the row stores them in, and never with a call of another tool name.
+  A block or item that matches no call by all three holds none. One under a
+  call's id (a Responses item also by its call id) with another tool name,
+  or none, refuses the request with `HarnessError` coded
+  `unreplayable_stored_content`, whatever its arguments, before any other
+  check; it is never dropped in silence. One with the call's name and other
+  arguments is compared with that id's results, and one they contradict
+  refuses the request with `duplicate_tool_call_id`. A `function_call` item of a call with no call id
+  takes its call's wire id as its call id. Only the request
+  changes: stored rows keep their ids, an approval stays bound to the stored
+  call, and each request is sent again unchanged at the start of the next.
+  `request_view()` returns what a request sends.
+- A step's results are placed into call order by id and stored tool name
+  before pairing: a result whose id has one call in the step goes to that
+  call; where the id repeats, results fill the calls with their id and the
+  tool name they were stored with, in stored order. An ambiguous step (a
+  result with no tool name under a repeated id, one whose id no call of the
+  step has, or more results than calls with that id and name) keeps its row
+  order. Results that share an id then pair with their calls in order, and a
+  contradiction (another tool name, other arguments where the result carries
+  any, fewer or more results than calls, a result for an earlier step's
+  call) refuses the request with `HarnessError` coded
+  `duplicate_tool_call_id`, before anything is sent. A result is compared
+  with its call wherever the call's id (or its call id) repeats anywhere in
+  the request, in another step as well as its own; replayed provider content
+  that holds no call counts by its id and call id, and a result naming it is
+  compared with its stored name and arguments. A call with no call id counts
+  by its own id, the call id it is sent with; ids and call ids are counted
+  apart. Only an id that appears once
+  in the whole request leaves its result uncompared. A refused request sends
+  nothing; a call its turn already ran (an approved call a resume acted on)
+  is recorded, so a retry or a later resume never runs it again.
+- A user row stored without additional content or attributes is sent with
+  both, empty, as the reference sends it; the stored row is unchanged.
+
 - A mode, or a send's own tool list, that names a tool no source supplies
   now offers the tools that are supplied, as the reference does. It raised
   `HarnessError` coded `tool_not_available` before. Inside an agent
@@ -185,7 +230,10 @@
   the provider carries it: a JSON string where the item held a string (an
   OpenAI `function_call`'s `arguments`, a `function.arguments`), the object
   where it held an object (a `tool_use` input), the marker when malformed.
-  No raw argument text is kept. Items are matched to calls by type and id
+  No raw argument text is kept. Where calls share an id, each is sealed on
+  its own: a call whose arguments can be used keeps them, and runs, beside a
+  malformed call with its id, and each item goes with the call whose
+  arguments are its own. Otherwise items are matched to calls by type and id
   only: any other item, a free-text custom tool input or an empty object
   elsewhere in the content included, is stored and sent exactly as it came.
 - `additional_content` beyond `output_items`, `content_blocks` and

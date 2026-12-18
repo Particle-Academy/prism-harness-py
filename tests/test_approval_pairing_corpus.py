@@ -448,6 +448,18 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
         *((round_, [approval.id for approval in pending]) for round_ in row["rounds"]),
     ]
     refusals: list[str | None] = []
+    # Each request the session refused to send, by its code (the whole-request
+    # contradiction check): the turn that built it sent nothing.
+    unsent: list[str] = []
+
+    def attempt() -> None:
+        try:
+            runtime.send(session, "")
+        except HarnessError as error:
+            if error.code != "duplicate_tool_call_id":
+                raise
+            unsent.append(str(error.code))
+
     for round_, ids in rounds:
         refused: str | None = None
         for index, approved in round_:
@@ -459,9 +471,9 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
                     raise
                 refused = refused or str(error.code)
         refusals.append(refused)
-        runtime.send(session, "")
+        attempt()
     for _ in range((later or {}).get("resumes", 0)):
-        runtime.send(session, "")
+        attempt()
 
     # What the thread RECORDED for each approval the first step issued, in
     # issue order: the decision that STOOD (0.8.0: a denial before the call
@@ -503,6 +515,8 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
         outcome["refusals"] = refusals
     if window is not None:
         outcome["turn"] = turn
+    if unsent:
+        outcome["unsent"] = unsent
     if supersede in ("concurrent_user", "concurrent_text"):
         outcome["sent"] = answers_every_call(sent)
     if unsupplied:
@@ -559,6 +573,31 @@ def test_has_rows() -> None:
     assert CORPUS["cases"]
 
 
+#: Rows the whole-request contradiction check changes, until prism-parity
+#: records them: what each adds to the row's ``expected`` (the reference's
+#: own test pins the same). In both, a host records a later step whose one
+#: call reuses the parked call's id ``c1``, and a result for it stating the
+#: EARLIER call's arguments. The id now repeats in the request, so that
+#: result contradicts its call and every request carrying it is refused with
+#: ``duplicate_tool_call_id``, nothing sent: apr-0021's two rounds and two
+#: resumes, apr-0022's one round and three resumes. Everything else the row
+#: recorded is unchanged.
+WHOLE_REQUEST: dict[str, dict[str, Any]] = {
+    "apr-0021": {"unsent": ["duplicate_tool_call_id"] * 4},
+    "apr-0022": {"unsent": ["duplicate_tool_call_id"] * 4},
+}
+
+
 @pytest.mark.parametrize("row", CORPUS["cases"], ids=[row["id"] for row in CORPUS["cases"]])
 def test_records_the_corpus_row(row: dict[str, Any], tmp_path: Path) -> None:
-    assert record(row, tmp_path) == row["expected"]
+    assert record(row, tmp_path) == {**row["expected"], **WHOLE_REQUEST.get(row["id"], {})}
+
+
+def test_changes_only_the_rows_the_whole_request_check_changes_until_parity_records_them() -> None:
+    rows = {row["id"]: row for row in CORPUS["cases"]}
+    for id_ in WHOLE_REQUEST:
+        row = rows[id_]
+        assert "unsent" not in row["expected"]
+        assert row["later"]["calls"][0]["id"] == row["calls"][0]["id"]
+        assert row["later"]["result"]["args"] == row["calls"][0]["args"]
+        assert row["later"]["result"]["args"] != row["later"]["calls"][0]["args"]

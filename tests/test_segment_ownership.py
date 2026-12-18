@@ -104,6 +104,18 @@ def resume(world: Recording) -> None:
     world.fresh().runtime.send(world.root(), "")
 
 
+def refused_resume(world: Recording) -> None:
+    """A resume whose request carries a result stating the earlier call's
+    arguments under the id the newest call reuses: that result contradicts
+    the call it pairs with, so the request is refused, nothing sent."""
+    world.text("Done.")
+    sent = len(world.requests)
+    with pytest.raises(HarnessError) as refused:
+        world.fresh().runtime.send(world.root(), "")
+    assert refused.value.code == "duplicate_tool_call_id"
+    assert len(world.requests) == sent
+
+
 def assert_earlier_has_its_one_denial(stored: list[dict[str, Any]], old: str) -> None:
     earlier, _newest = segments(stored)
     assert [(e["args"], e["result"]) for e in earlier] == [(EARLIER, SUPERSEDED_RESULT)]
@@ -125,7 +137,7 @@ def test_a_lossy_result_in_the_newest_segment_answers_the_newest_call(
 
     world.fresh().root().thread().record([lossy_result("echo:2 (another writer)")])
     for _ in range(3):
-        resume(world)
+        refused_resume(world)
 
     stored = rows(world.fresh().root())
     assert [name for name, _ in world.ran_with if name == "echo"] == []
@@ -180,7 +192,7 @@ def test_a_lossy_result_before_the_decision_still_answers_the_newest_call() -> N
         record_approval(world.fresh().root(), new, True)
     assert refused.value.code == "approval_not_pending"
     for _ in range(3):
-        resume(world)
+        refused_resume(world)
 
     stored = rows(world.fresh().root())
     assert world.ran_with == []

@@ -1261,10 +1261,118 @@ def check(case: Case) -> list[str]:
                 session.thread().record([dict(row)])
 
             ungated_during.append(record_row)
-        broken = _check(case, session, runtime, ran, expected, during)
+        refusing(runtime, requests, ran)
+        try:
+            broken = _check(case, session, runtime, ran, expected, during)
+        except HarnessError as error:
+            # Reorder rule v2 and the in-order pairing: a result a HOST
+            # recorded under an id two calls of the request share is placed by
+            # its tool name as stored and paired in order; where it carries
+            # arguments that contradict that call, the request is refused
+            # before anything is sent. Arguments never place a result, so the
+            # refusal is the expected outcome, read from the input only. What
+            # is claimed of a refused turn: it sent nothing, and any call it
+            # ran is recorded, so a retry never runs it again.
+            if error.code != "duplicate_tool_call_id" or not forged_into_repeated_id(case):
+                raise
+            broken = refused_turn_holds(session, runtime, ran, REFUSED_TURN.get(id(error)))
+            ACCEPTED_REFUSALS.append(case.seed)
     return (
         broken + replayed_twice(requests) + sent_unanswered(requests) + calls_sent_twice(requests)
     )
+
+
+def refused_turn_holds(
+    session: Session,
+    runtime: AgentRuntime,
+    ran: list[tuple[str, str]],
+    left: tuple[int, int] | None,
+) -> list[str]:
+    """What a refused turn must hold: it sent nothing, and every call it ran
+    is recorded, so one more resume (refused or not) runs none of them again."""
+    if left is None:
+        return ["refused turn not counted"]
+    broken = [] if left[0] == 0 else [f"refused turn sent {left[0]} request(s)"]
+    stored = {
+        result.get("result")
+        for entry in session.thread().messages()
+        if entry.message.get("type") == "tool_result"
+        for result in entry.message.get("tool_results") or []
+    }
+    for name, token in ran[len(ran) - left[1] :]:
+        if f"{name}:{token}" not in stored:
+            broken.append(f"refused turn ran {name}:{token} and recorded no result")
+    before = list(ran)
+    try:
+        runtime.send(session, "")
+    except HarnessError as error:
+        if error.code != "duplicate_tool_call_id":
+            broken.append(f"retry after a refused turn raised {error.code}")
+    for call in set(before):
+        if ran.count(call) > before.count(call):
+            broken.append(f"retry after a refused turn ran {call} again")
+    return broken
+
+
+#: The seeds whose expected refusal was accepted, so a guard can tell that
+#: the property still SENDS on every path rather than refusing its way green.
+ACCEPTED_REFUSALS: list[int] = []
+
+#: What a refused turn did before it was refused, by the error's identity:
+#: the requests it sent and the calls it ran (a refused turn may run a call
+#: a person approved; it must record it and send nothing).
+REFUSED_TURN: dict[int, tuple[int, int]] = {}
+
+
+def refusing(runtime: AgentRuntime, requests: list[LlmRequest], ran: list[Any]) -> None:
+    """Each entry point of ``runtime`` this test drives, wrapped so that a
+    ``duplicate_tool_call_id`` refusal records what that one turn did before
+    it was refused, counted from outside, at the client and the tools."""
+    for name in ("send", "send_structured"):
+        original = getattr(runtime, name)
+
+        def wrapped(*args: Any, _original: Any = original, **kwargs: Any) -> Any:
+            at = (len(requests), len(ran))
+            try:
+                return _original(*args, **kwargs)
+            except HarnessError as error:
+                if error.code == "duplicate_tool_call_id":
+                    REFUSED_TURN[id(error)] = (len(requests) - at[0], len(ran) - at[1])
+                raise
+
+        setattr(runtime, name, wrapped)
+
+
+def forged_into_repeated_id(case: Case) -> bool:
+    """Whether a host-recorded result names an id two calls of the whole
+    request share (the step it lands in, or the earlier step and the case's
+    step together: the contradiction check covers the request): a result
+    another writer stored with the step (a stored step's prior result, which
+    can sit before the results the harness writes for that id's earlier
+    calls), the forged insert (the case's step), an earlier forgery (the
+    earlier step), a later forgery (after a host's later step) or a lossy
+    cross-segment result (the case's step)."""
+    every = [call.id for call in (*case.earlier, *case.calls)]
+    if case.insert is not None and case.insert.kind == "assistant_call":
+        # A host's later step: one call under the id of the case call it names.
+        every.append(case.calls[case.insert.call].id)
+
+    def shared(id_: str) -> bool:
+        return every.count(id_) > 1
+
+    if case.path == "stored" and any(c.prior and shared(c.id) for c in case.calls):
+        return True
+    if (
+        case.insert is not None
+        and case.insert.kind == "tool_result"
+        and shared(case.calls[case.insert.call].id)
+    ):
+        return True
+    if case.earlier_forged is not None and shared(case.earlier[case.earlier_forged].id):
+        return True
+    if case.later_forged is not None and shared(case.calls[case.later_forged].id):
+        return True
+    return case.cross_forged is not None and shared(case.earlier[case.cross_forged].id)
 
 
 def call_key(call: dict[str, Any]) -> str | None:
@@ -1781,6 +1889,22 @@ def test_every_generated_step_obeys_the_approval_pairing_rule() -> None:
                 "broken: " + "; ".join(why),
                 pytrace=False,
             )
+
+
+def test_the_property_sends_on_every_path_and_refuses_only_host_recorded_results() -> None:
+    """The accepted refusal is narrow: on each path, cases with no
+    host-recorded result under a repeated id are SENT and checked in full,
+    and a case is only accepted as refused when it has one."""
+    sent: dict[str, int] = {"live": 0, "stored": 0}
+    for seed in seeds():
+        case = generate(seed)
+        del ACCEPTED_REFUSALS[:]
+        assert safe_check(case) == [], case.describe()
+        if ACCEPTED_REFUSALS:
+            assert forged_into_repeated_id(case), case.describe()
+        else:
+            sent[case.path] += 1
+    assert sent["live"] >= 1 and sent["stored"] >= 1, sent
 
 
 def test_the_generator_reaches_every_branch_of_the_rule() -> None:

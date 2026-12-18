@@ -99,6 +99,18 @@ def decide_all(world: Recording, session: Session, approvals: list[str], how: st
     return refused
 
 
+def send(world: Recording, kind: str) -> None:
+    """One resume. With the forged result in the step (it states arguments
+    no call of the step has, under the id its two calls share), every
+    request carrying it is refused, nothing sent."""
+    if kind != "tool":
+        world.fresh().runtime.send(world.root(), "")
+        return
+    with pytest.raises(HarnessError) as refused:
+        world.fresh().runtime.send(world.root(), "")
+    assert refused.value.code == "duplicate_tool_call_id"
+
+
 def stored_decisions(session: Session) -> dict[str, tuple[bool, Any]]:
     return {
         response["approval_id"]: (response["approved"], response.get("reason"))
@@ -119,9 +131,9 @@ def test_a_row_between_the_park_and_the_decision_never_runs_a_same_id_call(
 
     decide_all(world, world.fresh().root(), approvals, how)
     world.text("Done.")
-    world.fresh().runtime.send(world.root(), "")
+    send(world, kind)
     world.text("Again.")
-    world.fresh().runtime.send(world.root(), "")
+    send(world, kind)
 
     assert world.ran_with == []
     # Any decision that was recorded is a denial: nothing reads approved.
@@ -136,7 +148,7 @@ def test_a_row_between_the_decision_and_the_resume_never_runs_a_same_id_call(kin
     decide_all(world, world.fresh().root(), approvals, "record_approval")
     insert(world.fresh().root(), kind)
     world.text("Done.")
-    world.fresh().runtime.send(world.root(), "")
+    send(world, kind)
 
     assert world.ran_with == []
 

@@ -54,7 +54,13 @@ def _calls(*names: str) -> list[dict[str, Any]]:
 
 
 def _fc(id_: str, call_id: str, arguments: str = USABLE) -> dict[str, Any]:
-    return {"type": "function_call", "id": id_, "call_id": call_id, "arguments": arguments}
+    return {
+        "type": "function_call",
+        "id": id_,
+        "call_id": call_id,
+        "name": "t",
+        "arguments": arguments,
+    }
 
 
 #: name -> (calls, provider items, the calls refused).
@@ -68,7 +74,7 @@ SHAPES: dict[str, tuple[list[str], dict[str, Any], set[str]]] = {
     ),
     "call-item-with-no-argument-fields": (
         ["v", "m"],
-        {"output_items": [{"type": "function_call", "id": "v", "call_id": "rm"}]},
+        {"output_items": [{"type": "function_call", "id": "v", "call_id": "rm", "name": "t"}]},
         {"v", "m"},
     ),
     "other-item-with-no-argument-fields": (
@@ -79,7 +85,7 @@ SHAPES: dict[str, tuple[list[str], dict[str, Any], set[str]]] = {
     "crossed-via-result-ids": (["v", "m"], {"output_items": [_fc("rm", "rv")]}, {"v", "m"}),
     "block-naming-both": (
         ["v", "m"],
-        {"content_blocks": [{"type": "tool_use", "id": "rm", "input": {"a": 1}}]},
+        {"content_blocks": [{"type": "tool_use", "id": "rm", "name": "t", "input": {"a": 1}}]},
         {"m"},
     ),
     "chain-v-m-w": (
@@ -96,7 +102,11 @@ SHAPES: dict[str, tuple[list[str], dict[str, Any], set[str]]] = {
     ),
     "item-names-v-raw": (
         ["v"],
-        {"output_items": [{"type": "function_call", "call_id": "rv", "arguments": RAW}]},
+        {
+            "output_items": [
+                {"type": "function_call", "call_id": "rv", "name": "t", "arguments": RAW}
+            ]
+        },
         {"v"},
     ),
     "marker-in-item-naming-v": (
@@ -224,7 +234,7 @@ def _random_step(rng: random.Random) -> tuple[list[dict[str, Any]], dict[str, An
         items: list[dict[str, Any]] = []
         for _ in range(rng.randint(0, 3)):
             kind = rng.choice(["function_call", "tool_use", "custom_tool_call", "function"])
-            item: dict[str, Any] = {"type": kind}
+            item: dict[str, Any] = {"type": kind, "name": "t"}
             for field in ("id", "call_id"):
                 if rng.random() < 0.7:
                     item[field] = rng.choice(identities)

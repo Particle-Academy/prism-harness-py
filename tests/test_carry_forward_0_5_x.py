@@ -371,15 +371,16 @@ def test_a_second_worker_never_stores_interrupted_for_a_call_still_running(secon
 # -- A3 (round 18): readers and what is sent use ONE assignment ---------------------
 
 
-def test_what_is_sent_answers_each_call_with_the_result_the_readers_count() -> None:
+def test_a_result_the_readers_count_that_contradicts_its_in_order_call_is_never_sent() -> None:
     """The review's probe at the real seam: the model's step has calls A(x,
     echo, {d: 1}) and B(x, echo, {d: 2}) (one id, as a provider that numbers
     calls per response may issue; the runtime's own row, so G-418 leaves it
     as issued); a host records a result row (x, echo, {d: 9}) and then a row
     (x, echo, {d: 1}). Every reader counts row 1 as A's outcome and row 2 as
-    A's again (a repeated result); B has none. Sent: A answered with row 1's
-    result; row 2's never sent as B's; B answered once by what the harness
-    gives a call with no outcome."""
+    A's again (a repeated result); B has none. Row 2's result is never sent
+    as B's. Same-id results pair with their calls in order, and row 1's
+    result carries other arguments than A's: the request is refused, nothing
+    is sent and nothing runs (thr-0049)."""
     session = a_session("guarded")
     requests: list[LlmRequest] = []
     counts: dict[str, int] = {}
@@ -402,21 +403,16 @@ def test_what_is_sent_answers_each_call_with_the_result_the_readers_count() -> N
 
     session.thread().record([result({"d": 9}, "first")])
     session.thread().record([result({"d": 1}, "second")])
-    runtime.send(session, "Next.")
+    sent_before = len(requests)
+    # The readers give A the result computed for {d: 9}, which contradicts
+    # A's own arguments. Sent in order it would answer A with another call's
+    # result, so the request is refused and nothing is sent (thr-0049).
+    with pytest.raises(HarnessError) as refused:
+        runtime.send(session, "Next.")
 
+    assert refused.value.code == "duplicate_tool_call_id"
     assert counts == {}
-    messages = list(requests[-1].messages)
-    at = next(i for i, m in enumerate(messages) if m["type"] == "assistant" and m["tool_calls"])
-    answers = [
-        entry["result"]
-        for m in messages[at + 1 :]
-        if m["type"] == "tool_result"
-        for entry in m["tool_results"]
-    ]
-    assert answers[0] == "first"
-    assert "second" not in answers
-    assert len(answers) == 2
-    assert misplaced(messages) == []
+    assert len(requests) == sent_before
 
 
 # -- A11 (round 18): an id-only paired result is sent as its call's ----------------
