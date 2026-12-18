@@ -44,6 +44,7 @@ from prism_harness.prompt_cache import (
     host_marks_from_options,
     refuse_sensitive_marks,
 )
+from prism_harness.provider_tools import provider_tool_marks, provider_tools_for_run
 from prism_harness.run_budgets import allowance, fail_closed, steps_used
 from prism_harness.run_starts import StartRefused, gate
 from prism_harness.run_trees import RunTrees, kept_refs, saved_refs
@@ -191,6 +192,12 @@ class LlmRequest:
     on_cache_marks_dropped: Callable[[Sequence[Any]], None] | None = field(
         default=None, repr=False, compare=False
     )
+    #: The mode's provider tools, narrowed by the session: plain
+    #: ``{"type", "name", "options"}`` maps, in the mode's order. Empty unless
+    #: the mode declares some. A client passes them to its provider call (for
+    #: prism-py, ``with_provider_tools()``), and counts no ``cache_control`` in
+    #: their options twice: the layout already did.
+    provider_tools: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def max_output_tokens(self) -> int | None:
@@ -829,6 +836,10 @@ class AgentRuntime:
                 run.agent, *carried_agent_spend(paused["harness_agent_spend"])
             )
         provider, model = self._binding(session, mode, run)
+        # The run's provider tools, refused here when the session names one its
+        # mode does not declare: before a run row, a start or a thread row is
+        # written.
+        provider_tools = provider_tools_for_run(mode, session.provider_tools())
         thread = session.thread()
 
         if kind != "runner" and run.too_deep():
@@ -921,7 +932,12 @@ class AgentRuntime:
             # G-391.2: refused before anything is recorded when the session
             # asks for more caching than the mode allows.
             cache_policy = mode.cache.narrowed_by(session.cache_policy())
-            host_marks = host_marks_from_options(mode.provider_options)
+            # A ``cache_control`` in a provider tool's options is a host mark
+            # at the tools level, which renders first.
+            host_marks = [
+                *provider_tool_marks(provider_tools),
+                *host_marks_from_options(mode.provider_options),
+            ]
             refuse_sensitive_marks(provider, mode.sensitive, host_marks)
             if session.agent is None and not self._narrow_requested_tools:
                 resolved = self._tools.resolve(
@@ -1098,6 +1114,7 @@ class AgentRuntime:
                     system_prompt,
                     plan_gates,
                     layout=layout,
+                    provider_tools=provider_tools,
                 )
 
             # A resume (an empty prompt) acts on the decisions recorded since
@@ -1180,6 +1197,7 @@ class AgentRuntime:
                 plan_gates,
                 read_rows=len(stored),
                 layout=layout,
+                provider_tools=provider_tools,
             )
         except Exception as error:
             # THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A
@@ -1627,6 +1645,7 @@ class AgentRuntime:
         plan_gates: Mapping[str, PlanTool] | None = None,
         read_rows: int | None = None,
         layout: dict[str, Any] | None = None,
+        provider_tools: Sequence[Mapping[str, Any]] = (),
     ) -> AgentResponse:
         """``read_rows``: how many rows the thread held when the run read its
         history; a step recorded at or after that index by another writer
@@ -1688,6 +1707,8 @@ class AgentRuntime:
                 # Each request its own copy: a client that edits the layout it
                 # was handed never changes a later step of the same run.
                 layout=None if layout is None else deepcopy(layout),
+                # Each request its own copy, as the layout.
+                provider_tools=deepcopy([dict(tool) for tool in provider_tools]),
                 context_index=None if layout is None else context_index(layout, messages),
                 on_cache_marks_dropped=dropped_marks,
             )

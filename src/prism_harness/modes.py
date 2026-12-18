@@ -9,6 +9,7 @@ from typing import Any
 from prism_harness.address import validate_agent
 from prism_harness.errors import HarnessError
 from prism_harness.prompt_cache import CachePolicy
+from prism_harness.provider_tools import normalise_provider_tools
 from prism_harness.registration import RegistrationCollision, registration_owner
 from prism_harness.subagents import Subagent, subagent_from_config
 
@@ -50,6 +51,17 @@ class AgentMode:
     context_position: str = "conversation"
     #: A sensitive mode defaults conversation caching to off.
     sensitive: bool = False
+    #: Provider tools every run in this mode sends (Anthropic's ``web_fetch``,
+    #: for one). Each a mapping of ``type``, optional ``name`` and ``options``,
+    #: or an object with those attributes; copied to plain data when the mode
+    #: is built. None unless declared, and the only allow-list a run's
+    #: narrowing is checked against.
+    provider_tools: list[Any] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "provider_tools", normalise_provider_tools(self.name, self.provider_tools)
+        )
 
     def needs_approval(self, tool: str) -> bool:
         """Whether a named tool needs a human before it runs IN THIS MODE.
@@ -75,7 +87,7 @@ class ModeRegistry:
             raise TypeError("refuse_duplicates must be a boolean")
         self._refuse_duplicates = refuse_duplicates
         validate_agent(_agent)
-        self._config = config if config is not None else {}
+        self._config = _with_copied_provider_tools(config if config is not None else {})
         self._agent, self._root = _agent, _root
         self._agents: dict[str, ModeRegistry] = {}
         self._owners = {
@@ -208,6 +220,7 @@ class ModeRegistry:
             cache=cache,
             context_position=context_position,
             sensitive=sensitive,
+            provider_tools=normalise_provider_tools(wanted, mode.get("provider_tools", [])),
         )
 
     def _subagents_for(
@@ -367,3 +380,37 @@ def _cache_for(name: str, mode: dict[str, Any]) -> tuple[CachePolicy, str, bool]
         return CachePolicy.from_config(declared, sensitive), position, sensitive
     except HarnessError:
         raise problem from None
+
+
+def _with_copied_provider_tools(config: dict[str, Any]) -> dict[str, Any]:
+    """The config with every mode's ``provider_tools`` copied to plain data now,
+    when the host hands it over: a host object changed afterwards reaches no
+    request. A declaration that does not copy is kept as given, and refused
+    with the mode's name when the mode is resolved."""
+
+    def copied(modes: object) -> object:
+        if not isinstance(modes, dict):
+            return modes
+        result: dict[Any, Any] = {}
+        for name, mode in modes.items():
+            if isinstance(mode, dict) and "provider_tools" in mode:
+                try:
+                    tools: object = normalise_provider_tools(str(name), mode["provider_tools"])
+                except HarnessError:
+                    tools = mode["provider_tools"]
+                mode = {**mode, "provider_tools": tools}
+            result[name] = mode
+        return result
+
+    config = {**config}
+    if "modes" in config:
+        config["modes"] = copied(config["modes"])
+    agents = config.get("agents")
+    if isinstance(agents, dict):
+        config["agents"] = {
+            agent: {**each, "modes": copied(each["modes"])}
+            if isinstance(each, dict) and "modes" in each
+            else each
+            for agent, each in agents.items()
+        }
+    return config

@@ -16,6 +16,7 @@ from prism_harness.address import ParticipantRef, SessionAddress
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
 from prism_harness.errors import HarnessError
 from prism_harness.prompt_cache import CachePolicy
+from prism_harness.provider_tools import requested_provider_tools
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
 from prism_harness.thread import Thread
@@ -221,6 +222,30 @@ class Session:
         """Narrow the mode's prompt-cache policy for this session's runs. A
         policy wider than the mode's is refused when a run starts."""
         return self._write("cache", None if policy is None else policy.to_dict())
+
+    def provider_tools(self) -> list[str] | None:
+        """The provider tools this session's runs keep, by name, or None for
+        all the mode declares. A run may NARROW its mode's provider tools and
+        never add one: a name the mode does not declare is refused with
+        ``provider_tool_undeclared`` when the run starts.
+
+        A stored value that no longer reads is the narrowest list, never the
+        mode's."""
+        names = self.state().get("provider_tools")
+        if names is None:
+            return None
+        try:
+            return requested_provider_tools(names)
+        except HarnessError:
+            return []
+
+    def using_provider_tools(self, names: list[str] | None) -> Session:
+        """Narrow the provider tools this session's runs send to the ones
+        named; None for all the mode declares. Names only: a run cannot supply
+        a declaration, so it cannot add a tool or widen one's options. Anything
+        but a list of nonempty names is refused with
+        ``provider_tool_undeclared``."""
+        return self._write("provider_tools", requested_provider_tools(names))
 
     def state(self) -> dict[str, Any]:
         if self._cached_state is None:
