@@ -715,7 +715,11 @@ subagent start writes for its child (with their confirmation and undo, fenced
 by the lease of the parent run that makes the start), the budget it gives back
 (a child's delegation count, a run tree's or a plan's settle, a start's
 released tree hold), the task the completion tool closes, and its plan writes
-(the plan, the live-plans index). A refused write writes nothing. A budget
+(the plan, the live-plans index). A nested run (a subagent child, or a run a
+tool starts inside another run) also needs every enclosing run's lease: each is
+checked under its own lease lock, root first, before the write, so a child
+whose parent or root lost its lease writes nothing, its failure path (its
+delegation settle, its refunds, its rows) included. A refused write writes nothing. A budget
 debit is not fenced: a run that has lost its lease can still be charged for a
 step it started, never credited. A person's cancel flag, capabilities and the
 host's own writes outside a run are never fenced. `session.forget()` takes the

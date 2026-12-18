@@ -231,8 +231,8 @@ def test_a_parent_that_lost_its_lease_does_not_confirm_the_start(
 
     assert seen, "the start never committed"
     # Confirmation is the parent's write: the provisional mark stays. (The
-    # child's own delegation settle is fenced by the CHILD's lease, which
-    # nobody took, so its count is not part of this probe.)
+    # child's own delegation settle is covered by the nested-run tests
+    # below, so its count is not part of this probe.)
     after = durable.get(child_key)
     assert isinstance(after, dict) and "provisional" in after
 
@@ -597,7 +597,9 @@ def test_a_nested_runs_settle_is_refused_once_an_enclosing_run_lost_its_lease(
     assert child._durable.get(key) == before
 
 
-def test_a_nested_runs_write_holds_the_enclosing_leases_root_first(clock: list[int]) -> None:
+def test_a_nested_runs_write_holds_the_enclosing_leases_root_first(
+    clock: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
     root, child, _ = _nested()
     key = f"{child.key()}:child"
     child.claim_child_steps("run-1", 100, 300, True, lambda counted: 3)
@@ -612,11 +614,9 @@ def test_a_nested_runs_write_holds_the_enclosing_leases_root_first(clock: list[i
 
     with root.run_lease(60), child.run_lease(60):
         taken.clear()
-        store.with_lock = with_lock  # type: ignore[method-assign]
-        try:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "with_lock", with_lock)
             child.settle_child_steps("run-1", 1)
-        finally:
-            store.with_lock = real  # type: ignore[method-assign]
     assert taken == [f"{root.key()}:lease", f"{child.key()}:lease"]
     stored = child._durable.get(key)
     assert isinstance(stored, dict) and stored["child_steps"]["steps"] == 1

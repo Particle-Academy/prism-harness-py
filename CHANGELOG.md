@@ -20,6 +20,10 @@
   plan and live-plans index writes. Budget debits are not fenced: a run that
   has lost its lease can still be charged for a step it started, never
   credited. Host writes outside a run are not fenced.
+- A nested run's writes (a subagent child's, or a run started from a tool
+  inside another run) require every enclosing run's lease as well as its own,
+  checked root first under each lease's lock: once any enclosing run has lost
+  its lease, the nested run writes nothing, its failure path included.
 - `Session.forget()` takes the state's lock. A run's end is decided from the
   run as stored under that lock.
 - The session lock taken inside a live turn whose lease lapsed or was taken

@@ -149,6 +149,42 @@ class _TurnLease:
     token: str
     ttl_seconds: int
     run_id: str | None = None
+    #: The leases of the turns this one runs inside (a subagent child's
+    #: parent, that parent's own parent, ...), ROOT FIRST. A write this turn
+    #: makes as its own lands only while every one of them is held too.
+    enclosing: tuple[_TurnLease, ...] = ()
+
+    def key(self) -> str:
+        return f"{self.session.key()}:lease"
+
+    def held(self) -> bool:
+        """Whether this lease is still its turn's own and unexpired."""
+        return _holds(self.session._lock_store.get(self.key()), self.token)
+
+
+def _chain_held(enclosing: tuple[_TurnLease, ...]) -> bool:
+    """Whether every lease in ``enclosing`` is still held."""
+    return all(lease.held() for lease in enclosing)
+
+
+def _under_enclosing(enclosing: tuple[_TurnLease, ...], work: Callable[[], R]) -> R:
+    """Run ``work`` while every lease in ``enclosing`` is held: each one's
+    lease lock is taken, ROOT FIRST, and under it that lease is checked
+    (its token, unexpired). A lease is only taken, renewed or retaken under
+    that same lock, so none of them can change hands before ``work`` is
+    done. A lease found gone raises ``session_lock_lost`` and ``work`` never
+    runs. Every writer takes these locks in the same order (root down to the
+    turn's own), so two of them never wait on each other."""
+    if not enclosing:
+        return work()
+    first, rest = enclosing[0], enclosing[1:]
+
+    def checked() -> R:
+        if not first.held():
+            raise HarnessError.session_lock_lost()
+        return _under_enclosing(rest, work)
+
+    return _in_lease_lock(first.session._lock_store, first.key(), checked)
 
 
 #: The run leases this context's turns hold, by session key. A nested turn on
@@ -1705,7 +1741,11 @@ class Session:
         if self.key() in held:
             yield
             return
-        lease = _TurnLease(self, secrets.token_hex(16), max(1, int(ttl_seconds)))
+        # The turns this one runs inside, root first: a subagent child's
+        # writes need its parent's lease (and so on up) as well as its own.
+        lease = _TurnLease(
+            self, secrets.token_hex(16), max(1, int(ttl_seconds)), enclosing=tuple(held.values())
+        )
         store = self._lock_store
         key = f"{self.key()}:lease"
         beside: list[bool] = []
@@ -1736,21 +1776,28 @@ class Session:
             # longer this turn's, whether or not anyone took it since.
             return _holds(store.get(key), lease.token)
 
+        def all_ours() -> bool:
+            # This turn's lease and every enclosing turn's.
+            return _chain_held(lease.enclosing) and ours()
+
         wrote: list[bool] = []
 
         def fenced(write: Callable[[], Any], thread: bool) -> Any:
             # Every write the runtime makes as this turn's own, run under the
             # lease key's lock with the check that the lease is still ours
-            # (G-472 W2b): no worker can take it between the two.
+            # (G-472 W2b): no worker can take it between the two. A nested
+            # turn's write first holds every enclosing turn's lease lock,
+            # root first, each checked: a child whose parent lost its lease
+            # writes nothing, its failure path included.
             def checked() -> Any:
                 if thread:
                     wrote.append(True)
                 if not ours():
                     raise HarnessError.session_lock_lost()
-                # The store re-checks ``ours`` in its own write step.
-                return _under_lease(ours, write)
+                # The store re-checks the whole chain in its own write step.
+                return _under_lease(all_ours, write)
 
-            return _in_lease_lock(store, key, checked)
+            return _under_enclosing(lease.enclosing, lambda: _in_lease_lock(store, key, checked))
 
         def fence(write: Callable[[], Any]) -> Any:
             return fenced(write, True)
@@ -1858,8 +1905,12 @@ class Session:
 
             fence = _in_lease_lock(self._lock_store, lease_key, claim)
 
+            # Inside a live turn, the leases of the turns it runs inside
+            # fence this lock's writes too, root first.
+            enclosing = mine.enclosing if mine is not None else ()
+
             def still_held() -> bool:
-                return _holds(self._lock_store.get(lease_key), fence)
+                return _chain_held(enclosing) and _holds(self._lock_store.get(lease_key), fence)
 
             def held(write: Callable[[], Any]) -> Any:
                 def checked() -> Any:
@@ -1868,7 +1919,9 @@ class Session:
                     # The store re-checks the lease in its own write step.
                     return _under_lease(still_held, write)
 
-                return _in_lease_lock(self._lock_store, lease_key, checked)
+                return _under_enclosing(
+                    enclosing, lambda: _in_lease_lock(self._lock_store, lease_key, checked)
+                )
 
             entered = _LEASES.set(
                 {
