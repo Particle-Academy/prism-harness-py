@@ -840,3 +840,102 @@ def test_the_next_request_after_a_refusal_is_sent_with_nothing_unpaired(shape: s
         calls = {c["id"] for m in body for c in m.get("tool_calls") or []}
         results = {m.get("tool_call_id") for m in body if m.get("role") == "tool"}
         assert calls == results
+
+
+class _Calls(list[Any]):
+    """A list subclass of tool calls."""
+
+
+class _Shifty(dict[str, Any]):
+    """A tool call whose arguments read as other text on a second read."""
+
+    reads = 0
+
+    def __getitem__(self, key: Any) -> Any:
+        if key == "arguments":
+            _Shifty.reads += 1
+            return RAW if _Shifty.reads == 1 else "{}"
+        return super().__getitem__(key)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        # Reads through __getitem__ (self.get would be this method again).
+        return self[key] if key in self else default  # noqa: SIM401
+
+
+class _Serialised:
+    """A tool call that offers its own serialised forms."""
+
+    def __json__(self) -> dict[str, Any]:
+        return {"id": "fc_1", "name": "clock", "arguments": RAW, "result_id": "call_1"}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"id": "fc_1", "name": "clock", "arguments": "{}", "result_id": "call_1"}
+
+    def __str__(self) -> str:
+        return RAW
+
+
+def _refused_call() -> dict[str, Any]:
+    return {"id": "fc_1", "name": "clock", "arguments": RAW, "result_id": "call_1"}
+
+
+#: Host rows whose values are not plain data, each carrying a refused call's
+#: raw argument text: (tool_calls, additional_content).
+LIVE: dict[str, tuple[Any, Any]] = {
+    "tool-calls-list-subclass": (_Calls([_refused_call()]), {}),
+    "tool-call-changing-on-a-second-read": (
+        [_Shifty({"id": "fc_1", "name": "clock", "arguments": RAW, "result_id": "call_1"})],
+        {},
+    ),
+    "tool-call-with-its-own-serialiser": ([_Serialised()], {}),
+    "additional-content-as-text": ([_refused_call()], RAW),
+    "additional-content-as-a-list": ([_refused_call()], [_fc(RAW)]),
+    "additional-content-as-an-object": ([_refused_call()], _Serialised()),
+}
+
+
+@pytest.mark.parametrize("case", list(LIVE))
+def test_a_host_rows_live_values_never_store_or_send_a_refused_calls_raw_text(case: str) -> None:
+    calls, content = LIVE[case]
+    _Shifty.reads = 0
+    directory = tempfile.mkdtemp(prefix="prism-seal-live-")
+    session = (
+        _harness(directory)
+        .for_(Participant("User", 1))
+        .session("live")
+        .using_mode("chat")
+        .using_provider("openai")
+        .using_model("m")
+    )
+    try:
+        session.thread().record(
+            [
+                {
+                    "type": "assistant",
+                    "content": "",
+                    "tool_calls": calls,
+                    "additional_content": content,
+                }
+            ]
+        )
+    except HarnessError:
+        assert [text for text in _stored_strings(directory) if TOKEN in text] == []
+        return
+    assert [text for text in _stored_strings(directory) if TOKEN in text] == []
+    sent: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        sent.append(request)
+        return LlmResponse(text="done", finish_reason="stop")
+
+    runtime = AgentRuntime(
+        client=client,
+        tools=ToolRegistry().register(_Clock()),
+        modes=ModeRegistry(
+            {"default": "chat", "modes": {"chat": {"tools": ["clock"], "max_steps": 4}}}
+        ),
+    )
+    runtime.send(session, "Next.")
+    assert sent
+    assert all(TOKEN not in repr(request.messages) for request in sent)
+    assert [text for text in _stored_strings(directory) if TOKEN in text] == []
