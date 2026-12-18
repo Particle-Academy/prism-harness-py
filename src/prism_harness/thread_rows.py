@@ -2938,7 +2938,7 @@ def _canonical(value: Any) -> str:
     return json.dumps(comparable, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-#: The largest magnitude below which every integer has an exact float.
+#: Every integer of at most this magnitude has an exact float.
 _EXACT_FLOAT_INTEGERS = 2**53
 
 #: A fresh number for each key that must equal no other.
