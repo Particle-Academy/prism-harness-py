@@ -257,7 +257,11 @@ class Plans:
             return
         try:
             self.reconciled(session)
-        except Exception as failure:  # noqa: BLE001 - the decision is recorded either way
+        except Exception as failure:
+            # The decision is recorded either way; but a run that lost its
+            # lease is refused, as for any of its writes.
+            if harness_code(failure) == "session_lock_lost":
+                raise
             _report_quietly(failure)
 
     def context(self, session: Session, prompt: str, mode: str | None = None) -> str:

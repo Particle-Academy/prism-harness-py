@@ -34,6 +34,7 @@ from prism_harness.thread import (
     Thread,
     _as_run,
     _forget_as_run,
+    _forget_fenced,
     _put_as_run,
     _put_fenced,
     _under_lease,
@@ -427,14 +428,18 @@ class Session:
 
         Under the state's lock, the one every state write holds between its
         read and its write, so a forget and a state write apply one after the
-        other; and, made inside a run on this session, fenced by its lease."""
+        other; and, made inside a run on this session, fenced by its lease.
+        The fence is taken OUTSIDE the state lock, as every state write takes
+        it, so a forget and a fenced write never wait on each other."""
         self._assert_writable()
         key = self._ephemeral_key()
 
         def drop() -> None:
-            _forget_as_run(self.key(), self._ephemeral, key)
+            self._lock_store.with_lock(
+                f"{key}:write", lambda: _forget_fenced(self._ephemeral, key), 10, 5
+            )
 
-        self._lock_store.with_lock(f"{key}:write", drop, 10, 5)
+        _as_run(self.key(), drop)
         self._cached_state = None
         return self
 
