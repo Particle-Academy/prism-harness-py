@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, ParamSpec, TypeVar
 
+from prism_harness.errors import HarnessError
 from prism_harness.tool_arguments import arguments_as_json, usable_arguments
 from prism_harness.tool_policy import args_digest
 
@@ -2582,17 +2583,31 @@ NOT_THE_APPROVED_CALL = (
 
 
 def binding_digest(arguments: object) -> str:
-    """The digest a binding names for ``arguments``: of the decoded value when
-    they are stored as a JSON string, and of ``{}`` for anything that is not
-    an object or an array."""
+    """The digest a binding names for ``arguments`` (:func:`args_digest`):
+    of the decoded value when they are stored as a JSON string, and of
+    ``{}`` for anything else that is not an object or an array.
+
+    Argument text that is not JSON (it does not parse, or carries NaN or
+    Infinity) cannot be bound: refused ``malformed_tool_call_arguments``."""
     if isinstance(arguments, str):
         try:
-            arguments = json.loads(arguments)
-        except ValueError:
-            arguments = {}
+            arguments = json.loads(arguments, parse_constant=_not_json)
+        except (ValueError, RecursionError):
+            raise HarnessError.malformed_tool_call_arguments() from None
     if not isinstance(arguments, (dict, list)):
         arguments = {}
-    return args_digest(arguments)
+    try:
+        return args_digest(arguments)
+    except (TypeError, ValueError, RecursionError):
+        raise HarnessError.malformed_tool_call_arguments() from None
+
+
+def _binding_digest_or_none(arguments: object) -> str | None:
+    """:func:`binding_digest`, or None for arguments no approval can bind."""
+    try:
+        return binding_digest(arguments)
+    except HarnessError:
+        return None
 
 
 def bound_step(row: dict[str, Any]) -> dict[str, Any]:
@@ -2623,7 +2638,9 @@ def bound_step(row: dict[str, Any]) -> dict[str, Any]:
             taken.add(index)
             bare[CALL_BINDING] = {
                 "tool_name": _text(calls[index].get("name")),
-                "args_digest": binding_digest(calls[index].get("arguments")),
+                # None for arguments that cannot be bound: such a binding
+                # never binds a call.
+                "args_digest": _binding_digest_or_none(calls[index].get("arguments")),
             }
         requests.append(bare)
     return {**row, "tool_approval_requests": requests}
@@ -2643,9 +2660,9 @@ def binds(request: Mapping[str, Any], call: Mapping[str, Any], held: object = No
     name, digest = binding.get("tool_name"), binding.get("args_digest")
     if not isinstance(name, str) or not isinstance(digest, str):
         return False
-    if name != call.get("name") or digest != binding_digest(call.get("arguments")):
+    if name != call.get("name") or digest != _binding_digest_or_none(call.get("arguments")):
         return False
-    return held is None or digest == binding_digest(held)
+    return held is None or digest == _binding_digest_or_none(held)
 
 
 @_reading
