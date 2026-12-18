@@ -1432,7 +1432,10 @@ def requested_step(rows: Sequence[Mapping[str, Any]]) -> int | None:
             for request in _dicts(row.get("tool_approval_requests"))
             if not ix.asked_earlier(request.get("approval_id"), index)
         ]
-        return index if asked or asked_apart else None
+        # A NEW step that asks again under an id an earlier step asked for,
+        # about a call that is not that earlier call, asked for that call
+        # with no decision: it is the paused step, as any undecided step is.
+        return index if asked or asked_apart or held_calls(rows, index) else None
     return None
 
 
@@ -2375,6 +2378,66 @@ def step_requests(
     pairs = paired_requests(assistant, ran)
     ix.requests[index] = pairs
     return list(pairs)
+
+
+@_reading
+def held_calls(rows: Sequence[Mapping[str, Any]], index: int) -> dict[int, str]:
+    """The calls of the step at ``rows[index]`` that are HELD, by call index,
+    each with the approval id its request carries.
+
+    A request whose approval id an earlier row already asked for asks for
+    nothing (:func:`step_requests`), so no decision recorded under that id
+    ever answers it. When the call it names is not the call the earlier
+    request was for (another id, tool or arguments: not a copy), the step is
+    a NEW one asking again under a reused id. That call is held: gated, with
+    NO decision. The step parks as any step with an undecided gated call
+    does, no decision can be recorded for it under the reused id, and a
+    resume answers it as undecided; it never runs. A call that already has an
+    outcome, or started, is not held."""
+    row = rows[index]
+    if not is_tool_step(row):
+        return {}
+    ix = _index(rows)
+    reused = [
+        (request, call)
+        for request, call in paired_requests(row)
+        if call is not None and ix.asked_earlier(request.get("approval_id"), index)
+    ]
+    if not reused:
+        return {}
+    calls = step_calls(row)
+    done = set(call_results(calls, owned_rows(rows, index))) | set(started_calls(rows, index))
+    held: dict[int, str] = {}
+    for request, call in reused:
+        approval = request["approval_id"]
+        if call in done or _copy_key(calls[call]) == _asked_for(rows, approval):
+            continue
+        held.setdefault(call, approval)
+    return held
+
+
+def _asked_for(rows: Sequence[Mapping[str, Any]], approval: str) -> tuple[str, str, str] | None:
+    """The identity (:func:`_copy_key`) of the call the FIRST request for
+    ``approval`` was issued for, or None when that request names no call of
+    its own step (a 0.1.0 request row, a request paired with nothing)."""
+    first = _index(rows).first_ask.get(approval)
+    if first is None or not is_tool_step(rows[first]):
+        return None
+    calls = step_calls(rows[first])
+    for request, call in step_requests(rows, first):
+        if call is not None and request.get("approval_id") == approval:
+            return _copy_key(calls[call])
+    return None
+
+
+@_reading
+def held_approval_ids(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    """The approval ids of the paused step's HELD calls (:func:`held_calls`):
+    the step is paused on them, and none of them can be decided."""
+    index = requested_step(rows)
+    if index is None:
+        return []
+    return list(dict.fromkeys(held_calls(rows, index).values()))
 
 
 @_reading
