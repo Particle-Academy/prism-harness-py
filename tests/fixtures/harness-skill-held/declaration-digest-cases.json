@@ -1,0 +1,131 @@
+{
+  "format": "harness-declaration-digest-v1",
+  "note": "The digest of a skill's tool declaration: what a parking run stores beside each skill it read, so that a skill releases a held tool only with the declaration it had when it was read. Each case is a list of tool names as a skill declares them (order, repeats and case as written). Each language reports the digest its harness computes for that list, as 64 lowercase hex characters. The reference form: the distinct names, sorted by their UTF-8 bytes, encoded as a compact JSON array with neither slashes nor non-ASCII characters escaped, then SHA-256 of those bytes. same_as names a case whose list holds the same distinct names, so the two digests must be equal; differs_from names one whose distinct names differ, so the two must differ. Both are checked on every language's own output. expected_by_language holds, for every language, that language's OWN recorded digest (null: not yet recorded, and the language fails until it is); a value is never copied from another language's recording. agrees is true only when every language has a recorded value and the values are identical; the oracle recomputes it.",
+  "languages": [
+    "php",
+    "ts",
+    "py"
+  ],
+  "cases": [
+    {
+      "id": "one-tool",
+      "tools": [
+        "booking"
+      ],
+      "expected_by_language": {
+        "php": "ff0601ab34e6419ef2e689a3c2135199e908447a7ec8ff7950147a1dadca1fcf",
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "repeated-and-unordered",
+      "tools": [
+        "search",
+        "booking",
+        "search"
+      ],
+      "same_as": "sorted-distinct",
+      "expected_by_language": {
+        "php": "69562b4a03fd8d1918f9edb5001989814ec612de2789f25a69162ff4c31f53d3",
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "sorted-distinct",
+      "tools": [
+        "booking",
+        "search"
+      ],
+      "differs_from": "one-tool",
+      "expected_by_language": {
+        "php": "69562b4a03fd8d1918f9edb5001989814ec612de2789f25a69162ff4c31f53d3",
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "empty",
+      "tools": [],
+      "differs_from": "one-tool",
+      "expected_by_language": {
+        "php": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "dotted-and-cased",
+      "tools": [
+        "travel.book",
+        "Booking",
+        "booking"
+      ],
+      "differs_from": "dotted-lowercase",
+      "expected_by_language": {
+        "php": "15bf04c0c6aafc2c639157469d2fc9ae3f649f1bc80b45270d7196556ed370dd",
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "dotted-lowercase",
+      "tools": [
+        "travel.book",
+        "booking"
+      ],
+      "expected_by_language": {
+        "php": "bac21efba10aaf5a525f4c5aa7eee38fe879f228e746759fcc5cec0f3521eca1",
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "slash-and-non-ascii",
+      "tools": [
+        "travel/book",
+        "café"
+      ],
+      "expected_by_language": {
+        "php": "3396b27f5e0b5b5b05070c42754bee04caa818db6b325a12a56986b09f1530d3",
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "outside-the-basic-plane",
+      "tools": [
+        "😀",
+        "～"
+      ],
+      "same_as": "outside-the-basic-plane-reversed",
+      "expected_by_language": {
+        "php": "9a724211eab8236cfe6086aa3cc64ae0b664d65372db396e922766a75408b877",
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "outside-the-basic-plane-reversed",
+      "tools": [
+        "～",
+        "😀"
+      ],
+      "expected_by_language": {
+        "php": "9a724211eab8236cfe6086aa3cc64ae0b664d65372db396e922766a75408b877",
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    }
+  ]
+}
