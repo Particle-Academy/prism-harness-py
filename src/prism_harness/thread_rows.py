@@ -16,12 +16,13 @@ import math
 import operator
 import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, ParamSpec, TypeVar
 
 from prism_harness.blank_turns import PLACEHOLDER, ROW_BLANK, ROW_ORIGIN, ROW_REASON
-from prism_harness.tool_arguments import usable_arguments
+from prism_harness.tool_arguments import arguments_as_json, usable_arguments
 from prism_harness.tool_policy import args_digest
 
 __all__ = [
@@ -39,6 +40,7 @@ __all__ = [
     "ended_by_start_row",
     "is_tool_step",
     "last_tool_step",
+    "placed_rows",
     "placed_view",
     "requested_step",
     "thread_view",
@@ -53,7 +55,12 @@ _R = TypeVar("_R")
 
 def _reading(reader: Callable[_P, _R]) -> Callable[_P, _R]:
     """A public reader: the scope of one top-level call, inside which the
-    index of a list is checked once (see :func:`_index`)."""
+    index of a list is checked once (see :func:`_index`).
+
+    Readers MUST stay synchronous (G-387 round 18, A12): the per-call index
+    cache is thread-local and scoped by call depth, so a reader that awaited,
+    or handed its rows to another thread mid-call, could read an index
+    another call built for a list since changed in place."""
 
     @functools.wraps(reader)
     def read(*args: _P.args, **kwargs: _P.kwargs) -> _R:
@@ -98,22 +105,27 @@ def assistant_row(
     additional_content: Mapping[str, Any] | None = None,
     approval_requests: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
+    def stored(call: ToolCallInput) -> dict[str, Any]:
+        # Never a conversion that could spread a string or a list into a map
+        # (``dict(["ab"])`` is ``{"a": "b"}``): arguments that are not a map
+        # of named values are stored as the core marker, flagged.
+        usable = usable_arguments(call.arguments)
+        row = {
+            "id": call.id,
+            "name": call.name,
+            "arguments": {} if usable is None else usable,
+            "result_id": call.result_id,
+            "reasoning_id": call.reasoning_id,
+            "reasoning_summary": list(call.reasoning_summary)
+            if call.reasoning_summary is not None
+            else None,
+        }
+        return as_stored_call(row) if usable is None else row
+
     return {
         "type": "assistant",
         "content": content,
-        "tool_calls": [
-            {
-                "id": call.id,
-                "name": call.name,
-                "arguments": dict(call.arguments),
-                "result_id": call.result_id,
-                "reasoning_id": call.reasoning_id,
-                "reasoning_summary": list(call.reasoning_summary)
-                if call.reasoning_summary is not None
-                else None,
-            }
-            for call in tool_calls
-        ],
+        "tool_calls": [stored(call) for call in tool_calls],
         "additional_content": dict(additional_content or {}),
         "tool_approval_requests": [dict(request) for request in approval_requests],
     }
@@ -123,7 +135,8 @@ def tool_result_entry(call: ToolCallInput, result: str) -> dict[str, Any]:
     return {
         "tool_call_id": call.id,
         "tool_name": call.name,
-        "args": dict(call.arguments),
+        # Never spread (see assistant_row): unusable arguments are {}.
+        "args": usable_arguments(call.arguments) or {},
         "result": result,
         "tool_call_result_id": call.result_id,
         "artifacts": [],
@@ -190,6 +203,16 @@ def thread_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 
 @_reading
+def placed_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The thread as a READER takes it (the PHP reference's placed rows):
+    :func:`placed_view` except that the open calls of a step at the TAIL of
+    the thread (nothing follows it) are left open. Nothing has answered them
+    yet; every request answers them (:func:`placed_view`): a resume sends
+    :data:`INTERRUPTED_RESULT`, and a new message's supersede stores the
+    replaced result first (G-387 round 18, the thr-0055 tail)."""
+    return _placed(rows, open_tail=True)
+
+
 def placed_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """The thread as a PROVIDER is sent it (G-387 round 15), the PHP
     reference's ``placedRows()`` then the fold of :func:`thread_view`, over
@@ -215,11 +238,63 @@ def placed_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
       thinking and empty document included; and no row mark is sent.
       Applied to what was stored, so the request after a blank step and
       every later replay of it send the same bytes."""
+    return _placed(rows, open_tail=False)
+
+
+#: Set while :func:`placed_rows` / :func:`placed_view` build what a reader
+#: and a request are shown: a call with unusable arguments is shown as
+#: stored (:func:`as_stored_call`). Every other reader keeps reading
+#: such a call as ``{}`` (and refuses to run it).
+_PLACING: ContextVar[bool] = ContextVar("_PLACING", default=False)
+
+
+#: How unusable arguments are STORED and shown (G-387 round 18, thr-0055;
+#: the reference core's ``ToolCall::UNUSABLE_ARGUMENTS_RECORD``, spelled the
+#: same): a text no JSON reader accepts, repaired or not, beside
+#: ``arguments_malformed: true``. The model's own text is never kept, and the
+#: record fails closed if it is ever read back into a call.
+UNUSABLE_ARGUMENTS_RECORD = "]"
+
+
+def malformed_arguments(call: Mapping[str, Any]) -> bool:
+    """Whether a stored call's arguments are unusable: flagged
+    ``arguments_malformed`` (whatever arguments it carries, as core reads
+    such a record), or not readable as a map of named values."""
+    return (
+        call.get("arguments_malformed") is True or usable_arguments(call.get("arguments")) is None
+    )
+
+
+def as_stored_call(call: dict[str, Any]) -> dict[str, Any]:
+    """``call`` (an ``assistant_row`` call whose arguments are unusable) as
+    it is stored and shown: :data:`UNUSABLE_ARGUMENTS_RECORD` and
+    ``arguments_malformed``, in the reference's key order. A client must not
+    send such a call as it is."""
+    shown: dict[str, Any] = {}
+    for key, value in call.items():
+        if key == "arguments":
+            shown["arguments"] = UNUSABLE_ARGUMENTS_RECORD
+            shown["arguments_malformed"] = True
+        elif key != "arguments_malformed":
+            shown[key] = value
+    return shown
+
+
+def _placed(rows: Sequence[Mapping[str, Any]], open_tail: bool) -> list[dict[str, Any]]:
+    if not _PLACING.get():
+        placing = _PLACING.set(True)
+        try:
+            return _placed(rows, open_tail)
+        finally:
+            _PLACING.reset(placing)
+    # A host's exact copy of a call is no call (G-418), for every reader
+    # below as for the replay; :meth:`Thread.rows` already reads it so.
+    rows = without_copied_calls(rows)
     placed: list[Mapping[str, Any]] = []
     # Every approval id a row before this one asked for, folded as the rows
     # go by (G-387 round 16: one pass, never a rescan per row).
     before: set[str] = set()
-    for row in _replayed_rows(rows):
+    for row in _replayed_rows(rows, open_tail):
         original = row
         if row.get("type") == "assistant" and row.get(ROW_BLANK) is True:
             row = assistant_row(PLACEHOLDER, [])
@@ -237,7 +312,711 @@ def placed_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 }
         before |= _asks(original)
         placed.append(row)
-    return _as_decided(_folded(placed), rows)
+    return _as_decided(_folded(_assigned(_provider_items(placed)), assigned=True), rows)
+
+
+def _assigned(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The placed rows with each step's results cut to what is SENT (G-387
+    round 18, A3: one assignment for readers and for what is sent): every
+    result in a step's segment is given the call every reader gives it
+    (:func:`call_results`' per-row rule, carried across the segment's result
+    rows), and only the FIRST result per call is kept, with that call's ids.
+    A result whose call already has one (a repeated result), or that answers
+    no call of the step, is not sent; it stays stored. Results before any
+    step are left as they are."""
+    out: list[Mapping[str, Any]] = []
+    step: list[dict[str, Any]] | None = None
+    matched: dict[int, dict[str, Any]] = {}
+    for row in placed:
+        if row.get("type") == "assistant" and is_tool_step(row):
+            normalised = _normalise(row, [])
+            step = normalised["tool_calls"] if normalised is not None else None
+            matched = {}
+            out.append(row)
+            continue
+        raw = row.get("tool_results")
+        if step is None or row.get("type") != "tool_result" or not isinstance(raw, list):
+            out.append(row)
+            continue
+        normalised = _normalise(row, [])
+        entries = normalised["tool_results"] if normalised is not None else []
+        kept: list[Any] = []
+        assigned = _assign_row(step, entries, matched)
+        for stored, entry, at in zip(_dicts(raw), entries, assigned, strict=True):
+            if at is None or at in matched:
+                continue
+            matched[at] = entry
+            call = step[at]
+            # Sent as its call's: the call's ids AND its tool name (G-387
+            # round 18, A11), so a result the id-only last resort paired is
+            # paired right by a provider that pairs by name too.
+            kept.append(
+                {
+                    **stored,
+                    "tool_call_id": _text(call.get("id")),
+                    "tool_name": _text(call.get("name")),
+                    "tool_call_result_id": _nullable_text(call.get("result_id")),
+                }
+            )
+        out.append({**row, "tool_results": kept})
+    return out
+
+
+def without_copied_calls(rows: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[str, Any]]:
+    """The rows with every HOST call that is a copy removed (G-418; the PHP
+    reference's ``ProviderItems::withoutCopiedCalls()``, applied before every
+    reader and the replay).
+
+    A host assistant row's tool call is a COPY when an EARLIER assistant row
+    (the runtime's or a host's; never a later row) carries a call with the
+    same non-empty id, the same tool name and the same canonical arguments,
+    whether that earlier call is still open or already answered: sent again,
+    its id would appear twice, and a provider that requires unique ids
+    refuses every later request of the session. A call reusing an id with
+    another tool or other arguments is always another call (G-392); two
+    identical calls in ONE row are both calls (a row's keys count only after
+    it). The runtime's own rows are never copies.
+
+    A copy is removed from the row's ``tool_calls`` (the row keeps the
+    rest); every approval request naming its id and no kept call goes too;
+    and the row's ``output_items`` and ``content_blocks`` go (no longer its
+    own). A row left with no call is no row at all when it has no text, or
+    when it re-carries an approval id or a provider item id an earlier row
+    carries (a copy of that whole row): it neither ends a paused step nor is
+    sent. (It is kept in place emptied, so the rows match the stored entries
+    index for index.) One left with its own text only is a text row, not a
+    step. Results
+    after it belong to the step before it, where the fold answers each call
+    once. Unchanged rows are the same objects."""
+    carried: dict[tuple[str, str, str], int] = {}
+    asked_ids: set[str] = set()
+    item_ids: set[str] = set()
+    out: list[Mapping[str, Any]] = []
+    any_changed = False
+    for row in rows:
+        listed = row.get("tool_calls")
+        if row.get("type") != "assistant" or not isinstance(listed, list):
+            out.append(row)
+            continue
+        extra = row.get("additional_content")
+        content = extra if isinstance(extra, dict) else {}
+        asked = [
+            _scalar(request.get("approval_id"))
+            for request in _dicts(row.get("tool_approval_requests"))
+            if _is_scalar(request.get("approval_id"))
+        ]
+        items = _content_ids(content)
+        copies_state = any(a in asked_ids for a in asked) or any(i in item_ids for i in items)
+        harness = row.get(HARNESS) is True
+        kept: list[Any] = []
+        dropped: list[str] = []
+        own: dict[tuple[str, str, str], int] = {}
+        for call in listed:
+            key = _copy_key(call)
+            if not harness and key is not None and key in carried:
+                dropped.append(key[0])
+                continue
+            if key is not None:
+                own[key] = own.get(key, 0) + 1
+            kept.append(call)
+        for key, count in own.items():
+            carried[key] = carried.get(key, 0) + count
+        asked_ids.update(asked)
+        item_ids.update(items)
+        if not dropped:
+            out.append(row)
+            continue
+        any_changed = True
+        text = row["content"] if isinstance(row.get("content"), str) else ""
+        whole_copy = not kept and (copies_state or text.strip() == "")
+        kept_ids = {_text(call.get("id")) for call in kept if isinstance(call, dict)}
+        changed: dict[str, Any] = {**row, "tool_calls": kept}
+        requests = row.get("tool_approval_requests")
+        if isinstance(requests, list):
+            changed["tool_approval_requests"] = [
+                request
+                for request in requests
+                if not (
+                    isinstance(request, dict)
+                    and _is_scalar(request.get("tool_call_id"))
+                    and _scalar(request.get("tool_call_id")) in dropped
+                    and _scalar(request.get("tool_call_id")) not in kept_ids
+                )
+            ]
+        if isinstance(extra, dict):
+            changed["additional_content"] = {
+                key: value
+                for key, value in extra.items()
+                if key not in ("output_items", "content_blocks")
+            }
+        if whole_copy:
+            # Nothing but a copy: no row. It stays in place as the inert
+            # :data:`COPIED_ROW` (no call, no text, no request, no turn), so
+            # the rows still match the stored entries index for index: no
+            # reader counts it (a row that is not a turn is skipped, as a
+            # system note is), no write is superseded by it, and it is never
+            # sent (:func:`_provider_items`).
+            out.append({"type": COPIED_ROW})
+            continue
+        out.append(changed)
+    return out if any_changed else rows
+
+
+#: The type a host row that is nothing but a copy reads as
+#: (:func:`without_copied_calls`): no row for any reader, never sent.
+COPIED_ROW = "harness_copied_row"
+
+
+def as_ran(row: dict[str, Any]) -> dict[str, Any]:
+    """An assistant row as it is STORED: each call as what ran, in the row
+    and in its tool-call items (G-387 round 18, thr-0056 and G-494; the PHP
+    reference's ``UnusableArguments::sealed``).
+
+    A call whose arguments are usable is stored with the decoded canonical
+    object (``""``, ``null``, ``[]``, ``{}`` and ``0`` are ``{}``); one
+    whose arguments are not is stored as :data:`UNUSABLE_ARGUMENTS_RECORD`,
+    flagged ``arguments_malformed``. No raw argument text is kept.
+
+    The row's provider-native lists (``output_items``, ``content_blocks``,
+    ``tool_calls``) are sealed by TYPE and IDENTITY, never by value. The
+    tool-call items are an OpenAI ``function_call`` (``arguments``), an
+    Anthropic ``tool_use`` (``input``, ``partial_json``) and a Chat
+    Completions ``function`` entry, each with a nested ``function.arguments``
+    read too; a field holding ``null`` is left alone. An item belongs to the
+    call its provider ties it to (:func:`_owner`). A field a provider reads
+    the call from (an item's own fields; the nested one only on a Chat
+    Completions entry) that carries arguments that cannot be used marks its
+    call too. Each field then takes what ran in the form the provider
+    carries it: the canonical JSON text (:func:`arguments_as_json`) where it
+    held a string, the object otherwise, the marker for a marked call; a
+    field of an item naming no call is sealed from its own value the same
+    way. Every argument-carrying field of a tool-call item is sealed
+    (``arguments``, ``input``, ``partial_json``, ``function.arguments``),
+    not only the ones its type is read from. Identity beats the type label
+    for a malformed call: any item of those lists whose ``id`` or
+    ``call_id`` names such a call, whatever its type, has every such field
+    sealed to the marker. Every other item and value, a free-text custom tool
+    input naming no call or an unrelated ``{}`` included, is kept exactly.
+    The refused calls are closed over the items, fail closed: an item of any
+    type whose ``id`` or ``call_id`` names a refused call, or that carries a
+    deciding field that cannot be used (the marker included), refuses every
+    call it names, until nothing changes. So sealing a sealed row changes
+    nothing, and the order of items or calls never does.
+    Any other row unchanged."""
+    if row.get("type") != "assistant":
+        return row
+    listed = row.get("tool_calls")
+    if not isinstance(listed, list):
+        return row
+    calls = [call if isinstance(call, dict) else {} for call in listed]
+    extra = row.get("additional_content")
+    content: dict[str, Any] = dict(extra) if isinstance(extra, dict) else {}
+
+    # Each call item's fields, the call each belongs to, and whether a field
+    # the call is read from carries arguments that cannot be used.
+    slots: list[tuple[str, int, tuple[str, ...], int | None, Any]] = []
+    # Every other item of the lists: sealed only if it names a call that
+    # turns out malformed (identity beats the type label, round 18).
+    others: list[tuple[str, int, dict[str, Any]]] = []
+    claimed: set[int] = set()
+    # Every item of the lists, and whether it carries a deciding field that
+    # cannot be used.
+    naming: list[tuple[dict[str, Any], bool]] = []
+    for name in _ITEM_LISTS:
+        items = content.get(name)
+        if not isinstance(items, list):
+            continue
+        for at, item in enumerate(items):
+            kind = item.get("type") if isinstance(item, dict) else None
+            if not isinstance(item, dict):
+                continue
+            if not isinstance(kind, str) or kind not in _CALL_ITEMS:
+                others.append((name, at, item))
+                naming.append((item, False))
+                continue
+            owner = _owner(item, kind, calls, claimed)
+            # Every argument-carrying field of a tool-call item is sealed;
+            # only the ones its type is read from decide the call.
+            fields: list[tuple[tuple[str, ...], Any, bool]] = [
+                ((field,), item[field], field in _CALL_ITEMS[kind])
+                for field in _ARGUMENT_FIELDS
+                if item.get(field) is not None
+            ]
+            function = item.get("function")
+            if isinstance(function, dict) and function.get("arguments") is not None:
+                # A Chat Completions entry's call is read from here; on any
+                # other item it is a copy, never what decides the call.
+                fields.append(
+                    (("function", "arguments"), function["arguments"], kind == "function")
+                )
+            bad = False
+            for path, value, decides in fields:
+                # A deciding field that cannot be used (the seal's own marker
+                # included) refuses every call the item names (below).
+                if decides and usable_arguments(value) is None:
+                    bad = True
+                slots.append((name, at, path, owner, value))
+            naming.append((item, bad))
+
+    # The refused calls, closed over the items (fail closed): a call whose
+    # own arguments cannot be used, then, until nothing changes, every call
+    # named by an item that names a refused call or carries a deciding field
+    # that cannot be used. An item naming a usable call and a refused one
+    # refuses both, so a sealed row seals to itself and the outcome never
+    # depends on the order of items or calls.
+    refused = {k for k, call in enumerate(calls) if _unusable_in_itself(call)}
+    names = [
+        (
+            {
+                k
+                for identity in _identities(item)
+                for k, call in enumerate(calls)
+                if identity in (call.get("id"), call.get("result_id"))
+            },
+            bad,
+        )
+        for item, bad in naming
+    ]
+    grown = True
+    while grown:
+        grown = False
+        for named, bad in names:
+            if (bad or named & refused) and not named <= refused:
+                refused |= named
+                grown = True
+
+    stored: list[Any] = []
+    ran: list[Any] = []
+    for k, (given, call) in enumerate(zip(listed, calls, strict=True)):
+        if not isinstance(given, dict):
+            stored.append(given)
+            ran.append(None)
+            continue
+        usable = None if k in refused else usable_arguments(call.get("arguments"))
+        if usable is None:
+            stored.append(as_stored_call(call))
+        else:
+            stored.append({**call, "arguments": usable})
+        ran.append(usable)
+
+    marked = {
+        identity
+        for call, what in zip(calls, ran, strict=True)
+        if what is None
+        for identity in (call.get("id"), call.get("result_id"))
+        if isinstance(identity, str) and identity != ""
+    }
+    # Identity beats ownership for a malformed call: a call item whose id or
+    # call_id names one, either way round (its id the call's result id, its
+    # call_id the call's id), is sealed even when no call owns it or a usable
+    # call does. Ownership itself is never crossed.
+    slots = [
+        (name, at, path, -1, value)
+        if any(identity in marked for identity in _identities(content[name][at]))
+        else (name, at, path, owner, value)
+        for name, at, path, owner, value in slots
+    ]
+    for name, at, item in others:
+        if not any(identity in marked for identity in _identities(item)):
+            continue  # a separate item (a custom tool's free text, say): as it came
+        for field in _ARGUMENT_FIELDS:
+            if item.get(field) is not None:
+                slots.append((name, at, (field,), -1, item[field]))
+        function = item.get("function")
+        if isinstance(function, dict) and function.get("arguments") is not None:
+            slots.append((name, at, ("function", "arguments"), -1, function["arguments"]))
+
+    sealed_lists: dict[str, list[Any]] = {}
+    for name, at, path, owner, value in slots:
+        # -1: an item that names a malformed call, whatever its type.
+        what = None if owner == -1 else ran[owner] if owner is not None else usable_arguments(value)
+        if what is None:
+            form: Any = UNUSABLE_ARGUMENTS_RECORD
+        elif isinstance(value, str):
+            form = arguments_as_json(what)
+        else:
+            form = what
+        items = sealed_lists.setdefault(name, list(content[name]))
+        item = dict(items[at])
+        if len(path) == 1:
+            item[path[0]] = form
+        else:
+            item[path[0]] = {**item[path[0]], path[1]: form}
+        items[at] = item
+    sealed = {**row, "tool_calls": stored}
+    if sealed_lists:
+        sealed["additional_content"] = {**content, **sealed_lists}
+    return sealed
+
+
+#: The provider-native lists of a row's additional content.
+_ITEM_LISTS = ("output_items", "content_blocks", "tool_calls")
+
+#: Every field of an item that can carry a call's arguments (a nested
+#: ``function.arguments`` besides).
+_ARGUMENT_FIELDS = ("arguments", "input", "partial_json")
+
+#: The tool-call item types, with their own argument fields (a nested
+#: ``function.arguments`` is read on every one).
+_CALL_ITEMS: dict[str, tuple[str, ...]] = {
+    "function_call": ("arguments",),
+    "tool_use": ("input", "partial_json"),
+    "function": (),
+}
+
+
+def _owner(
+    item: Mapping[str, Any], kind: str, calls: list[dict[str, Any]], claimed: set[int]
+) -> int | None:
+    """The call an item belongs to, tied the way its provider ties them: a
+    Responses item by ``call_id`` (the call's result id), then by ``id``; an
+    Anthropic block or a Chat Completions entry by ``id``. When calls repeat
+    an identity, each item takes the first such call no earlier item took
+    (all taken: the first)."""
+    keys = (("call_id", "result_id"), ("id", "id")) if kind == "function_call" else (("id", "id"),)
+    for field, of in keys:
+        name = item.get(field)
+        if not isinstance(name, str) or name == "":
+            continue
+        first: int | None = None
+        for k, call in enumerate(calls):
+            if call.get(of) != name:
+                continue
+            if first is None:
+                first = k
+            if k not in claimed:
+                claimed.add(k)
+                return k
+        if first is not None:
+            return first
+    return None
+
+
+def _unusable_in_itself(call: Mapping[str, Any]) -> bool:
+    """Whether a call's own arguments (or its own flag) say it cannot run,
+    whatever any provider item carries."""
+    return (
+        call.get("arguments_malformed") is True or usable_arguments(call.get("arguments")) is None
+    )
+
+
+def _identities(item: Mapping[str, Any]) -> list[str]:
+    """Every identity an item names that a call could be keyed by."""
+    return [
+        item[field]
+        for field in ("id", "call_id")
+        if isinstance(item.get(field), str) and item[field] != ""
+    ]
+
+
+#: The key on a parked step's row listing the calls whose tool no source
+#: supplied when the step parked (G-387 round 18, G-493): ``{"tool_call_id",
+#: "approval_id"}`` entries, keyed by identity and never by position, so a
+#: copy dropped from the step's reading never shifts one onto another call.
+#: Written only by the harness, with the park row; a host's value is replaced.
+UNSUPPLIED_AT_PARK = "harness_unsupplied"
+
+#: What :func:`unsupplied_at_park` reads a flag that is not a list of entries
+#: as: every call unsupplied (fail closed).
+EVERY_CALL_UNSUPPLIED = "every_call"
+
+
+def unsupplied_at_park(
+    rows: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, str | None]] | str | None:
+    """The calls of the paused step whose tool no source supplied when it
+    parked, as ``(call id, approval id or None)``: None for a step stored
+    without the record (an earlier build: judged by the offer at the resume),
+    :data:`EVERY_CALL_UNSUPPLIED` for a record that cannot be read.
+
+    The record is read on THE paused step's own stored row, the one
+    :func:`requested_step` selects (never a row found by its approval ids,
+    which a later copy of the step shares), its requests the objects among
+    them as every reader takes them."""
+    at = requested_step(rows)
+    if at is None:
+        return None
+    stored = rows[at]
+    requests = _dicts(stored.get("tool_approval_requests"))
+    if not requests or UNSUPPLIED_AT_PARK not in stored:
+        return None
+    flag = stored[UNSUPPLIED_AT_PARK]
+    if not isinstance(flag, list):
+        return EVERY_CALL_UNSUPPLIED
+    # As the PHP reference reads it (``UnsuppliedAtPark::named``): an entry
+    # must name a call of the step as read, and its approval, when not null,
+    # must be one asked for that call; any entry that does not fails closed.
+    calls = {call.get("id") for call in step_calls(stored) if isinstance(call.get("id"), str)}
+    asked: dict[str, set[str]] = {}
+    for request in requests:
+        if (
+            isinstance(request, dict)
+            and isinstance(request.get("approval_id"), str)
+            and isinstance(request.get("tool_call_id"), str)
+        ):
+            asked.setdefault(request["approval_id"], set()).add(request["tool_call_id"])
+    entries: list[tuple[str, str | None]] = []
+    for entry in flag:
+        if not isinstance(entry, dict) or "approval_id" not in entry:
+            return EVERY_CALL_UNSUPPLIED
+        call, approval = entry.get("tool_call_id"), entry["approval_id"]
+        if not isinstance(call, str) or call not in calls:
+            return EVERY_CALL_UNSUPPLIED
+        if approval is not None and (
+            not isinstance(approval, str) or call not in asked.get(approval, set())
+        ):
+            return EVERY_CALL_UNSUPPLIED
+        entries.append((call, approval))
+    return entries
+
+
+def park_record_contradicts(rows: Sequence[Mapping[str, Any]], names: Collection[str]) -> bool:
+    """Whether the paused step's record of unsupplied calls leaves out a call
+    whose tool is outside ``names``, the tool names its own row recorded it
+    offered: the writer records every such call, so a record that does not
+    was not written by it."""
+    at = requested_step(rows)
+    parked = unsupplied_at_park(rows)
+    if at is None or not isinstance(parked, list):
+        return False
+    recorded = {call_id for call_id, _ in parked}
+    return any(
+        call.get("name") not in names and call.get("id") not in recorded
+        for call in step_calls(rows[at])
+    )
+
+
+def is_only_a_copy(rows: Sequence[Mapping[str, Any]], row: Mapping[str, Any]) -> bool:
+    """Whether ``row``, stored now after ``rows`` (both as read), would be read
+    as NO row: a host assistant row whose every call is a copy
+    (:func:`without_copied_calls`) and that keeps no text of its own (the PHP
+    reference's ``Thread::isOnlyACopy()``)."""
+    if row.get("type") != "assistant" or not _dicts(row.get("tool_calls")):
+        return False
+    return without_copied_calls([*rows, row])[-1].get("type") == COPIED_ROW
+
+
+def _copy_key(call: object) -> tuple[str, str, str] | None:
+    """A stored call's identity as a copy is judged: id, tool name and
+    canonical arguments; None for no id.
+
+    A JSON string that decodes to an object or a list IS that value (keyed
+    and replayed alike). Any other stored value (a string that does not
+    decode, or decodes to a scalar; a number; a boolean) is keyed by a
+    marker and its RAW value, never as ``{}``, so two different raw values
+    never share a key (coordinator ruling, round 18). No arguments (absent,
+    ``null``, an empty string, an empty list) key as ``{}``.
+
+    Arguments core would RUN key as what it runs them with (round 18,
+    thr-0065): an earlier build's raw ``"0"`` or ``"null"`` is ``{}``, like
+    the ``{}`` a later row stores for it. Only text core refuses is keyed by
+    the rules above."""
+    if not isinstance(call, dict) or not isinstance(call.get("id"), str) or not call["id"]:
+        return None
+    name = call["name"] if isinstance(call.get("name"), str) else ""
+    raw = call.get("arguments")
+    ran = None if call.get("arguments_malformed") is True else usable_arguments(raw)
+    if ran is not None:
+        return (call["id"], name, _canonical(ran))
+    arguments: object = raw
+    if raw == "":
+        arguments = {}  # no arguments (coordinator ruling, round 18)
+    elif isinstance(raw, str):
+        try:
+            arguments = json.loads(raw)
+        except ValueError:
+            arguments = None
+        if not isinstance(arguments, (dict, list)):
+            return (call["id"], name, _RAW_ARGUMENTS + json.dumps(raw))
+    elif raw is None or raw == []:
+        arguments = {}
+    elif not isinstance(raw, (dict, list)):
+        return (call["id"], name, _RAW_ARGUMENTS + json.dumps(raw))
+    return (call["id"], name, _canonical(arguments))
+
+
+#: The marker a call key gives arguments that are no object or list: never a
+#: canonical JSON text (which starts with ``{`` or ``[``).
+_RAW_ARGUMENTS = "raw:"
+
+
+def _provider_items(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The last pass of the replay, on the rows in the order they are sent
+    (G-387 round 18, the PHP reference's ``ProviderItems::ofHostRows()``). A
+    row the runtime wrote (read with :data:`HARNESS` set: the one trust
+    signal) is sent as stored, byte for byte; a host's row keeps only its OWN
+    provider content (G-415, carried from 0.5.4:
+    :func:`_own_provider_content`), and none whose item id was already sent
+    by a harness row or an earlier host row (G-418: a copied text row's
+    message id, say). Its calls were settled by :func:`without_copied_calls`.
+    A host row left with no call and no text is not sent."""
+    seen: set[str] = set()
+    for row in placed:
+        if row.get("type") == "assistant" and row.get(HARNESS) is True:
+            seen.update(_item_ids(row))
+    out: list[Mapping[str, Any]] = []
+    for row in placed:
+        if row.get("type") == COPIED_ROW:
+            continue  # nothing but a copy: no row, never sent
+        if row.get("type") != "assistant" or row.get(HARNESS) is True:
+            out.append(row)
+            continue
+        sent = _own_provider_content(row)
+        content = dict(sent["additional_content"])
+        if any(i in seen for i in _content_ids(content)):
+            content.pop("output_items", None)
+            content.pop("content_blocks", None)
+        sent["additional_content"] = content
+        seen.update(_item_ids(sent))
+        text = sent["content"] if isinstance(sent.get("content"), str) else ""
+        listed = sent.get("tool_calls")
+        if not (isinstance(listed, list) and listed) and text == "":
+            # Nothing of its own left to send (a copy with no call of its own).
+            continue
+        out.append(sent)
+    return out
+
+
+#: Provider-native keys a client replays that cannot be checked against the
+#: row's text and tool calls: reasoning (G-415).
+_REASONING_KEYS = ("thinking", "thinking_signature", "thinking_blocks")
+_THINKING_TYPES = ("thinking", "redacted_thinking")
+
+
+def _own_provider_content(row: Mapping[str, Any]) -> dict[str, Any]:
+    """A host assistant row with only the provider content that is its OWN
+    (G-415, the rule aligned across the three languages; the reference's
+    ``ProviderItems::ownContent()``):
+
+    - reasoning it cannot prove its own (a non-empty ``thinking``,
+      ``thinking_signature`` or ``thinking_blocks``, an OpenAI ``reasoning``
+      item, an Anthropic thinking block, or a call naming a reasoning id) is
+      another response's: ``output_items``, ``content_blocks`` and the
+      thinking keys go, and every call is sent with no reasoning id or
+      summary;
+    - ``output_items`` stay only when no item answers a call, the
+      tool-shaped items (every ``*_call`` type) are the row's calls (id and
+      name, as a multiset), and the message items' ``output_text`` is the
+      row's text;
+    - ``content_blocks`` stay only when no block answers a call, the
+      tool-shaped blocks (every ``*tool_use`` type) of the model that served
+      it (after the last ``fallback`` block) are the row's calls, and the
+      text blocks are the row's text. An unknown tool-shaped item fails the
+      match closed (coordinator ruling, round 18)."""
+    sent = dict(row)
+    extra = row.get("additional_content")
+    content: dict[str, Any] = dict(extra) if isinstance(extra, dict) else {}
+    calls = _dicts(row.get("tool_calls"))
+    text = row["content"] if isinstance(row.get("content"), str) else ""
+    if _carries_reasoning(content, calls):
+        for key in ("output_items", "content_blocks", *_REASONING_KEYS):
+            content.pop(key, None)
+        calls = [{**call, "reasoning_id": None, "reasoning_summary": None} for call in calls]
+        sent["tool_calls"] = calls
+    multiset = sorted((_text(call.get("id")), _text(call.get("name"))) for call in calls)
+    items = content.get("output_items")
+    if isinstance(items, list) and not _output_items_own(items, multiset, text):
+        content.pop("output_items")
+    blocks = content.get("content_blocks")
+    if isinstance(blocks, list) and not _content_blocks_own(blocks, multiset, text):
+        content.pop("content_blocks")
+    sent["additional_content"] = content
+    return sent
+
+
+def _carries_reasoning(content: Mapping[str, Any], calls: list[dict[str, Any]]) -> bool:
+    if any(content.get(key) for key in _REASONING_KEYS):
+        return True
+    if any(item.get("type") == "reasoning" for item in _dicts(content.get("output_items"))):
+        return True
+    if any(block.get("type") in _THINKING_TYPES for block in _dicts(content.get("content_blocks"))):
+        return True
+    return any(call.get("reasoning_id") is not None for call in calls)
+
+
+def _output_items_own(items: list[Any], calls: list[tuple[str, str]], text: str) -> bool:
+    tools: list[tuple[str, str]] = []
+    texts: list[str] = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("type") == "function_call_output":
+            return False
+        if str(item.get("type", "")).endswith("_call"):
+            # Every tool-shaped item counts (a custom or server tool call
+            # too): one that is not the row's call fails the match closed.
+            tools.append((_scalar(item.get("id")), _scalar(item.get("name"))))
+        if item.get("type") == "message":
+            texts.append(
+                "".join(
+                    _scalar(piece.get("text"))
+                    for piece in _dicts(item.get("content"))
+                    if piece.get("type") == "output_text" and _is_scalar(piece.get("text"))
+                )
+            )
+    return sorted(tools) == calls and "".join(texts) == text
+
+
+def _content_blocks_own(blocks: list[Any], calls: list[tuple[str, str]], text: str) -> bool:
+    texts = ""
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") == "tool_result":
+            return False
+        if block.get("type") == "text" and _is_scalar(block.get("text")):
+            texts += _scalar(block.get("text"))
+    fallback = max(
+        (i for i, block in enumerate(blocks) if block.get("type") == "fallback"), default=-1
+    )
+    tools = sorted(
+        (_scalar(block.get("id")), _scalar(block.get("name")))
+        for block in blocks[fallback + 1 :]
+        if str(block.get("type", "")).endswith("tool_use")
+    )
+    return tools == calls and texts == text
+
+
+def _item_ids(row: Mapping[str, Any]) -> list[str]:
+    """Every provider item id an assistant row carries (G-418): its calls'
+    ids, result ids and reasoning ids, and its provider content's item ids
+    (an output item's ``id``, a function call item's ``call_id``, a content
+    block's ``id``). Only non-empty strings are ids."""
+    ids: list[str] = []
+    for call in _dicts(row.get("tool_calls")):
+        ids += _non_empty([call.get("id"), call.get("result_id"), call.get("reasoning_id")])
+    extra = row.get("additional_content")
+    ids += _content_ids(extra if isinstance(extra, Mapping) else {})
+    return list(dict.fromkeys(ids))
+
+
+def _content_ids(content: Mapping[str, Any]) -> list[str]:
+    ids: list[str] = []
+    for item in _dicts(content.get("output_items")):
+        ids += _non_empty(
+            [
+                item.get("id"),
+                item.get("call_id") if str(item.get("type", "")).endswith("_call") else None,
+            ]
+        )
+    for block in _dicts(content.get("content_blocks")):
+        ids += _non_empty([block.get("id")])
+    return ids
+
+
+def _non_empty(values: list[object]) -> list[str]:
+    return [value for value in values if isinstance(value, str) and value]
+
+
+def _is_scalar(value: object) -> bool:
+    return isinstance(value, (str, int, float, bool))
+
+
+def _scalar(value: object) -> str:
+    """PHP's ``(string)`` of a scalar ("" for anything else)."""
+    if isinstance(value, bool):
+        return "1" if value else ""
+    if isinstance(value, (str, int)):
+        return str(value)
+    if isinstance(value, float):
+        return json.dumps(value)
+    return ""
 
 
 def _as_decided(
@@ -267,7 +1046,11 @@ def _as_decided(
     return out
 
 
-def _folded(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _folded(rows: Sequence[Mapping[str, Any]], assigned: bool = False) -> list[dict[str, Any]]:
+    """The rows normalised, consecutive tool result rows folded into one, each
+    result shown once per segment. ``assigned``: the results are already cut
+    to one per call (:func:`_assigned`), so the fold and :func:`_once` keep
+    every one of them (two identical calls' results share one key)."""
     view: list[dict[str, Any]] = []
 
     for row in rows:
@@ -277,11 +1060,11 @@ def _folded(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             continue
 
         if normalised["type"] == "tool_result" and view and view[-1]["type"] == "tool_result":
-            view[-1] = _fold(view[-1], normalised)
+            view[-1] = _fold(view[-1], normalised, assigned)
         else:
             view.append(normalised)
 
-    return _once(view)
+    return _once(view, assigned)
 
 
 @_reading
@@ -374,12 +1157,10 @@ def acted_at(rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
             normalised = _normalise(row, [])
             if normalised is None:
                 continue
-            taken: set[int] = set()
-            for entry in normalised["tool_results"]:
-                call = _answered_call(calls, entry, taken, matched)
+            entries = normalised["tool_results"]
+            for entry, call in zip(entries, _assign_row(calls, entries, matched), strict=True):
                 if call is None:
                     continue
-                taken.add(call)
                 if call not in matched:
                     matched[call] = entry
                     first[call] = min(first.get(call, index), index)
@@ -398,7 +1179,9 @@ def _counts(acted: Mapping[str, int], approval: str, index: int) -> bool:
     return at is None or index <= at
 
 
-def _replayed_rows(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+def _replayed_rows(
+    rows: Sequence[Mapping[str, Any]], open_tail: bool = False
+) -> list[Mapping[str, Any]]:
     """The stored rows in the order a provider is shown them (G-387 round
     15): a started row is never replayed; every result row a step owns is
     replayed in THAT step's result run, directly after the step, past any
@@ -429,7 +1212,9 @@ def _replayed_rows(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]
     # denied it) is replayed with the replaced result for it.
     paused = requested_step(rows)
     for step in ix.steps:
-        if step == paused:
+        if step == paused or (open_tail and step == len(rows) - 1):
+            # The paused step is answered by its resolution; a step at the
+            # tail, for a reader, by nothing yet (every request answers it).
             continue
         calls = step_calls(rows[step])
         done = set(call_results(calls, owned_rows(rows, step)))
@@ -498,7 +1283,7 @@ def _replayed_rows(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]
 _RESULT_KINDS = ("tool_result", "tool_approval_response")
 
 
-def _once(view: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _once(view: list[dict[str, Any]], assigned: bool = False) -> list[dict[str, Any]]:
     """The folded view with each result shown once per segment (G-387 round
     14). A segment is the rows after an assistant row with tool calls, up to
     the next one. A tool result row there drops each result the segment has
@@ -525,7 +1310,7 @@ def _once(view: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for entry in row["tool_results"]:
             same = (entry["tool_call_id"], entry["tool_name"], _canonical(entry["args"]))
             seen[same] = seen.get(same, 0) + 1
-            if seen[same] > shown.get(same, 0):
+            if assigned or seen[same] > shown.get(same, 0):
                 results.append(entry)
         decisions = [d for d in row["tool_approval_responses"] if d["approval_id"] not in decided]
         for same, count in seen.items():
@@ -571,8 +1356,18 @@ def _answering(
         sent.add(at)
         call = step[at]
         call_id, result_id = _text(call.get("id")), _nullable_text(call.get("result_id"))
-        if entry["tool_call_id"] != call_id or entry["tool_call_result_id"] != result_id:
-            entry = {**entry, "tool_call_id": call_id, "tool_call_result_id": result_id}
+        name = _text(call.get("name"))
+        if (
+            entry["tool_call_id"] != call_id
+            or entry["tool_call_result_id"] != result_id
+            or entry["tool_name"] != name
+        ):
+            entry = {
+                **entry,
+                "tool_call_id": call_id,
+                "tool_name": name,
+                "tool_call_result_id": result_id,
+            }
             changed = True
         kept.append(entry)
     return kept if changed else results
@@ -896,6 +1691,7 @@ def superseding_denials(
     batch: Sequence[dict[str, Any]],
     run_id: str | None,
     inside: str | None = None,
+    only_a_copy: Callable[[Mapping[str, Any]], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """``batch`` (recorded under ``run_id``) with, before each row of it that
     SUPERSEDES the paused step, that step's denials (DECISION B, G-387 round
@@ -913,12 +1709,16 @@ def superseding_denials(
     denial, :data:`SUPERSEDED_RESULT`, on one tool result row marked
     :data:`SUPERSEDED` with the approvals those calls were asked under (each
     call's own, :func:`step_requests`), in call order. Applied row by row, so
-    a batch holding several steps denies each one it replaces."""
+    a batch holding several steps denies each one it replaces.
+
+    A row ``only_a_copy`` names (a host row every reader reads as no row at
+    all: :func:`is_only_a_copy`) supersedes nothing."""
     rows: list[Mapping[str, Any]] = [row for row, _ in stored]
     runs: list[str | None] = [run for _, run in stored]
     out: list[dict[str, Any]] = []
     for message in batch:
-        denial = _denial_before(rows, runs, message, inside)
+        copied = only_a_copy is not None and only_a_copy(message)
+        denial = None if copied else _denial_before(rows, runs, message, inside)
         for row in ([] if denial is None else [denial]) + [message]:
             out.append(row)
             rows.append(row)
@@ -1372,11 +2172,7 @@ def unusable_stored_calls(rows: Sequence[Mapping[str, Any]]) -> set[str]:
     """
     for row in reversed(rows):
         if is_tool_step(row):
-            return {
-                _text(call.get("id"))
-                for call in step_calls(row)
-                if usable_arguments(call.get("arguments")) is None
-            }
+            return {_text(call.get("id")) for call in step_calls(row) if malformed_arguments(call)}
     return set()
 
 
@@ -1845,13 +2641,37 @@ def call_results(
         normalised = _normalise(row, [])
         if normalised is None:
             continue
-        taken: set[int] = set()
-        for entry in normalised["tool_results"]:
-            index = _answered_call(calls, entry, taken, matched)
+        entries = normalised["tool_results"]
+        for entry, index in zip(entries, _assign_row(calls, entries, matched), strict=True):
             if index is not None:
-                taken.add(index)
                 matched.setdefault(index, entry)
     return matched
+
+
+def _assign_row(
+    calls: Sequence[Mapping[str, Any]],
+    entries: Sequence[Mapping[str, Any]],
+    earlier: Mapping[int, Mapping[str, Any]],
+) -> list[int | None]:
+    """The call each result of ONE row answers (G-387 round 18, A3: the one
+    assignment every reader and what is sent use), in TWO passes over the
+    row: first every result to its own call (id, tool name and arguments),
+    then the rest by id and tool name, then by id. In each, among the calls
+    it matches, the first no earlier row answered, else the first this row
+    has not taken. So a row's result is never given another call while its
+    own call is in the step (a host copy's result never answers the call
+    beside it)."""
+    taken: set[int] = set()
+    out: list[int | None] = [None] * len(entries)
+    for exact in (True, False):
+        for position, entry in enumerate(entries):
+            if out[position] is not None:
+                continue
+            at = _answered_call(calls, entry, taken, earlier, exact)
+            if at is not None:
+                taken.add(at)
+                out[position] = at
+    return out
 
 
 def _answered_call(
@@ -1859,6 +2679,7 @@ def _answered_call(
     entry: Mapping[str, Any],
     taken: Collection[int],
     earlier: Mapping[int, Mapping[str, Any]] | None = None,
+    exact_only: bool | None = None,
 ) -> int | None:
     """The call one stored result answers: see :func:`call_results`.
 
@@ -1866,7 +2687,8 @@ def _answered_call(
     outcome; else the first not yet taken in its own row (G-387 round 16, the
     reference's CallPairing: a runtime row never restates the results its
     step holds, so a new result for one of two calls with the same arguments
-    answers the one still open)."""
+    answers the one still open). ``exact_only``: only the exact tier (True)
+    or only the weaker ones (False), :func:`_assign_row`'s two passes."""
     wanted = _text(entry.get("tool_call_id"))
     free = [i for i, call in enumerate(calls) if i not in taken and _text(call.get("id")) == wanted]
     named = [i for i in free if _text(calls[i].get("name")) == entry.get("tool_name")]
@@ -1875,7 +2697,10 @@ def _answered_call(
         for i in named
         if (usable_arguments(calls[i].get("arguments")) or {}) == (entry.get("args") or {})
     ]
-    for found in (exact, named, free):
+    tiers = (
+        (exact, named, free) if exact_only is None else (exact,) if exact_only else (named, free)
+    )
+    for found in tiers:
         if found:
             if earlier is None:
                 return found[0]
@@ -1914,7 +2739,7 @@ def _normalise(row: Mapping[str, Any], view: list[dict[str, Any]]) -> dict[str, 
     kind = row.get("type")
 
     if kind == "assistant":
-        return assistant_row(
+        step = assistant_row(
             row["content"] if isinstance(row.get("content"), str) else "",
             [
                 ToolCallInput(
@@ -1939,6 +2764,12 @@ def _normalise(row: Mapping[str, Any], view: list[dict[str, Any]]) -> dict[str, 
                 for request in _dicts(row.get("tool_approval_requests"))
             ],
         )
+        if _PLACING.get():
+            step["tool_calls"] = [
+                as_stored_call(sent) if malformed_arguments(stored) else sent
+                for sent, stored in zip(step["tool_calls"], step_calls(row), strict=True)
+            ]
+        return step
 
     if kind == "tool_result":
         if isinstance(row.get("tool_results"), list) or isinstance(
@@ -2002,7 +2833,9 @@ def _normalise(row: Mapping[str, Any], view: list[dict[str, Any]]) -> dict[str, 
 _NEVER_SENT = frozenset((HARNESS, ROW_BLANK, ROW_ORIGIN, ROW_REASON))
 
 
-def _fold(earlier: Mapping[str, Any], later: Mapping[str, Any]) -> dict[str, Any]:
+def _fold(
+    earlier: Mapping[str, Any], later: Mapping[str, Any], assigned: bool = False
+) -> dict[str, Any]:
     """Two consecutive tool result rows as one (G-403).
 
     Of a result for the SAME call in both, the EARLIER one stands, in its
@@ -2023,7 +2856,11 @@ def _fold(earlier: Mapping[str, Any], later: Mapping[str, Any]) -> dict[str, Any
         for entry in row["tool_results"]:
             same = (entry["tool_call_id"], entry["tool_name"], _canonical(entry["args"]))
             seen[same] = seen.get(same, 0) + 1
-            results.setdefault((same[0], same[1], same[2], seen[same]), entry)
+            if assigned:
+                # Already one result per call (:func:`_assigned`).
+                results[(same[0], same[1], same[2], len(results))] = entry
+            else:
+                results.setdefault((same[0], same[1], same[2], seen[same]), entry)
 
     for decision in [*earlier["tool_approval_responses"], *later["tool_approval_responses"]]:
         decisions[decision["approval_id"]] = decision

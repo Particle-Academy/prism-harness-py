@@ -21,6 +21,20 @@ class ErrorCode(str, Enum):
 
     #: A lock on a session key could not be acquired before the wait expired.
     SESSION_LOCKED = "session_locked"
+    #: The run no longer owns its session (G-387 round 18 / G-391.5): its
+    #: lease lapsed and another worker, or the run reaper, took the session.
+    SESSION_LOCK_LOST = "session_lock_lost"
+    #: Another run on the session is still live: it holds an unexpired run
+    #: lease (G-387 round 18, A10). Nothing was written.
+    RUN_LIVE = "run_live"
+    OFFER_PROBE_REQUIRED = "offer_probe_required"
+    #: A host value (a tool call, an approval request, a tool result or a
+    #: decision) whose own reads disagree with what it serialises to: refused
+    #: before anything is recorded, run or announced.
+    INCONSISTENT_HOST_VALUE = "inconsistent_host_value"
+    #: A value a host passes that strict JSON cannot store (an object, a set,
+    #: bytes, a cycle, NaN or Infinity): refused, with nothing written.
+    UNSERIALISABLE_VALUE = "unserialisable_value"
     #: A store that reports itself volatile was configured for durable state.
     UNSAFE_STATE_CONFIGURATION = "unsafe_state_configuration"
     #: A store slot names a driver nothing is registered under.
@@ -129,6 +143,56 @@ class HarnessError(Exception):
             ErrorCode.SESSION_LOCKED,
             f"Timed out after {wait_seconds}s waiting for the harness session lock. "
             "Another worker is advancing this session.",
+        )
+
+    @classmethod
+    def session_lock_lost(cls) -> HarnessError:
+        """The run no longer owns its session (the reference's text, exactly)."""
+        return cls(
+            ErrorCode.SESSION_LOCK_LOST,
+            "session_lock_lost: the harness run no longer owns the session lock.",
+        )
+
+    @classmethod
+    def unserialisable_value(cls) -> HarnessError:
+        """A value a host passes that strict JSON cannot store: refused, with
+        nothing written. Also a ``TypeError`` (:class:`UnserialisableValue`).
+        One fixed sentence: it names no value."""
+        return UnserialisableValue(
+            ErrorCode.UNSERIALISABLE_VALUE,
+            "A value in this message cannot be stored as JSON, so the message was not recorded.",
+        )
+
+    @classmethod
+    def inconsistent_host_value(cls, kind: str) -> HarnessError:
+        """A host value of ``kind`` (``tool call``, ``approval request``,
+        ``tool result`` or ``decision``) whose own reads disagree with its
+        stored form: refused before anything happens. Names no value."""
+        return cls(
+            ErrorCode.INCONSISTENT_HOST_VALUE,
+            f"The {kind} passed to the harness does not match its own serialised form, "
+            "so it was refused.",
+        )
+
+    @classmethod
+    def offer_unverifiable(cls) -> HarnessError:
+        """A resume whose step cannot be judged by what it recorded when it
+        parked (no record it can verify): refused ``offer_probe_required``,
+        having written and run nothing. The reference's text."""
+        return cls(
+            ErrorCode.OFFER_PROBE_REQUIRED,
+            "This run may not resume (offer_probe_required): the step it resumes has no "
+            "offer record the harness can verify, so none of its calls may run.",
+        )
+
+    @classmethod
+    def run_live(cls) -> HarnessError:
+        """A turn that would act on a session while another run on it is
+        still live (its run lease unexpired) is refused, having written
+        nothing (G-387 round 18, A10)."""
+        return cls(
+            ErrorCode.RUN_LIVE,
+            "run_live: another run on this session is still running.",
         )
 
     @classmethod
@@ -500,3 +564,8 @@ class HarnessError(Exception):
             document=document,
             problems=problems,
         )
+
+
+class UnserialisableValue(HarnessError, TypeError):
+    """``unserialisable_value``: a ``HarnessError`` that is also the
+    ``TypeError`` a value that is not JSON data always raised here."""
