@@ -51,7 +51,7 @@ jobs:
     # that map a request through prism-py's provider maps only ever see a
     # released core. This job runs those tests against the commit pinned in
     # PRISM_CORE_SHA, so a core change is checked here before it is released.
-    name: Provider wire tests / prism-ai-core at a pinned commit
+    name: Tests / prism-ai-core at a pinned commit
     runs-on: ubuntu-latest
     needs: third-party
     timeout-minutes: 10
@@ -90,16 +90,10 @@ jobs:
               sys.exit(1)
           PY
 
-      - name: Run every test that imports prism-ai-core
-        shell: bash
-        run: |
-          mapfile -t files < <(grep -lE '^[[:space:]]*(from|import)[[:space:]]+prism([.[:space:]]|$)' tests/*.py | sort)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "::error::no test file imports prism-ai-core; the selection is broken"
-            exit 1
-          fi
-          printf 'selected: %s\n' "${files[@]}"
-          python -m pytest -q "${files[@]}"
+      # The whole suite, not only the files that import prism-ai-core: other
+      # tests reach core through helpers imported from those files (the
+      # invariant matrix does), and a file-level selection misses them.
+      - run: python -m pytest -q
 
   static:
     name: Static analysis
