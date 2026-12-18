@@ -1069,6 +1069,12 @@ def test_never_projects_a_row_the_runtime_did_not_write_whatever_marks_it_carrie
     world.runtime.send(session, "Again?")
 
     sent = world.client.requests[0].messages
-    assert sent[1]["content"] == "my real words"
-    assert sent[2]["content"] == ""
+    # The host's marked row is sent as its own words; the host's empty row
+    # is no row to send (a host row with no call and no text is not sent),
+    # and neither is ever the placeholder.
+    assert [(m["type"], m["content"]) for m in sent] == [
+        ("user", "Hi"),
+        ("assistant", "my real words"),
+        ("user", "Again?"),
+    ]
     assert "(no reply)" not in json.dumps(sent)
