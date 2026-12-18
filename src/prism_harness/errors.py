@@ -50,6 +50,11 @@ class ErrorCode(str, Enum):
     AGENT_SPEND_CEILING_EXCEEDED = "agent_spend_ceiling_exceeded"
     #: A call under a cost cap reported no cost, so the cap cannot be enforced.
     BUDGET_UNPRICED = "budget_unpriced"
+    #: Call input (a media part, a config key, a base) has no justified token
+    #: bound (see ``media_input_bound``). The same code as PHP's call budget.
+    BUDGET_INPUT_UNBOUNDED = "budget_input_unbounded"
+    #: A media part this provider does not accept at all.
+    MEDIA_UNSUPPORTED = "media_unsupported"
     #: A failed model step is terminal and cannot authorize tool execution.
     MODEL_STEP_FAILED = "model_step_failed"
     #: A stored payload could not be mapped back into a value object.
@@ -304,6 +309,19 @@ class HarnessError(Exception):
             f"This run may not proceed: agent [{agent}] has a spend ceiling, and {unmetered} "
             "of its call(s) reported no cost, so its spend cannot be enforced.",
         )
+
+    @classmethod
+    def call_budget(cls, code: ErrorCode) -> HarnessError:
+        """A call-budget refusal from ``media_input_bound``, with the PHP reference's text."""
+        messages = {
+            ErrorCode.BUDGET_INPUT_UNBOUNDED: (
+                "The capped call contains input without a configured token bound."
+            ),
+            ErrorCode.MEDIA_UNSUPPORTED: (
+                "The capped call contains media this provider does not accept."
+            ),
+        }
+        return cls(code, messages[code])
 
     @classmethod
     def policy_defined_but_disabled(cls) -> HarnessError:
