@@ -1675,6 +1675,7 @@ def test_r5_a_run_that_failed_after_classification_is_cancelled_as_ended_holding
     kinds = [HarnessEvents.to_dict(event) for event in world.seen[before:]]
     assert [(event["type"], event.get("state")) for event in kinds] == [
         ("run.cancel_requested", "ended_holding"),
+        ("run.pending_tool_settled", None),
         ("run.held_tools_cancelled", None),
     ]
     run = world.session.run()

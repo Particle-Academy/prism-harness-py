@@ -50,6 +50,12 @@
   cancel flags, `<sessionKey>:cancel-announced` =
   `{"runs": {"<runId>": "<iso8601>"}}`, newest 20 kept, so the events match
   the other language ports.
+- New event `run.pending_tool_settled` (`PendingToolSettled`): one per held
+  call once its step is recorded, with `tool_call_id`, `tool_name`, `status`
+  (`done`, `expired` or `cancelled`) and `completed_by` (`host`; the
+  completion takes no actor). It comes after `run.cancel_requested` and
+  before `run.cancelled`, `run.held_tools_cancelled` and a resumed turn's own
+  events, the same place as in the other language ports.
 - `complete_tool()` and `expire_pending_tools()` re-read the run under the
   session lock before they resume it; a run that has moved on is left as it
   is, with nothing written.
