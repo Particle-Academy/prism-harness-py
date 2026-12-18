@@ -365,6 +365,38 @@ leave it out of `HarnessEvents.to_dict()`, so their shape is unchanged.
 
 ## What your model client receives
 
+A client DESCRIBES tools and never runs them. `request.tools` holds one frozen
+`LlmToolDescriptor` per offered tool: `name`, `description` (or `None`), and
+`parameters`, the tool's JSON Schema (or `None`). It holds no handler and
+nothing that leads back to a tool. Send the descriptors to your provider, and
+return the calls the model asks for as `tool_calls`; the harness runs each one,
+after its gates and approvals, and sends the results back in `messages`. If
+your SDK can execute tool calls itself, give it tools with no handler, or one
+step per request.
+
+```python
+def client(request: LlmRequest) -> LlmResponse:
+    tools = [
+        {
+            "name": tool.name,
+            "description": tool.description or "",
+            "parameters": tool.parameters or {"type": "object", "properties": {}},
+        }
+        for tool in request.tools
+    ]
+    # ...ask the provider with `tools`, then return its text and tool calls.
+    return LlmResponse(text="", finish_reason="tool_calls", tool_calls=[])
+```
+
+A tool declares its schema as a `parameters` dict, or with a
+`parameters_as_schema()` method; the descriptor holds a copy.
+
+`request.provider_options` and `request.schema` are fresh copies for every
+request, so the request shares nothing mutable with your configuration. Each
+copy must be plain JSON, at most 64 levels deep and 1 MiB: anything else (a
+cycle, NaN, a function) is refused with `json_value_refused`, or
+`mode_malformed` when it is a mode's `provider_options`.
+
 `request.messages` is the thread, oldest first, in the shape the PHP reference
 stores Prism's messages:
 

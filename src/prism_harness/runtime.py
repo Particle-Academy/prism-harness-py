@@ -40,6 +40,7 @@ from prism_harness.plain import (
     exact_text,
     stored_form,
 )
+from prism_harness.plain_json import plain_json_copy
 from prism_harness.plans import budget as plan_budget
 from prism_harness.plans.refusal import PlanRefused
 from prism_harness.plans.service import Plans
@@ -107,6 +108,7 @@ from prism_harness.thread_rows import (
     unusable_stored_calls,
 )
 from prism_harness.tool_arguments import usable_arguments
+from prism_harness.tool_descriptors import LlmToolDescriptor, tool_descriptors
 from prism_harness.tool_policy import ToolPolicy, args_digest, tool_declaration
 from prism_harness.tools import HarnessTool, ToolAuthorizer, ToolRegistry
 
@@ -157,10 +159,15 @@ class LlmRequest:
     system_prompt: str
     #: The conversation so far, serialised -- oldest first.
     messages: list[dict[str, Any]]
-    tools: list[HarnessTool]
+    #: What each offered tool IS, for the client to describe to its provider:
+    #: plain data, never the tool. A client describes tools and never runs them;
+    #: it returns the calls the model asked for, and the harness runs each one
+    #: after its gates and approvals.
+    tools: tuple[LlmToolDescriptor, ...]
     provider: str
     model: str
-    #: The mode's ``provider_options``, unchanged. A client passes them to its
+    #: A fresh JSON copy of the mode's ``provider_options`` for every request,
+    #: shared with no caller. A client passes them to its
     #: provider call; the harness does not interpret them.
     provider_options: dict[str, Any] = field(default_factory=dict)
     #: The JSON Schema a structured turn asks the answer to satisfy.
@@ -175,7 +182,7 @@ class LlmRequest:
     def max_output_tokens(self) -> int | None:
         """Optional provider ceiling; absent from default dataclass serialization."""
         value: object = getattr(self, "_max_output_tokens", None)
-        return value if isinstance(value, int) else None
+        return value if type(value) is int else None
 
 
 @dataclass(frozen=True)
@@ -677,7 +684,10 @@ class AgentRuntime:
         :raises HarnessError: ``structured_unreadable`` or
             ``structured_schema_violation``.
         """
-        response = self._turn(session, prompt, tool_names, context, additional_content, schema)
+        # Refused before the run starts when it is not plain, bounded JSON; the
+        # run keeps this copy, never the caller's object.
+        copied = plain_json_copy(schema, "structured schema")
+        response = self._turn(session, prompt, tool_names, context, additional_content, copied)
 
         # Narrowed by _turn: with a schema it always returns the structured shape.
         assert isinstance(response, StructuredAgentResponse)
@@ -1697,17 +1707,29 @@ class AgentRuntime:
 
             renew_turn_leases(run_id)  # before each model step (A10)
             request = LlmRequest(
-                system_prompt=mode.system_prompt if system_prompt is None else system_prompt,
-                messages=placed_view(rows),
-                tools=offered,
-                provider=provider,
-                model=model,
-                provider_options=mode.provider_options,
-                schema=schema,
+                # Plain str copies: a subclass the host passed carries none of
+                # its overrides or attributes to the client.
+                system_prompt=_base_str(
+                    mode.system_prompt if system_prompt is None else system_prompt
+                ),
+                messages=_plain_rows(placed_view(rows)),
+                tools=tool_descriptors(offered),
+                provider=_base_str(provider),
+                model=_base_str(model),
+                # Fresh copies: the client shares no mutable object with the
+                # mode, the caller, or the next request.
+                provider_options=plain_json_copy(
+                    mode.provider_options, f"provider_options of mode [{mode.name}]"
+                ),
+                schema=None if schema is None else plain_json_copy(schema, "structured schema"),
             )
             if run.budget.max_output_tokens_per_call is not None:
+                # A plain int: an int subclass would carry its attributes and
+                # overrides to the client.
                 object.__setattr__(
-                    request, "_max_output_tokens", run.budget.max_output_tokens_per_call
+                    request,
+                    "_max_output_tokens",
+                    int.__int__(run.budget.max_output_tokens_per_call),
                 )
             # The client's calls, copied once to plain data: every check, the
             # run and the write use only the copy (round 18).
@@ -2874,6 +2896,27 @@ def _result_text(result: Any) -> str:
     if not agrees(result, stored):
         raise _ResultRefused(str(HarnessError.inconsistent_host_value(TOOL_RESULT)))
     return stored if isinstance(stored, str) else json.dumps(stored)
+
+
+def _base_str(value: Any) -> str:
+    """A ``str`` (or subclass) as a plain ``str``, read with ``str``'s own
+    method. Any other value is refused with ``TypeError``: nothing but text
+    reaches a model client in a text field."""
+    if not isinstance(value, str):
+        raise TypeError("a request's text field must be a str")
+    return str.__str__(value)
+
+
+def _plain_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The rows a request sends as plain JSON data (:func:`stored_form`): a
+    host's store may return rows holding its own objects, and none of them
+    reaches a model client. Rows JSON cannot hold are refused with
+    ``inconsistent_host_value``."""
+    try:
+        plain = stored_form(rows)
+    except Exception:  # noqa: BLE001 - a host's own row value may raise anything when read
+        raise HarnessError.inconsistent_host_value("thread row") from None
+    return plain if isinstance(plain, list) else []
 
 
 class _ResultRefused(Exception):

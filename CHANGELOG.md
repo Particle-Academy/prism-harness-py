@@ -2,6 +2,58 @@
 
 ## Unreleased
 
+### Changed (breaking for client implementers): clients receive tool descriptors, not tools
+
+BREAKING CHANGE: LlmRequest.tools carries read-only tool descriptors (name, description, parameters); a client that called handle() must return a tool call and let the runtime dispatch it.
+
+- `LlmRequest.tools` is now `tuple[LlmToolDescriptor, ...]`: frozen dataclasses
+  holding `name`, `description` (or `None`) and `parameters` (the tool's JSON
+  Schema as a plain dict, or `None` when it declares none). It no longer carries
+  the `HarnessTool` objects, their `handle()`, or anything that leads back to
+  them or to the registry.
+- The harness is the only place an offered tool runs, after its gates and
+  approvals. A client describes tools to its provider and returns the calls the
+  model asked for; it never runs them.
+- `parameters` is read from the tool's `parameters_as_schema()` when it has one,
+  else from a `parameters` dict, and is a copy made by a JSON round trip.
+- A tool the host `ToolAuthorizer` wraps keeps its `description` and schema,
+  so it is described like any other.
+- A descriptor's `name` and `description`, and the request's `system_prompt`,
+  `provider`, `model` and `max_output_tokens`, are plain `str` and `int`
+  copies: a subclass a tool or host passes reaches the client as its plain
+  value only, with none of its attributes or overrides, and a tool is
+  described under the name it is registered by. A `system_prompt`,
+  `provider` or `model` that is not a `str` is refused before the client is
+  called.
+- `request.messages` is plain JSON data, copied from the thread's rows for
+  every request: a row a session store returns that cannot be read, or that holds anything JSON cannot
+  hold is refused with `inconsistent_host_value` before the client is called,
+  and a `dict` or `list` subclass in a row reaches the client as its plain
+  type.
+- `request.provider_options` and `request.schema` are fresh JSON copies for
+  every request, shared with no caller: a mode's `provider_options` is copied
+  when the mode is built, and a structured turn's schema when
+  `send_structured()` is called. A client that changes them changes neither the
+  configuration nor the next run.
+- Every such copy holds plain dicts, lists and JSON scalars only, at most 64
+  levels deep and 1 MiB of compact UTF-8 JSON (exactly 1 MiB is accepted). A
+  cycle, deeper nesting, a larger value, a float that is not finite (NaN,
+  Infinity), an int too long to write, a lone surrogate in a string or key, a
+  key that is not a string, or any other type is refused with the new code
+  `json_value_refused` (`mode_malformed` for a mode's `provider_options`). A
+  `__proto__` key is dropped, as in the TypeScript port. Numbers are measured as
+  Python writes them, so the size limit is a bound, not the wire bytes.
+- A subclass of `str`, `int`, `float`, `dict`, `list` or `tuple` is copied as
+  its base value, read with the base type's own methods; none of its overrides
+  run during the copy.
+- `AgentMode` copies and checks its `provider_options` when it is built,
+  directly or from a mode registry, as the TypeScript port does.
+- Migration: a client that read `tool.handle`, or any other attribute of the
+  tool object, reads the descriptor instead. A client built on an SDK that
+  executes tool calls itself (for example `prism-ai-core` with more than one
+  step) must hand the SDK tools with no handler, or a single step, and return
+  the calls. `LlmToolDescriptor` is exported.
+
 ### Added
 
 - `AgentResponse.decided_awaiting_resume` (and on `StructuredAgentResponse`):

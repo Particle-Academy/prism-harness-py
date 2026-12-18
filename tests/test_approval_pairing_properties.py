@@ -2164,7 +2164,7 @@ def test_invariant_9_catches_a_copy_of_an_in_flight_call() -> None:
 
     def request(*messages: dict[str, Any]) -> LlmRequest:
         return LlmRequest(
-            system_prompt="", messages=list(messages), tools=[], provider="p", model="m"
+            system_prompt="", messages=list(messages), tools=(), provider="p", model="m"
         )
 
     assert calls_sent_twice([request(step("a"), answer, step("a"), answer)]) == []
