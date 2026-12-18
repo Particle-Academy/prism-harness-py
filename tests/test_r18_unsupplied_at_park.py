@@ -200,11 +200,13 @@ def test_a_step_with_no_stored_offer_and_no_names_refuses_the_resume(
 ) -> None:
     """Neither a record nor recorded names: the step cannot be judged by what
     it recorded at the park, and the resuming runtime's offer never grants,
-    so the resume is refused, whatever that runtime supplies."""
+    so the resume is refused, whatever that runtime supplies: an approval
+    stored before the edit included (one made after it is refused when it is
+    made)."""
     world = _World()
     approval = world.park("echo")
-    _without_offer(world)
     record_approval(world.session(), approval, True)
+    _without_offer(world)
 
     with pytest.raises(HarnessError) as error:
         world.runtime(*supplied).send(world.session(), "")

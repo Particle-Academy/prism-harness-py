@@ -3638,6 +3638,12 @@ def _record_decision(
         # reader (a plan, a later resume) ever reads one as approved.
         tail = paused_approval_row(rows)
         repeated = tail is not None and repeats_call_ids(tail)
+        # A step with no offer record the harness can verify can only be
+        # denied: an approval of it is refused here, as the reference refuses
+        # it, with nothing written. A step whose call ids repeat records every
+        # decision as a denial first, so nothing approved is left to refuse.
+        if approved and not repeated and _only_deniable(rows):
+            raise HarnessError.offer_unverifiable()
 
         # Fenced by the lock's lease (the PHP review's decision shape): a
         # holder whose lease lapsed after its pending check writes nothing.

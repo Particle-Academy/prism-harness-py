@@ -155,6 +155,8 @@
 
 ### Changed
 
+- An approval for a step that can only be denied is refused when it is made,
+  with `HarnessError` coded `offer_probe_required`, and nothing is recorded.
 - A mode, or a send's own tool list, that names a tool no source supplies
   now offers the tools that are supplied, as the reference does. It raised
   `HarnessError` coded `tool_not_available` before. Inside an agent

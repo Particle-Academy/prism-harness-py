@@ -606,11 +606,13 @@ step has no such record (a host's step, or one with no recorded names), a
 record that cannot be read, or a record that contradicts the row's recorded
 names is refused with `HarnessError` coded `offer_probe_required`, with
 nothing written and nothing run; a new message still supersedes the step.
-Such a step can only be denied: once a person denies at least one of its
-calls, the resume closes every open call with a not-run outcome in one
-write (an approved call's handler never runs), emits `ToolDenied` only,
-and moves on within the run's step allowance. With no denial recorded
-(approvals only, or no decision) it is still refused.
+Such a step can only be denied: an approval of one of its calls is refused
+when it is made (`record_approval` and `AgentRuntime.decide` raise
+`offer_probe_required`, and nothing is recorded). Once a person denies at
+least one of its calls, the resume closes every open call with a not-run outcome in one
+write (an approval stored before this rule's handler never runs either),
+emits `ToolDenied` only, and moves on within the run's step allowance. With
+no denial recorded it is still refused.
 
 A resume judges its step again from the thread it reads under the session
 lock, and answers only the step it judged: when the paused step it finds
@@ -622,7 +624,7 @@ refused.
 
 A parked step written by the host can only be denied. A step that asks for
 approval and is recorded with no runtime to ask is recorded without a
-record of what was supplied, so approving it is refused on resume
+record of what was supplied, so approving it is refused
 (`offer_probe_required`). A step stored before this rule existed is resumed
 within the tool names its own row recorded; one with none is refused as
 above.

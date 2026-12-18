@@ -140,9 +140,19 @@ def _parked_by_a_host(counts: dict[str, int]) -> tuple[World, list[str]]:
     return world, ["a1"]
 
 
-def _refused_resume(world: World, counts: dict[str, int], approvals: list[str]) -> None:
+def _refused_approvals(world: World, approvals: list[str]) -> None:
+    """Each approval of a step that can only be denied is refused when it is
+    made, ``offer_probe_required``, with nothing written."""
     for approval in approvals:
-        record_approval(world.session(), approval, True)
+        before = world.document()
+        with pytest.raises(HarnessError) as refused:
+            record_approval(world.session(), approval, True)
+        assert harness_code(refused.value) == "offer_probe_required"
+        assert world.document() == before
+
+
+def _refused_resume(world: World, counts: dict[str, int], approvals: list[str]) -> None:
+    _refused_approvals(world, approvals)
     before = world.document()
     with pytest.raises(HarnessError) as error:
         _runtime(counts, "free", "x").send(world.session(), "")
@@ -196,8 +206,7 @@ def test_a_refused_step_is_still_superseded_by_a_new_message() -> None:
     counts: dict[str, int] = {}
     world, approvals = _parked_by_a_host(counts)
     world.edit(_drop_record)
-    for approval in approvals:
-        record_approval(world.session(), approval, True)
+    _refused_approvals(world, approvals)
     _runtime(counts, "free", "x").send(world.session(), "something else")
     assert counts.get("x", 0) == 0
     assert world.outcomes()["c1"][0].startswith("Tool call was not run")
