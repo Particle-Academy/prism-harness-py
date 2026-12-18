@@ -696,6 +696,21 @@ Includes every fix released on the 0.5 line in 0.5.1, 0.5.2 and 0.5.3.
 
 ### Changed
 
+- A step that parks records the skills its run read as `harness_skills_read`
+  (`{"skill", "declaration"}` per skill, sorted by skill), the declaration
+  being the SHA-256 of the skill's declared tool names when it was read, in
+  the form every port shares (distinct names sorted by UTF-8 bytes, compact
+  JSON, slashes and non-ASCII unescaped).
+- A resume releases a tool a skill holds back only when the step it resumes
+  records a read of one of the resuming mode's own skills declaring it, with
+  the same declaration digest that skill has now, read under the session
+  lock from the step it answers. What the parking runtime offered, a skill
+  the resuming mode does not declare, a changed declaration and a host's row
+  release nothing; a call to a tool still held is answered `Tool call was not
+  run because its tool is not offered` and is not offered to the
+  continuation. The reads that released a tool carry on to the next park.
+- A call to a held tool made before its skill is read is answered in the same
+  run with `Tool (<name>) not found` and is never put to a person.
 - Approval requests are now written with `arguments_format: 1`, which records
   that the call's arguments were stored as the model sent them.
 - An approved call whose request has no `arguments_format` and whose stored

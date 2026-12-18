@@ -963,11 +963,29 @@ grant.
   declared name must be EXACTLY a tool name (letters, digits, `_ . : -`, at
   most 128); a padded or look-alike name is dropped, never normalised. A
   held-back tool the model calls before it is activated was never offered,
-  and never runs.
+  and never runs: the call is answered in the same run with
+  `Tool (<name>) not found`, the reference's text, and is never put to a
+  person.
 - An activated gated tool stays gated, and the tool policy applies to it
   unchanged. The offer stored beside a pending approval is the step's,
-  activations included, so a resume offers exactly what was offered when it
-  asked.
+  activations included, and a resume never offers more than it.
+
+A step that parks records the skills its run read, as `harness_skills_read`:
+one `{"skill", "declaration"}` object per skill, sorted by skill, where
+`declaration` is the SHA-256 (lowercase hex) of the skill's declared tool
+names at the moment it was read, de-duplicated, sorted by their UTF-8 bytes and
+encoded as a compact JSON array with slashes and non-ASCII left unescaped (the
+same digest in every port). A resume releases a held tool only from that
+record, read from the thread under the session lock, from the very step it
+answers: one of the resuming runtime's OWN mode's skills must declare the tool,
+and the digest of that skill's declaration now must equal the one recorded. A
+skill the resuming mode does not declare, a skill whose declaration changed
+since it was read, a host's row (whose harness keys are read as absent), and
+whatever the parking runtime offered release nothing. A call on the step to a
+tool still held is answered `Tool call was not run because its tool is not
+offered` and never runs, whatever was decided, and the continuation does not
+offer it. The reads that released a tool carry on to the next step the run
+parks on. A skill read inside a subagent child is the child's alone.
 - The mode never changes mid-turn. A changed tool list rebuilds the
   provider's prompt cache.
 - `effective_tools()` lists the whole resolved offer, nothing held.
