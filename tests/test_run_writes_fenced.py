@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -46,8 +47,10 @@ from prism_harness import (
 )
 from prism_harness import runtime as runtime_module
 from prism_harness import session as session_module
-from prism_harness.plans import budget
-from prism_harness.plans.service import Plans
+from prism_harness.plans import budget, machine
+from prism_harness.plans.ids import PlanIds
+from prism_harness.plans.limits import PlanLimits
+from prism_harness.plans.service import INDEX_KEY, Plans
 from prism_harness.run_trees import RunTrees
 from prism_harness.tasks import TaskCompletionTool
 
@@ -620,3 +623,301 @@ def test_a_nested_runs_write_holds_the_enclosing_leases_root_first(
     assert taken == [f"{root.key()}:lease", f"{child.key()}:lease"]
     stored = child._durable.get(key)
     assert isinstance(stored, dict) and stored["child_steps"]["steps"] == 1
+
+
+def test_three_nested_runs_take_their_lease_locks_root_first(
+    clock: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Root, its child, and that child's own child: a write of the innermost
+    run takes the root's lease lock, then the middle run's, then its own."""
+    root, middle, _ = _nested()
+    leaf = (
+        PrismHarness(
+            drivers={"memory": lambda: root._lock_store, "files": lambda: root._durable},
+            stores={"ephemeral": "memory", "durable": "files"},
+        )
+        .for_(Participant("User", 1))
+        .session("support::sub::worker::sub::deep")
+    )
+    key = f"{leaf.key()}:child"
+    leaf.claim_child_steps("run-1", 100, 300, True, lambda counted: 3)
+    store = root._lock_store
+    real = store.with_lock
+    taken: list[str] = []
+
+    def with_lock(name: str, callback: Callable[[], Any], *args: Any, **kwargs: Any) -> Any:
+        if name.endswith(":lease"):
+            taken.append(name)
+        return real(name, callback, *args, **kwargs)
+
+    with root.run_lease(60), middle.run_lease(60), leaf.run_lease(60):
+        taken.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "with_lock", with_lock)
+            leaf.settle_child_steps("run-1", 1)
+    assert taken == [f"{root.key()}:lease", f"{middle.key()}:lease", f"{leaf.key()}:lease"]
+    stored = leaf._durable.get(key)
+    assert isinstance(stored, dict) and stored["child_steps"]["steps"] == 1
+
+
+def test_a_nested_runs_lock_is_refused_once_an_enclosing_run_lost_its_lease(
+    clock: list[int],
+) -> None:
+    """A tool of the child run takes the child session's lock while the
+    root's lease is gone: the child's own lease still holds, but nothing it
+    writes under the lock lands."""
+    root, child, open_root = _nested()
+    ran: list[bool] = []
+    with root.run_lease(60), child.run_lease(60):
+        take_over(open_root())
+
+        def work(session: Session) -> None:
+            ran.append(True)
+            session.using_model("written-by-a-stale-run")
+
+        error = raises_lost(lambda: child.lock(work))
+    assert _code(error) == "session_lock_lost"
+    assert child.model() is None
+
+
+def test_a_nested_runs_write_is_refused_when_an_enclosing_lease_lapses_mid_write(
+    clock: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The root's lease lapses after the chain was checked and before the
+    store takes the child's write: the store's own check covers the whole
+    chain, so the write does not land."""
+    root, child, _ = _nested()
+    key = f"{child.key()}:child"
+    child.claim_child_steps("run-1", 100, 300, True, lambda counted: 3)
+    real = FileSessionStore.put_if_lease
+    lapsed: list[bool] = []
+
+    def put_if_lease(self: FileSessionStore, name: str, *args: Any, **kwargs: Any) -> bool:
+        if name == key and not lapsed:
+            lapsed.append(True)
+            clock[0] += 100  # past the root's 60s; the child's 600s still runs
+        return real(self, name, *args, **kwargs)
+
+    with root.run_lease(60), child.run_lease(600):
+        before = child._durable.get(key)
+        monkeypatch.setattr(FileSessionStore, "put_if_lease", put_if_lease)
+        error = raises_lost(lambda: child.settle_child_steps("run-1", 1))
+    assert lapsed
+    assert _code(error) == "session_lock_lost"
+    assert child._durable.get(key) == before
+
+
+# -- the session lock and forget inside a turn that lost its lease ---------------
+
+
+@pytest.mark.parametrize("lost", ["lapsed", "taken over"])
+def test_a_lock_inside_a_turn_that_lost_its_lease_is_refused_and_leaves_the_lease(
+    clock: list[int], lost: str
+) -> None:
+    first, open_session = _sessions()
+    key = f"{first.key()}:lease"
+    ran: list[bool] = []
+
+    def work(session: Session) -> None:
+        ran.append(True)
+        session.using_model("written-by-a-stale-run")
+
+    with first.run_lease(60):
+        if lost == "lapsed":
+            clock[0] += 120
+        else:
+            take_over(open_session())
+        before = json.dumps(first._lock_store.get(key))
+        error = raises_lost(lambda: first.lock(work))
+        after = json.dumps(first._lock_store.get(key))
+    assert _code(error) == "session_lock_lost"
+    assert ran == []
+    assert after == before
+    assert open_session().model() == "m1"
+
+
+def test_forget_inside_a_turn_whose_lease_lapsed_drops_nothing(clock: list[int]) -> None:
+    first, open_session = _sessions()
+    with first.run_lease(60):
+        clock[0] += 120
+        error = raises_lost(first.forget)
+    assert _code(error) == "session_lock_lost"
+    assert open_session().model() == "m1"
+
+
+def test_a_forget_and_a_fenced_state_write_do_not_wait_on_each_other(clock: list[int]) -> None:
+    """A turn whose lease lapsed calls forget while the worker that took the
+    session over writes its state. Both take the lease lock before the state
+    lock, so neither stalls: the forget is refused at once, the write lands."""
+    stale, open_session = _sessions()
+    store = stale._lock_store
+    state_lock = f"{stale.key()}:ephemeral:write"
+    lease_lock = f"{stale.key()}:lease"
+    ready = threading.Event()
+    writer_holds_lease = threading.Event()
+    forget_moved = threading.Event()
+    forgetting = threading.Event()
+    real = store.with_lock
+    results: dict[str, tuple[str | None, float]] = {}
+
+    def with_lock(key: str, callback: Callable[[], Any], *args: Any, **kwargs: Any) -> Any:
+        name = threading.current_thread().name
+        if name == "forget" and not forgetting.is_set():
+            name = ""  # its own run lease being taken, before the forget
+        if name == "forget" and key == lease_lock:
+            forget_moved.set()
+        if name == "forget" and key == state_lock:
+
+            def inside() -> Any:
+                forget_moved.set()
+                return callback()
+
+            return real(key, inside, *args, **kwargs)
+        if name == "write" and key == state_lock:
+            # The writer holds the lease lock and is about to take the state
+            # lock: the forget starts now, and the writer waits for it to move.
+            writer_holds_lease.set()
+            forget_moved.wait(10)
+        return real(key, callback, *args, **kwargs)
+
+    store.with_lock = with_lock
+
+    def timed(name: str, entry: Callable[[], object]) -> None:
+        started = time.monotonic()
+        error = raises_lost(entry)
+        results[name] = (
+            "ok" if error is None else _code(error) or repr(error),
+            time.monotonic() - started,
+        )
+
+    def forget() -> None:
+        with stale.run_lease(60):
+            ready.set()
+            writer_holds_lease.wait(10)
+            forgetting.set()
+            timed("forget", stale.forget)
+
+    def write() -> None:
+        ready.wait(10)
+        clock[0] += 120  # the stale turn's lease lapses
+        other = open_session()
+        with other.run_lease(60):
+            timed("write", lambda: other.using_model("m2"))
+
+    workers = [
+        threading.Thread(target=forget, name="forget"),
+        threading.Thread(target=write, name="write"),
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(30)
+
+    assert results["forget"][0] == "session_lock_lost"
+    assert results["write"][0] == "ok"
+    assert max(elapsed for _, elapsed in results.values()) < 3
+    assert open_session().model() == "m2"
+
+
+# -- a runner start: no child record from a parent that lost its lease -----------
+
+
+def test_a_parent_that_lost_its_lease_at_the_start_writes_nothing_to_the_child(
+    clock: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The parent's lease is taken after the start gate let the start through
+    and before the child's records are written: not one write reaches the
+    child's record key, not even one undone straight after."""
+    world = World()
+    child_key = f"{world.child().key()}:child"
+    real_started = RunTrees.child_started
+    real_put = FileSessionStore.put
+    real_forget = FileSessionStore.forget
+    took: list[bool] = []
+    written: list[str] = []
+
+    def child_started(self: RunTrees, session: Session, *args: Any, **kwargs: Any) -> Any:
+        found = real_started(self, session, *args, **kwargs)
+        if not took:
+            take_over(world.root())
+            took.append(True)
+        return found
+
+    def put(self: FileSessionStore, key: str, *args: Any, **kwargs: Any) -> None:
+        if took and key == child_key:
+            written.append("put")
+        real_put(self, key, *args, **kwargs)
+
+    def forget(self: FileSessionStore, key: str) -> None:
+        if took and key == child_key:
+            written.append("forget")
+        real_forget(self, key)
+
+    monkeypatch.setattr(RunTrees, "child_started", child_started)
+    monkeypatch.setattr(FileSessionStore, "put", put)
+    monkeypatch.setattr(FileSessionStore, "forget", forget)
+    world.calls(("worker", {"task": "Do it."}))
+    world.text("Fine.")
+
+    error = raises_lost(lambda: world.runtime.send(world.root(), "go"))
+
+    assert took
+    assert _code(error) == "session_lock_lost"
+    assert written == []
+
+
+# -- plans: the live-plans index, and the hooks that reconcile ------------------
+
+
+def test_the_live_plans_index_write_is_refused_after_the_lease_is_lost(
+    clock: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lease is taken between a plan write and its index write: the plan
+    write landed while the lease held, the index write does not."""
+    first, open_session = _sessions()
+    plans = _plans(first)
+    plans.write(first, _plan(1), None)
+    real = Plans._indexed
+    seen: list[Any] = []
+
+    def indexed(self: Plans, session_key: str, plan: Any) -> None:
+        if not seen:
+            take_over(open_session())
+            seen.append(first._durable.get(INDEX_KEY))
+        real(self, session_key, plan)
+
+    monkeypatch.setattr(Plans, "_indexed", indexed)
+    with first.run_lease(60):
+        error = raises_lost(lambda: plans.write(first, {**_plan(2), "status": "done"}, 1))
+    assert _code(error) == "session_lock_lost"
+    assert isinstance(seen[0], dict) and first.key() in seen[0]
+    assert first._durable.get(INDEX_KEY) == seen[0]
+
+
+def _proposed() -> dict[str, Any]:
+    """A draft no approval holds: reconciling it rejects it (a write)."""
+    limits = PlanLimits()
+    draft = machine.check_draft(
+        {
+            "goal": "Ship it.",
+            "steps": [{"title": "One", "instruction": "Do one.", "owner": "agent"}],
+        },
+        limits,
+    )
+    return machine.propose(draft, "digest", PlanIds(), 1_900_000_000, None, limits)
+
+
+@pytest.mark.parametrize("hook", ["after_turn", "decided"])
+def test_a_plan_hook_that_reconciles_after_the_lease_is_lost_is_refused(
+    clock: list[int], hook: str
+) -> None:
+    first, open_session = _sessions()
+    plans = _plans(first)
+    plans.write(first, _proposed(), None)
+    key = f"{first.key()}:plan"
+    with first.run_lease(60):
+        take_over(open_session())
+        before = first.plan_store().get(key)
+        error = raises_lost(lambda: getattr(plans, hook)(first))
+    assert _code(error) == "session_lock_lost"
+    assert first.plan_store().get(key) == before
