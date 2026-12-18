@@ -28,7 +28,6 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from prism.errors import PrismError
 from prism.providers.anthropic.maps import map_messages as anthropic_map
 from prism.providers.mistral.maps import map_messages as chat_map
 from prism.providers.openai.maps import map_messages as responses_map
@@ -672,13 +671,172 @@ def test_a_models_identity_value_that_is_not_text_never_reaches_the_wire(
         assert TOKEN not in repr(request.messages)
         messages = [message_from_dict(m) for m in request.messages]
         plain = [m for m in messages if not isinstance(m, SystemMessage)]
-        try:
-            if listed == "content_blocks":
-                body: Any = anthropic_map(plain)
-            elif listed == "output_items":
-                body = responses_map(messages)
-            else:
-                body = chat_map(plain, [])
-        except PrismError:
-            continue  # core refuses the request: nothing is sent
+        # Core sends the next request: the session is never left unable to.
+        if listed == "content_blocks":
+            body: Any = anthropic_map(plain)
+        elif listed == "output_items":
+            body = responses_map(messages)
+        else:
+            body = chat_map(plain, [])
         assert TOKEN not in json.dumps(body, default=str)
+
+
+def _send_twice(
+    provider: str, listed: str, items: list[dict[str, Any]]
+) -> tuple[dict[str, Any], list[LlmRequest], str]:
+    """A refused call with these provider items, then the next request."""
+    directory = tempfile.mkdtemp(prefix="prism-seal-next-")
+    session = (
+        _harness(directory)
+        .for_(Participant("User", 1))
+        .session("next")
+        .using_mode("chat")
+        .using_provider(provider)
+        .using_model("m")
+    )
+    responses = [
+        LlmResponse(
+            text="",
+            finish_reason="tool_calls",
+            tool_calls=[LlmToolCall("fc_1", "clock", RAW, "call_1")],  # type: ignore[arg-type]
+            additional_content={listed: items},
+        ),
+        LlmResponse(text="done", finish_reason="stop"),
+    ]
+    sent: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        sent.append(request)
+        return responses.pop(0)
+
+    runtime = AgentRuntime(
+        client=client,
+        tools=ToolRegistry().register(_Clock()),
+        modes=ModeRegistry(
+            {"default": "chat", "modes": {"chat": {"tools": ["clock"], "max_steps": 4}}}
+        ),
+    )
+    runtime.send(session, "What time is it?")
+    step = next(e.message for e in session.thread().messages() if e.message.get("tool_calls"))
+    return step, sent, directory
+
+
+def _wire(listed: str, request: LlmRequest) -> Any:
+    """The next request as core puts it on the wire (raising if core refuses it)."""
+    messages = [message_from_dict(m) for m in request.messages]
+    plain = [m for m in messages if not isinstance(m, SystemMessage)]
+    if listed == "content_blocks":
+        return anthropic_map(plain)
+    if listed == "output_items":
+        return responses_map(messages)
+    return chat_map(plain, [])
+
+
+def _anthropic_unpaired(body: Any) -> list[str]:
+    """Every tool use with no result, and every result with no use."""
+    uses: set[str] = set()
+    results: set[str] = set()
+    for message in body:
+        for block in message.get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") in ("tool_use", "server_tool_use", "mcp_tool_use"):
+                uses.add(block["id"])
+            elif isinstance(block.get("tool_use_id"), str):
+                results.add(block["tool_use_id"])
+    return sorted(uses ^ results)
+
+
+@pytest.mark.parametrize(
+    ("kind", "result"),
+    [("server_tool_use", "web_search_tool_result"), ("mcp_tool_use", "mcp_tool_result")],
+)
+def test_a_server_tool_use_naming_a_refused_call_is_not_stored_nor_its_result(
+    kind: str, result: str
+) -> None:
+    use = {
+        "type": kind,
+        "id": "srvtoolu_1",
+        "name": "web_search",
+        "input": {"query": RAW},
+        "caller": {"tool_use_id": "fc_1"},
+    }
+    paired = {
+        "type": result,
+        "tool_use_id": "srvtoolu_1",
+        "content": [{"type": "text", "text": "r"}],
+    }
+    client_use = {"type": "tool_use", "id": "fc_1", "name": "clock", "input": RAW}
+    step, sent, directory = _send_twice("anthropic", "content_blocks", [client_use, use, paired])
+    assert step["additional_content"]["content_blocks"] == [
+        {"type": "tool_use", "id": "fc_1", "name": "clock", "input": SEALED}
+    ]
+    assert [text for text in _stored_strings(directory) if TOKEN in text] == []
+    body = _wire("content_blocks", sent[1])
+    assert _anthropic_unpaired(body) == []
+    assert TOKEN not in json.dumps(body, default=str)
+
+
+@pytest.mark.parametrize(
+    ("kind", "result"),
+    [("server_tool_use", "web_search_tool_result"), ("mcp_tool_use", "mcp_tool_result")],
+)
+def test_a_host_rows_server_tool_use_naming_a_refused_call_is_not_stored_nor_its_result(
+    kind: str, result: str
+) -> None:
+    use = {"type": kind, "id": "fc_1", "name": "web_search", "input": RAW}
+    paired = {"type": result, "tool_use_id": "fc_1", "content": "r"}
+    other = {"type": result, "tool_use_id": "srv_other", "content": "kept"}
+    row, directory = _record({"content_blocks": [use, paired, other]}, RAW)
+    assert row["additional_content"]["content_blocks"] == [other]
+    assert [text for text in _stored_strings(directory) if TOKEN in text] == []
+
+
+#: An item of the refused call whose name is not text, per provider:
+#: (provider, the item list, the item).
+NAMELESS: dict[str, tuple[str, str, dict[str, Any]]] = {
+    "anthropic": (
+        "anthropic",
+        "content_blocks",
+        {"type": "tool_use", "id": "fc_1", "name": {"x": RAW}, "input": RAW},
+    ),
+    "openai-responses": ("openai", "output_items", {**_fc(RAW), "name": [RAW]}),
+    "openai-chat-completions": ("openai", "tool_calls", {**_CHAT, "name": 7}),
+    "mistral": ("mistral", "tool_calls", {**_CHAT, "name": {"x": RAW}}),
+}
+
+
+@pytest.mark.parametrize("shape", list(NAMELESS))
+def test_an_item_whose_name_is_not_text_is_not_stored_and_the_next_request_is_sent(
+    shape: str,
+) -> None:
+    provider, listed, item = NAMELESS[shape]
+    paired = {"type": "tool_result", "tool_use_id": "fc_1", "content": "r"}
+    items = [item, paired] if listed == "content_blocks" else [item]
+    step, sent, directory = _send_twice(provider, listed, items)
+    assert step["additional_content"][listed] == []
+    assert step["tool_calls"][0]["arguments"] == SEALED
+    assert step["tool_calls"][0]["name"] == "clock"
+    assert [text for text in _stored_strings(directory) if TOKEN in text] == []
+    body = _wire(listed, sent[1])
+    assert TOKEN not in json.dumps(body, default=str)
+    if listed == "content_blocks":
+        assert _anthropic_unpaired(body) == []
+
+
+@pytest.mark.parametrize("shape", list(REPLAYED))
+def test_the_next_request_after_a_refusal_is_sent_with_nothing_unpaired(shape: str) -> None:
+    listed, provider, item, _ = REPLAYED[shape]
+    _step, sent, _ = _send_twice(provider, listed, [item])
+    body = _wire(listed, sent[1])
+    assert TOKEN not in json.dumps(body, default=str)
+    if listed == "content_blocks":
+        assert _anthropic_unpaired(body) == []
+    elif listed == "output_items":
+        calls = {e.get("call_id") for e in body if e.get("type") == "function_call"}
+        outputs = {e.get("call_id") for e in body if e.get("type") == "function_call_output"}
+        assert calls == outputs
+    else:
+        calls = {c["id"] for m in body for c in m.get("tool_calls") or []}
+        results = {m.get("tool_call_id") for m in body if m.get("role") == "tool"}
+        assert calls == results
