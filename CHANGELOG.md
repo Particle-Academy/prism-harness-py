@@ -82,7 +82,8 @@
   `record_approval` does.
 
 - A tool handler's return value that cannot be serialised (a set, a cycle,
-  bytes), or whose own reads disagree with what it serialises to, is recorded
+  bytes, NaN or Infinity, or a mapping with a key that is not a string,
+  which JSON would write as another key), or whose own reads disagree with what it serialises to, is recorded
   as the tool failing, with exactly "The tool's result could not be
   serialised, so it was not recorded." or the `inconsistent_host_value`
   message, and nothing of the value is stored.
