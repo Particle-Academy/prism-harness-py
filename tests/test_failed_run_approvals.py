@@ -619,6 +619,21 @@ def test_refuses_a_marked_step_that_lost_its_stamp_as_tampered_never_as_legacy()
     assert rig.handlers == {"alpha": 0, "bravo": 0, "charlie": 0}
 
 
+def test_refuses_a_marked_step_that_lost_its_stamp_and_its_park_record_writing_nothing() -> None:
+    rig = _rig(revoked=None)
+    _edit_step(rig, lambda message: {k: v for k, v in message.items() if k != UNSUPPLIED})
+    # No park record left to compare the step against: only the step itself
+    # says it was edited.
+    _edit_record(rig, lambda stored: None)
+    rig.approve_all()
+    before = [entry.message for entry in rig.session().thread().messages()]
+    error = rig.resume()
+
+    assert _code(error) == "offer_probe_required"
+    assert rig.handlers == {"alpha": 0, "bravo": 0, "charlie": 0}
+    assert [entry.message for entry in rig.session().thread().messages()] == before
+
+
 def test_refuses_a_marked_step_whose_offer_record_no_longer_matches_the_parking_write() -> None:
     rig = _rig(revoked=None)
     step = _step_row(rig.session())

@@ -251,3 +251,16 @@ def test_marks_a_run_failed_in_its_record_while_it_holds_its_lease() -> None:
         isinstance(entry, dict) and entry.get("ended") == "failed"
         for entry in rig.records().values()
     )
+
+
+def test_records_no_run_tree_entry_for_a_run_that_lost_its_lease_as_it_began() -> None:
+    rig = _rig()
+    rig.durable.matches = lambda text: '"depth"' in text
+    rig.durable.hook = rig.take_over
+
+    error = rig.send("go")
+
+    assert rig.durable.hook is None, "the takeover never ran"
+    assert _code(error) == "session_lock_lost"
+    assert rig.records() == {}
+    assert rig.counts.get("echo", 0) == 0
