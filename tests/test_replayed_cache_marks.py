@@ -33,6 +33,7 @@ from prism_harness import (
     Session,
     ToolRegistry,
 )
+from prism_harness.thread import WRITTEN_BY_HARNESS
 
 
 @pytest.fixture(autouse=True)
@@ -192,8 +193,11 @@ def test_a_row_stored_with_marks_before_this_rule_is_read_without_them_by_every_
                         "additional_content": hostile_content(),
                         "tool_approval_requests": [],
                     },
-                    "run_id": None,
+                    # The harness's own step from an earlier run: only such a
+                    # step is sent with its provider content.
+                    "run_id": "run-earlier",
                     "recorded_at": "2026-01-01T00:00:00+00:00",
+                    WRITTEN_BY_HARNESS: True,
                 },
             ]
         },
