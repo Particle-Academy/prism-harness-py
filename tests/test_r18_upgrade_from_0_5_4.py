@@ -85,10 +85,45 @@ def _session(directory: str) -> Session:
     return session
 
 
-def test_an_ungated_call_0_5_4_was_running_reads_interrupted_never_not_run() -> None:
+PARKED_RUN = "096483ac-ae38-4266-a6d0-d18448d6cb01"
+
+
+def _upgraded(slot: bool) -> Session:
+    """The v0.5.4 thread. 0.5.4 kept no run record; its run slot still holds
+    the run that parked (``slot``), which a resume continues."""
     directory = tempfile.mkdtemp(prefix="prism-harness-v054-")
     session = _session(directory)
+    if slot:
+        session.begin_run(PARKED_RUN, "lead", "openai", "m")
     FileSessionStore(directory).put(session.thread()._key, THREAD_V054)
+    return _session(directory)
+
+
+def test_with_its_run_slot_gone_too_the_approval_cannot_be_accounted_for() -> None:
+    session = _upgraded(slot=False)
+    ran: list[tuple[str, dict[str, Any]]] = []
+    runtime = AgentRuntime(
+        client=lambda request: LlmResponse(text="After resume.", finish_reason="stop"),
+        modes=ModeRegistry(MODES),
+        tools=ToolRegistry().register(Tool("echo", ran)).register(Tool("lookup", ran)),
+        config={"provider": "openai", "model": "m"},
+    )
+    [approval] = pending_approval_ids(session.thread().rows())
+    record_approval(session, approval, True)
+    runtime.send(session, "")
+
+    assert ran == []
+    outcomes = {
+        entry["tool_call_id"]: entry["result"]
+        for row in session.thread().rows()
+        if row.get("type") == "tool_result"
+        for entry in row["tool_results"]
+    }
+    assert outcomes["c1"] == "Not run: the run this call was approved in cannot be accounted for."
+
+
+def test_an_ungated_call_0_5_4_was_running_reads_interrupted_never_not_run() -> None:
+    session = _upgraded(slot=True)
 
     ran: list[tuple[str, dict[str, Any]]] = []
     requests: list[LlmRequest] = []

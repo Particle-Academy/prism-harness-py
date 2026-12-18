@@ -226,6 +226,8 @@
   `offer_probe_required`, with nothing written and nothing run. A resume
   that finds its step already answered (no step paused, every call with
   its outcome) runs nothing and is not refused.
+- Upgrade note: a step parked by 0.5.4 whose run slot no longer holds the
+  parking run will not run its approval after upgrading; decide it again.
 - Behaviour change: a call in a parked step whose tool the mode does not list
   at all, and that needed no approval, is now answered "Tool call was not run
   because its tool is not offered" when the step resumes. It read "Tool call
@@ -233,7 +235,36 @@
   implementation.
 - The DEL character (U+007F) in canonical argument text is left raw, as the
   reference core writes it.
-
+- A linked subagent child whose approved call the tool authorization policy now
+  refuses (the grant was revoked while it waited) fails with
+  `call_not_authorized` instead of continuing: no further provider request, and
+  no other tool runs. Top-level sessions are unchanged.
+- **Behaviour change:** an approved tool call now never runs once the run that
+  resumed its approval ended failed. A later continue answers it "Not run: the
+  run this call was approved in ended failed." instead of running it. This
+  applies to top-level sessions as well as subagent children.
+- An approved call whose run cannot be accounted for (its run record is
+  missing and the resuming run does not continue that run, or another run
+  already took the step's approvals up) is answered "Not run: the run this call
+  was approved in cannot be accounted for." and is not run. Neither answer
+  emits a `tool_denied`. A run id begun again keeps the marks of its run
+  record.
+- A later call of a refused child step that the person denied keeps the
+  person's denial and its one `person` event.
+- The runtime's own park writes a random mark (`harness_park_mark`) into the
+  step row and into the parking run's durable record, with a digest of the
+  offer the park stored (`park_offer`). A step carrying a mark
+  resumes only when the asking run's record carries the same mark; otherwise
+  its approved calls are answered "Not run: the run this call was approved in
+  cannot be accounted for.". A host-written step carries no mark, and a mark a
+  host supplies is dropped.
+- The run record writes above (the failed mark, the park mark and the record
+  of which run took a step's approvals up) are fenced by the run's lease like
+  the run's other writes: a run that lost its lease writes none of them and
+  fails with `session_lock_lost`.
+- `Session.begin_run()` refuses, with the new code `run_id_taken`, a run id
+  that a step the runtime wrote already names, except the parked run continued
+  under its own id.
 - Each step's results are replayed directly after it, oldest first, past any
   user, assistant text, system or other row written while its calls ran (a
   host's row, a tool's own nested send), then the results given to its calls

@@ -11,6 +11,7 @@ prism-parity's ``harness-thread-rows`` corpus pins it.
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import math
 import operator
@@ -2506,6 +2507,51 @@ def binding_digest(arguments: object) -> str:
     if not isinstance(arguments, (dict, list)):
         arguments = {}
     return args_digest(arguments)
+
+
+def offer_digest(message: Mapping[str, Any]) -> str:
+    """The digest of a step's offer record: its ``harness_unsupplied`` and
+    ``harness_tool_names`` values, each None when absent, as the JSON array
+    ``[unsupplied, tool_names]`` with every object's keys sorted by byte
+    order, no whitespace, slashes and non-ASCII unescaped; SHA-256, lowercase
+    hex. The same in every port (the reference's ``Thread::offerDigest``).
+    Kept in the parking run's record beside the park mark."""
+    encoded = _offer_json([message.get("harness_unsupplied"), message.get("harness_tool_names")])
+    # A record that cannot be encoded matches no recorded digest (the
+    # reference's json_encode failure).
+    return "" if encoded is None else hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _offer_json(value: object) -> str | None:
+    """JSON as the reference encodes it for the offer digest: object keys
+    sorted by UTF-8 byte order, list order kept, an empty object as ``[]`` (a
+    decoded PHP array), U+2028 and U+2029 escaped; None when a string is not
+    valid Unicode (a lone surrogate)."""
+    if isinstance(value, list):
+        items = [_offer_json(item) for item in value]
+        return None if any(item is None for item in items) else "[" + ",".join(items) + "]"  # type: ignore[arg-type]
+    if isinstance(value, dict):
+        if not value:
+            return "[]"
+        parts: list[str] = []
+        for key in sorted(value, key=lambda name: str(name).encode("utf-8", "surrogatepass")):
+            name = _offer_json(str(key))
+            item = _offer_json(value[key])
+            if name is None or item is None:
+                return None
+            parts.append(name + ":" + item)
+        return "{" + ",".join(parts) + "}"
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+        return (
+            json.dumps(value, ensure_ascii=False)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
+    return json.dumps(value, ensure_ascii=False)
 
 
 def bound_step(row: dict[str, Any]) -> dict[str, Any]:

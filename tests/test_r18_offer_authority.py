@@ -156,6 +156,13 @@ def _drop_record(row: dict[str, Any]) -> None:
     row.pop("harness_unsupplied", None)
 
 
+def _as_legacy(row: dict[str, Any]) -> None:
+    """A step written before the offer record and the park mark existed: a
+    step this build parked keeps its mark, so it is never read as legacy."""
+    row.pop("harness_unsupplied", None)
+    row.pop("harness_park_mark", None)
+
+
 def _drop_record_and_names(row: dict[str, Any]) -> None:
     row.pop("harness_unsupplied", None)
     row.pop("harness_tool_names", None)
@@ -206,7 +213,7 @@ def test_a_refused_step_is_still_superseded_by_a_new_message() -> None:
 def test_a_runtime_park_with_no_record_resumes_within_its_recorded_names() -> None:
     counts: dict[str, int] = {}
     world, approvals = _parked_by_the_runtime(counts)
-    world.edit(_drop_record)
+    world.edit(_as_legacy)
     for approval in approvals:
         record_approval(world.session(), approval, True)
     _runtime(counts, "free", "x").send(world.session(), "")

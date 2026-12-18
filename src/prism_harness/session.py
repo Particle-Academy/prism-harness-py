@@ -20,7 +20,14 @@ from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, 
 from prism_harness.errors import HarnessError
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
-from prism_harness.thread import _CONCURRENT, _LEASES, Thread, _put_fenced, _under_lease
+from prism_harness.thread import (
+    _CONCURRENT,
+    _LEASES,
+    Thread,
+    _put_fenced,
+    _take_parked_in,
+    _under_lease,
+)
 
 __all__ = ["Participant", "Session"]
 
@@ -400,6 +407,21 @@ class Session:
             (deepcopy(capability) if self._resolution_only else capability)
             if isinstance(capability, dict)
             else None
+        )
+
+    def is_linked_child(self) -> bool:
+        """Whether this session is a subagent CHILD, linked beneath a parent:
+        the runner's address for a child, whatever was or was not saved with it
+        (an earlier release saved less), else its DURABLE child records. Never
+        a run context or a run slot: a host resuming a parked child supplies
+        none, and is still resuming a child (the reference's
+        ``Session::isLinkedChild()``).
+
+        Internal: read by the runtime."""
+        return (
+            "::sub::" in self.scope
+            or self.child_binding() is not None
+            or self.child_refs() is not None
         )
 
     def child_refs(self) -> dict[str, dict[str, str] | None] | None:
@@ -1023,13 +1045,33 @@ class Session:
         in the thread (G-387 round 9); :meth:`run` reads the run it replaced
         meanwhile."""
         self._assert_writable()
+        # The slot as STORED now, never this object's cached copy: another
+        # worker may have begun, failed or finished a run since it was read.
+        slot = self._stored_run_slot()
+        # A run id a stored harness step names is never begun again, but for
+        # the parked run continued under its own id.
+        if self._names_run(run_id) and not self._continues_own_parked_run(run_id, slot):
+            raise HarnessError.run_id_taken()
         member: dict[str, Any] = {
             "tree": dict(tree) if isinstance(tree, dict) else tree,
             "depth": depth,
         }
         if provisional:
             member[_PROVISIONAL] = run_id
-        self._remember_run_tree(run_id, member)
+        # The run this one continues: the run the slot held, when that
+        # run had stopped. Read when an approval's run has no record left. A
+        # run parked on approvals stays ``running`` in this port, so the
+        # thread's paused step says it stopped.
+        held = slot.get("id") if isinstance(slot, dict) else None
+        continues = (
+            held
+            if isinstance(slot, dict)
+            and isinstance(held, str)
+            and held != run_id
+            and (slot.get("status") != "running" or held in self._parked_run_ids())
+            else None
+        )
+        self._remember_run_tree(run_id, member, continues)
         run: dict[str, Any] = {
             "id": run_id,
             "status": "running",
@@ -1090,13 +1132,87 @@ class Session:
             return {entry.run_id} if paused and entry.run_id else set()
         return set()
 
+    def _names_run(self, run_id: str) -> bool:
+        """Whether a row the harness wrote to this session's thread names run
+        ``run_id``."""
+        return any(
+            entry.written_by_harness and entry.run_id == run_id
+            for entry in self.thread().messages()
+        )
+
+    def _stored_run_slot(self) -> object:
+        """The run slot as STORED now, read under the run state's write lock,
+        never from this object's cached state: a Session held across other
+        workers' runs judges what they wrote, not what it read before."""
+        key = self._ephemeral_key()
+
+        def read() -> object:
+            stored = self._ephemeral.get(key)
+            return deepcopy(stored.get("run")) if isinstance(stored, dict) else None
+
+        return self._lock_store.with_lock(f"{key}:write", read, 10, 5)
+
+    def _continues_own_parked_run(self, run_id: str, slot: object) -> bool:
+        """Whether beginning ``run_id`` continues the run the slot (as stored)
+        holds under its own id: that run stopped (or is the thread's parked
+        run) and did not fail."""
+        if not isinstance(slot, dict) or slot.get("id") != run_id:
+            return False
+        status = slot.get("status")
+        if status == "failed":
+            return False
+        if status == "running" and run_id not in self._parked_run_ids():
+            return False
+        record = self._run_records().get(run_id)
+        return not (isinstance(record, dict) and record.get("ended") == "failed")
+
+    def remember_park_mark(self, run_id: str) -> None:
+        """Keep the mark run ``run_id`` wrote on the step it parked, and the
+        digest of the offer it parked with, in that run's durable record:
+        both as the parking write made them, never from a caller, so no public
+        call sets or replaces either. Only for the live running run the slot
+        holds, and only into a record that run already has: never creates
+        one.
+
+        Internal: called by the runtime after its own in-run writes."""
+        parked = _take_parked_in(run_id)
+        if parked is None:
+            return
+        mark, offer = parked
+        slot = self._stored_run_slot()
+        if (
+            not isinstance(slot, dict)
+            or slot.get("id") != run_id
+            or slot.get("status") != "running"
+            or not isinstance(self._run_records().get(run_id), dict)
+        ):
+            return
+        self._update_run_record(run_id, {"park_mark": mark, "park_offer": offer})
+
+    def park_record(self, asked_run_id: str) -> tuple[str | None, str | None] | None:
+        """The park mark and offer digest run ``asked_run_id``'s record keeps, or None
+        with no record.
+
+        Internal: read by the runtime before an approved call runs."""
+        entry = self._run_records().get(asked_run_id)
+        if not isinstance(entry, dict):
+            return None
+        mark = entry.get("park_mark")
+        offer = entry.get("park_offer")
+        return (
+            mark if isinstance(mark, str) else None,
+            offer if isinstance(offer, str) else None,
+        )
+
     def _run_trees_key(self) -> str:
         """The run trees live under a key of their own, never in the session's
         durable record, where a host keeps state (capabilities, the child
         binding) another process may change while a run starts."""
         return f"{self.key()}:run-trees"
 
-    def _remember_run_tree(self, run_id: str, member: dict[str, Any]) -> None:
+    def _remember_run_tree(
+        self, run_id: str, member: dict[str, Any], continues: str | None = None
+    ) -> None:
         """Keep a run's tree under the run-trees key, in one locked change:
         the newest runs by an explicit sequence, and always the run the thread
         is parked on, so a retried resume never forgets the tree it belongs
@@ -1119,19 +1235,70 @@ class Session:
                         runs = {name: kept for name, kept in runs.items() if name != held}
             last = stored.get("seq")
             seq = last + 1 if type(last) is int else 1
-            runs = {**runs, run_id: {**member, "seq": seq}}
+            # MERGED into a record the run id already has: a run that reuses a
+            # known id never drops a mark kept on it (``ended``, ``resolves``,
+            # ``resolved_by``, ``continues``, ``park_mark``, ``park_offer``);
+            # a new ``continues`` replaces one.
+            known = runs.get(run_id)
+            marks = (
+                {
+                    name: value
+                    for name, value in known.items()
+                    if name not in ("tree", "depth", "seq", _PROVISIONAL)
+                }
+                if isinstance(known, dict)
+                else {}
+            )
+            runs = {
+                **runs,
+                run_id: {
+                    **marks,
+                    **member,
+                    "seq": seq,
+                    **({"continues": continues} if continues is not None else {}),
+                },
+            }
 
             def order(item: tuple[str, Any]) -> int:
                 at = item[1].get("seq") if isinstance(item[1], dict) else None
                 return at if type(at) is int else 0
 
+            newest = sorted(runs.items(), key=order, reverse=True)
+            # One run that ended failed while resolving approvals the thread is
+            # still parked on is never dropped either, the NEWEST, ONE
+            # per parked run however many there are: its failed mark is what
+            # keeps those approvals from running on a later resume, and a
+            # flood of failed resolvers (forged or not) keeps the record
+            # bounded.
+            pinned: dict[str, str] = {}
+            for held, entry in newest:
+                resolves = (
+                    entry["resolves"]
+                    if isinstance(entry, dict)
+                    and entry.get("ended") == "failed"
+                    and isinstance(entry.get("resolves"), str)
+                    else None
+                )
+                if resolves is not None and resolves in parked and resolves not in pinned.values():
+                    pinned[held] = resolves
             kept: dict[str, Any] = {}
-            for held, entry in sorted(runs.items(), key=order, reverse=True):
-                if len(kept) < _RUN_TREE_HISTORY or held in parked:
+            for held, entry in newest:
+                if len(kept) < _RUN_TREE_HISTORY or held in parked or held in pinned:
                     kept[held] = entry
-            self._durable.put(key, {"seq": seq, "runs": kept})
+            _put_fenced(self._durable, key, {"seq": seq, "runs": kept})
 
-        self._durable.with_lock(key, change, 10, 5)
+        def locked() -> None:
+            self._durable.with_lock(key, change, 10, 5)
+
+        # A write the run makes as its own, FENCED like its run state: while
+        # this context holds the session's run lease or its lock's lease, the
+        # entry lands only if that lease is still ours, checked in the same
+        # step; a run that lost the session records no tree.
+        fence = _LEASES.get().get(f"{self.key()}:state")
+        if fence is None:
+            locked()
+        else:
+            fence(locked)
 
     def _run_tree(self, run_id: str) -> dict[str, str] | None:
         stored = self._durable.get(self._run_trees_key()) or {}
@@ -1163,7 +1330,114 @@ class Session:
         )
 
     def fail_run(self, run_id: str, failure: str) -> Session:
-        return self._finish_run(run_id, "failed", {"failure": failure})
+        try:
+            self._finish_run(run_id, "failed", {"failure": failure})
+        finally:
+            # Kept DURABLY by run id beside its run tree: an approval
+            # decided into this run never runs on a later resume, whatever the
+            # thread kept of the failed run's own answers.
+            self._update_run_record(run_id, {"ended": "failed"})
+        return self
+
+    def approvals_ended_failed(self, asked_run_id: str) -> bool:
+        """Whether the approvals asked in run ``asked_run_id`` were decided
+        into a run that has since ended failed: the asking run itself,
+        or a run that took up resolving them (:meth:`remember_resolving`).
+        Read from the durable run record, or from the run slot while it still
+        holds that run.
+
+        Internal: read by the runtime before an approved call runs."""
+        slot = self._stored_run_slot()
+        if (
+            isinstance(slot, dict)
+            and slot.get("id") == asked_run_id
+            and slot.get("status") == "failed"
+        ):
+            return True
+        for held, entry in self._run_records().items():
+            if not isinstance(entry, dict) or entry.get("ended") != "failed":
+                continue
+            if held == asked_run_id or entry.get("resolves") == asked_run_id:
+                return True
+        return False
+
+    def approvals_unaccounted(
+        self,
+        asked_run_id: str,
+        run_id: str,
+        step_mark: str | None = None,
+        stamped: bool = False,
+    ) -> bool:
+        """Whether the approvals asked in run ``asked_run_id`` cannot be
+        accounted for by run ``run_id``, about to run one, so it must
+        not: the asking run has no record left and is not the run ``run_id``
+        continues, or another run already took them up (and, the step still
+        being open, did not finish them).
+
+        Internal: read by the runtime before an approved call runs."""
+        runs = self._run_records()
+        asked = runs.get(asked_run_id)
+        # A step the harness marked when it parked resumes only while the
+        # asking run's record keeps that same mark.
+        if step_mark is not None and (
+            not isinstance(asked, dict) or asked.get("park_mark") != step_mark
+        ):
+            return True
+        # One this build parked (``stamped``) but left unmarked is never
+        # legacy.
+        if stamped and step_mark is None:
+            return True
+        if not isinstance(asked, dict):
+            current = runs.get(run_id)
+            return not isinstance(current, dict) or current.get("continues") != asked_run_id
+        by = asked.get("resolved_by")
+        return isinstance(by, str) and by != run_id
+
+    def remember_resolving(self, run_id: str, asked_run_id: str) -> None:
+        """Record DURABLY, before it runs any of them, that run ``run_id`` is
+        resolving the approvals asked in run ``asked_run_id``, and on the
+        asking run that ``run_id`` took them up: if it then ends
+        failed, those approvals end with it, and no other run takes them up.
+
+        Internal: written by the runtime before an approved call runs."""
+        self._update_run_record(run_id, {"resolves": asked_run_id})
+        self._update_run_record(asked_run_id, {"resolved_by": run_id})
+
+    def _run_records(self) -> dict[str, Any]:
+        runs = (self._durable.get(self._run_trees_key()) or {}).get("runs")
+        return runs if isinstance(runs, dict) else {}
+
+    def _update_run_record(self, run_id: str, fields: dict[str, Any]) -> None:
+        """Merge ``fields`` into run ``run_id``'s durable record, under the
+        record's own lock.
+
+        A write the run makes as its own, so FENCED like the run state:
+        while this context holds the session's run lease or its lock's
+        lease, the write lands only if that lease is still ours, checked in
+        the same step. A run that lost the session writes nothing here and
+        fails with ``session_lock_lost``."""
+        self._assert_writable()
+        key = self._run_trees_key()
+
+        def change() -> None:
+            stored = self._durable.get(key) or {}
+            held = stored.get("runs")
+            runs: dict[str, Any] = dict(held) if isinstance(held, dict) else {}
+            last = stored.get("seq")
+            seq = last if type(last) is int else 0
+            entry = runs.get(run_id)
+            base = entry if isinstance(entry, dict) else {"tree": "none", "depth": 0, "seq": seq}
+            runs[run_id] = {**base, **fields}
+            _put_fenced(self._durable, key, {"seq": seq, "runs": runs})
+
+        def locked() -> None:
+            self._durable.with_lock(key, change, 10, 5)
+
+        fence = _LEASES.get().get(f"{self.key()}:state")
+        if fence is None:
+            locked()
+        else:
+            fence(locked)
 
     @contextmanager
     def run_lease(self, ttl_seconds: float, new_message: bool = False) -> Iterator[None]:
@@ -1206,6 +1480,9 @@ class Session:
             store.put(key, _lease_record(lease))
 
         store.with_lock(key, take, 10, 5)
+        # Read nothing this object cached before the lease: whatever another
+        # worker wrote meanwhile is read from the store.
+        self._cached_state = None
         thread_key = f"{self.key()}:thread"
         if beside:
             concurrent = _CONCURRENT.set({**_CONCURRENT.get(), thread_key: True})

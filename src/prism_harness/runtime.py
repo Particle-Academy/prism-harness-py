@@ -55,7 +55,13 @@ from prism_harness.subagents import (
     RunContext,
     binding_route,
 )
-from prism_harness.thread import Thread, ThreadMessage, _record_in_run, _without_copied_rows
+from prism_harness.thread import (
+    PARK_MARK_KEY,
+    Thread,
+    ThreadMessage,
+    _record_in_run,
+    _without_copied_rows,
+)
 from prism_harness.thread_rows import (
     ARGUMENTS_AS_SENT,
     EVERY_CALL_UNSUPPLIED,
@@ -66,6 +72,7 @@ from prism_harness.thread_rows import (
     START_DENIED,
     SUPERSEDED,
     SUPERSEDED_RESULT,
+    UNSUPPLIED_AT_PARK,
     UNUSABLE_ARGUMENTS_RECORD,
     ToolCallInput,
     ambiguous_calls,
@@ -83,6 +90,7 @@ from prism_harness.thread_rows import (
     first_decisions,
     last_tool_step,
     new_results,
+    offer_digest,
     owned_rows,
     paired_requests,
     park_record_contradicts,
@@ -1837,6 +1845,11 @@ class AgentRuntime:
                         if isinstance(tree, dict):
                             row["harness_tree"] = {"session": tree["session"], "run": tree["run"]}
             written = _record_in_run(thread, [row], run_id)
+            # The park mark this write gave the step, and the digest of the
+            # offer it stored, kept in the parking run's durable record: taken
+            # from the write that parked, never read back from the stored row
+            # and never from a caller.
+            session.remember_park_mark(run_id)
             # Where this step sits: its own result row names it (G-387 round
             # 15), so the result answers it wherever another writer's row
             # lands before it.
@@ -2290,6 +2303,57 @@ class AgentRuntime:
                 )
             bounded = [tool for tool in offered if scope is not None and tool.name in scope[0]]
             resolved: list[tuple[int, dict[str, Any]]] = []
+            # A linked CHILD, by its durable link and never by a run context
+            # (a host resuming a parked child supplies none): its tools are a
+            # grant from the parent, and a refusal withdraws it.
+            child = live.is_linked_child()
+            revoked: HarnessError | None = None
+            # The run each approval was decided into: the run that
+            # asked it (the run that recorded the step), or a run that took up
+            # resolving it (remember_resolving, written before its first
+            # approved call runs). If either has since ended FAILED, the
+            # step's approvals never run, whether or not the failed run's
+            # answers were written: read from the durable run record. Only a
+            # step the runtime wrote names its run (the reference's
+            # Thread::stepRunId): a run id a host wrote is never a trust
+            # signal, so a host's step or a legacy child's resumes as
+            # before.
+            own_at = _at_position(stored, [entry.position for entry in entries], position)
+            harness_step = own_at is not None and entries[own_at].written_by_harness
+            asked = entries[own_at].run_id if harness_step and own_at is not None else None
+            # The mark the harness's park wrote into the step, read from a
+            # harness-written row only.
+            step_mark_value = (
+                entries[own_at].message.get(PARK_MARK_KEY)
+                if harness_step and own_at is not None
+                else None
+            )
+            step_mark = step_mark_value if isinstance(step_mark_value, str) else None
+            # A step this build parked carries the offer record's stamp
+            # (UNSUPPLIED_AT_PARK) and a mark: it is never read as legacy. A
+            # mark with no stamp, or an offer record that is not the one the
+            # parking write stored, is a step edited since it parked: refused,
+            # with nothing run.
+            own_message = entries[own_at].message if harness_step and own_at is not None else None
+            stamped = own_message is not None and (
+                UNSUPPLIED_AT_PARK in own_message or PARK_MARK_KEY in own_message
+            )
+            if (
+                own_message is not None
+                and PARK_MARK_KEY in own_message
+                and UNSUPPLIED_AT_PARK not in own_message
+            ):
+                raise HarnessError.offer_unverifiable()
+            if own_message is not None and asked is not None and step_mark is not None:
+                parked = live.park_record(asked)
+                if (
+                    parked is not None
+                    and parked[0] == step_mark
+                    and parked[1] != offer_digest(own_message)
+                ):
+                    raise HarnessError.offer_unverifiable()
+            resolving = False
+
             unusable = unusable_stored_calls(stored) | {
                 row["id"] for row in calls if not _digestible(row["arguments"])
             }
@@ -2345,7 +2409,37 @@ class AgentRuntime:
                     resolved.append(
                         (index, tool_result_entry(cleared, _approval_expired(call.name)))
                     )
+                elif decision is not None and decision["approved"] and revoked is not None:
+                    # The child's run ends at the refused call: no
+                    # later approved call of the step runs, now or on a later
+                    # resume, and each is answered so none stays open. A call
+                    # the person denied keeps that denial, and its one event,
+                    # as the person's: only a call that would otherwise
+                    # run is answered here.
+                    self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
+                    resolved.append((index, tool_result_entry(call, CHILD_RUN_REVOKED)))
                 elif decision is not None and decision["approved"]:
+                    # An approval decided into a run that has since ended
+                    # FAILED never runs; nor one whose run cannot be
+                    # accounted for: its record is lost, trimmed or edited and
+                    # this run does not provably continue the run that asked
+                    # it, or another run took it up. Each is answered and
+                    # never run, with no tool_denied (the reference's).
+                    refused_as: str | None = None
+                    if asked is not None and live.approvals_ended_failed(asked):
+                        refused_as = FAILED_RUN_APPROVAL
+                    elif asked is not None and asked != run_id and not resolving:
+                        # This run takes the step's approvals up, durably,
+                        # before it runs one of them: if it then ends failed,
+                        # they end with it.
+                        if live.approvals_unaccounted(asked, run_id, step_mark, stamped):
+                            refused_as = UNACCOUNTED_APPROVAL
+                        else:
+                            live.remember_resolving(run_id, asked)
+                            resolving = True
+                    if refused_as is not None:
+                        resolved.append((index, tool_result_entry(call, refused_as)))
+                        continue
                     # WRITE-AHEAD (G-387 round 15): the started row first, in
                     # one write with the check that the call is still open. A
                     # superseding row recorded before it has denied the call,
@@ -2362,13 +2456,15 @@ class AgentRuntime:
                         resolved.append((index, tool_result_entry(call, refused)))
                         continue
                     self._tool_decision(ToolApproved, live, run_id, call, declared, "person")
-                    entry, ran = self._run_approved(bounded, call)
+                    entry, ran, refusal = self._run_approved(bounded, call, child)
                     if ran:
                         # Only a call that was invoked is reported as called;
                         # one refused instead (not offered, not authorized) is
                         # not.
                         called.append(call.name)
                     resolved.append((index, entry))
+                    if refusal is not None:
+                        revoked = refusal
                 elif decision is None:
                     self._tool_decision(ToolDenied, live, run_id, call, declared, "person")
                     resolved.append(
@@ -2416,6 +2512,11 @@ class AgentRuntime:
                 return [answering_step(row, position) if row["tool_results"] else row]
 
             _record_in_run(thread, [], run_id, answer_row)
+            # Raised only once the step's outcomes are recorded: the
+            # calls that ran keep their results, and nothing is left open. The
+            # run fails here, before any further provider request.
+            if revoked is not None:
+                raise revoked
             return bounded
 
         wait = options.get("lock_wait", _RESOLUTION_WAIT_SECONDS)
@@ -2573,8 +2674,8 @@ class AgentRuntime:
 
     @classmethod
     def _run_approved(
-        cls, offered: Sequence[HarnessTool], call: ToolCallInput
-    ) -> tuple[dict[str, Any], bool]:
+        cls, offered: Sequence[HarnessTool], call: ToolCallInput, child: bool
+    ) -> tuple[dict[str, Any], bool, HarnessError | None]:
         """Run a call a person approved, or record why it could not run, and
         say whether it was invoked.
 
@@ -2583,15 +2684,22 @@ class AgentRuntime:
         offered to this run or the authorizer now refuses it, would raise again
         on every later send(), and the session could never move on. The approval
         stands, but the call does not run.
+
+        In a linked CHILD (``child``) a refusal also ends the run: it
+        is recorded the same way, and handed back for the caller to raise once
+        the step's outcomes are written. The parent granted the child its
+        tools; the refusal withdraws that grant, and is not a per-call decision
+        the child's model may route around. A top-level run is unchanged.
         """
         if not any(tool.name == call.name for tool in offered):
             return (
                 tool_result_entry(call, f"Not run: {call.name} is not available to this run."),
                 False,
+                None,
             )
 
         try:
-            return cls._invoke(offered, call), True
+            return cls._invoke(offered, call), True, None
         except HarnessError as error:
             if harness_code(error) == "call_not_authorized":
                 return (
@@ -2599,6 +2707,7 @@ class AgentRuntime:
                         call, f"Not run: this call to {call.name} is not authorized."
                     ),
                     False,
+                    error if child else None,
                 )
             raise
 
@@ -2753,6 +2862,25 @@ def _at_position(
         if stored == position and index < len(rows):
             return index if step_calls(rows[index]) else None
     return None
+
+
+#: The result of each call of a step after a linked child's refused approved
+#: call: not run, because the child's run ended at that refusal. One
+#: fixed text in every language.
+CHILD_RUN_REVOKED = (
+    "Not run: an earlier call in this step was refused by the tool authorization policy,"
+    " and the subagent run ended."
+)
+
+
+#: The result of an approved call whose approval was decided into a run that
+#: has since ended failed: never run on it. One fixed text in every
+#: language.
+FAILED_RUN_APPROVAL = "Not run: the run this call was approved in ended failed."
+
+#: The result of an approved call whose run cannot be accounted for:
+#: never run on it. One fixed text in every language.
+UNACCOUNTED_APPROVAL = "Not run: the run this call was approved in cannot be accounted for."
 
 
 #: The one outcome of an open call of a resumed step whose tool the mode
