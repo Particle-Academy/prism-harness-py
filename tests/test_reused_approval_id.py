@@ -2,8 +2,11 @@
 
 A later step whose approval request carries an approval id an earlier step
 already asked for (and a person already decided) is a NEW request: the old
-decision never authorizes its call. Its call never runs on that decision; the
-step stays unanswered and waits for its own decision.
+decision never authorizes its call. The reused id counts as NO decision for
+it, so it is treated as any undecided gated call: the step the harness writes
+parks, and a resume answers the call "No approval response provided", never
+running it. The step is never closed as replaced, and no resume continues past
+it while its call has no outcome.
 
 Both writers are covered: the harness writing the later step (an id generator
 that repeats) and a host recording it with ``Thread.record``; a mode that
@@ -24,12 +27,20 @@ from typing import Any
 import pytest
 from test_repeated_call_ids import Recording, rows, say
 
-from prism_harness import AgentResponse, HarnessError, Participant, Session, record_approval
+from prism_harness import (
+    AgentResponse,
+    HarnessError,
+    LlmResponse,
+    Participant,
+    Session,
+    record_approval,
+)
 from prism_harness import runtime as runtime_module
 from prism_harness.thread_rows import pending_approval_ids
 
 REUSED = "apr_1"
 REPLACED = "Tool call was not run because a later step replaced it"
+NO_DECISION = "No approval response provided"
 SCHEMA: dict[str, Any] = {
     "name": "answer",
     "type": "object",
@@ -130,7 +141,7 @@ LATER_IDS = ["other-call", "same-id-other-args"]
 @pytest.mark.usefixtures("repeating_ids")
 @pytest.mark.parametrize("approved", [True, False], ids=["approved", "denied"])
 @pytest.mark.parametrize(("call_id", "n"), LATER, ids=LATER_IDS)
-def test_a_harness_step_reusing_a_decided_id_parks_and_never_runs(
+def test_a_harness_step_reusing_a_decided_id_is_undecided_and_never_runs(
     approved: bool, call_id: str, n: int
 ) -> None:
     world = Probe("guarded")
@@ -149,19 +160,26 @@ def test_a_harness_step_reusing_a_decided_id_parks_and_never_runs(
     assert ran(world, 1) is approved
     assert not ran(world, n)
     assert outcomes(world, n) == []
+    # Parked, as a step with an undecided gated call is; nothing under the
+    # reused id can be decided.
     assert second.finish_reason == "awaiting_approval"
+    assert second.pending_approvals == []
+    assert second.decided_awaiting_resume is False
 
     again = resume(world)
     assert not ran(world, n)
-    assert outcomes(world, n) == []
-    assert again.finish_reason == "awaiting_approval"
+    assert outcomes(world, n) == [NO_DECISION]
+    assert again.finish_reason == "stop"
+    resume(world)
+    assert not ran(world, n)
+    assert outcomes(world, n) == [NO_DECISION]
 
 
 @pytest.mark.parametrize("mode", ["guarded", "chat"])
 @pytest.mark.parametrize("approved", [True, False], ids=["approved", "denied"])
 @pytest.mark.parametrize(("call_id", "n"), LATER, ids=LATER_IDS)
 @pytest.mark.parametrize("when", ["after_step_1_settled", "before_step_1_settled"])
-def test_a_host_step_reusing_a_decided_id_parks_and_never_runs(
+def test_a_host_step_reusing_a_decided_id_is_undecided_and_never_runs(
     mode: str, approved: bool, call_id: str, n: int, when: str
 ) -> None:
     world = Probe(mode)
@@ -182,18 +200,18 @@ def test_a_host_step_reusing_a_decided_id_parks_and_never_runs(
         assert ran(world, 1) is approved
 
     host_step(world, call_id, n)
+    assert pending_approval_ids(rows(world.root())) == []
     first = resume(world)
     assert not ran(world, n)
-    assert outcomes(world, n) == []
-    assert first.finish_reason == "awaiting_approval"
+    assert outcomes(world, n) == [NO_DECISION]
+    assert first.finish_reason == "stop"
 
-    again = resume(world)
+    resume(world)
     assert not ran(world, n)
-    assert outcomes(world, n) == []
-    assert again.finish_reason == "awaiting_approval"
+    assert outcomes(world, n) == [NO_DECISION]
 
 
-def held_world(approved: bool) -> Probe:
+def later_world(approved: bool) -> Probe:
     """Step 1 asked under ``apr_1`` and was decided and settled; a host then
     recorded step 2 asking again under ``apr_1`` for another call."""
     world = Probe("guarded")
@@ -216,25 +234,23 @@ def held_world(approved: bool) -> Probe:
 
 @pytest.mark.parametrize("approved", [True, False], ids=["approved", "denied"])
 @pytest.mark.parametrize("decision", [True, False], ids=["approve-again", "deny-again"])
-def test_no_decision_under_the_reused_id_answers_the_held_step(
+def test_no_decision_can_be_recorded_under_the_reused_id_for_the_later_call(
     approved: bool, decision: bool
 ) -> None:
-    world = held_world(approved)
+    world = later_world(approved)
     assert pending_approval_ids(rows(world.root())) == []
     with pytest.raises(HarnessError) as caught:
         record_approval(world.fresh().root(), REUSED, decision)
     assert caught.value.code == "approval_not_pending"
 
-    waiting = resume(world)
-    assert waiting.finish_reason == "awaiting_approval"
-    assert waiting.pending_approvals == []
-    assert waiting.decided_awaiting_resume is False
+    resumed = resume(world)
+    assert resumed.finish_reason == "stop"
     assert not ran(world, 2)
-    assert outcomes(world, 2) == []
+    assert outcomes(world, 2) == [NO_DECISION]
 
 
-def test_a_new_message_replaces_the_held_step_and_its_call_never_runs() -> None:
-    world = held_world(True)
+def test_a_new_message_supersedes_the_later_step_and_its_call_never_runs() -> None:
+    world = later_world(True)
     world.text("Fresh.")
     answer = world.fresh().runtime.send(world.root(), "Something else")
 
@@ -244,15 +260,15 @@ def test_a_new_message_replaces_the_held_step_and_its_call_never_runs() -> None:
     assert pending_approval_ids(rows(world.root())) == []
 
 
-def test_a_structured_resume_of_a_held_step_stays_paused() -> None:
-    world = held_world(True)
-    waiting = world.fresh().runtime.send_structured(world.root(), "", SCHEMA)
-    assert waiting.finish_reason == "awaiting_approval"
+def test_a_structured_resume_answers_the_later_call_undecided() -> None:
+    world = later_world(True)
+    world.queue.append(LlmResponse(text="", finish_reason="stop", structured={"ok": True}))
+    world.fresh().runtime.send_structured(world.root(), "", SCHEMA)
     assert not ran(world, 2)
-    assert outcomes(world, 2) == []
+    assert outcomes(world, 2) == [NO_DECISION]
 
 
-def test_a_fresh_request_beside_a_held_one_is_decided_and_the_held_call_still_waits() -> None:
+def test_a_fresh_request_beside_a_reused_one_is_decided_and_the_reused_call_is_not() -> None:
     world = Probe("guarded")
     world.root().thread().record(
         [
@@ -289,11 +305,11 @@ def test_a_fresh_request_beside_a_held_one_is_decided_and_the_held_call_still_wa
 
     assert ran(world, 3)
     assert not ran(world, 2)
-    assert outcomes(world, 2) == []
-    assert waiting.finish_reason == "awaiting_approval"
+    assert outcomes(world, 2) == [NO_DECISION]
+    assert waiting.finish_reason == "stop"
 
 
-def test_an_exact_copy_under_the_reused_id_holds_nothing() -> None:
+def test_an_exact_copy_under_the_reused_id_asks_for_nothing() -> None:
     """A copy of step 1 (the same call under the same request) is no new
     step: it asks for nothing, and the session does not wait on it."""
     world = Probe("guarded")
