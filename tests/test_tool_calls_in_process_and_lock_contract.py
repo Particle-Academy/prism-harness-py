@@ -204,9 +204,8 @@ def off_thread_hits(src: Path) -> list[str]:
 def test_src_runs_no_tool_call_in_another_process_or_thread() -> None:
     """There is no out-of-process path to journal. The file store's identity
     query (a fixed system command, no tool call) may import subprocess, in
-    exactly its two files; nothing in src may name a process or thread pool,
-    an executor, ``to_thread``, ``run_in_executor``, a new
-    ``threading.Thread(``, ``os.fork`` or ``asyncio.gather``."""
+    exactly its two files; nothing else in src may name any construct the
+    module docstring lists."""
     assert off_thread_hits(Path(prism_harness.__file__).parent) == []
 
 
