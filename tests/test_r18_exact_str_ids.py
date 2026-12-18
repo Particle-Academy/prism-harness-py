@@ -300,3 +300,37 @@ def test_a_tool_result_whose_stored_tool_name_is_an_int_is_refused() -> None:
     row = {"type": "tool_result", "tool_results": [entry], "tool_approval_responses": []}
 
     _refused(world, lambda: world.session().thread().record([row]))
+
+
+@pytest.mark.parametrize("bad", list(BAD))
+def test_a_0_1_0_request_row_approval_id_must_be_an_exact_str(bad: str) -> None:
+    # A 0.1.0 thread kept each request in its own row; the reader takes the
+    # request's ``id`` as both its approval id and its call id.
+    world = World()
+    step = {"type": "assistant", "content": "", "tool_calls": [_call()]}
+    request = {"type": "tool_approval_request", "approvals": [{"id": BAD[bad]}]}
+
+    _refused(world, lambda: world.session().thread().record([step, request]))
+
+
+@pytest.mark.parametrize("bad", list(BAD))
+@pytest.mark.parametrize("field", ["tool_call_id", "name", "tool_call_result_id"])
+def test_a_0_1_0_result_row_own_id_field_must_be_an_exact_str(field: str, bad: str) -> None:
+    # A 0.1.0 result row carries its one result in its own fields.
+    world = World()
+    step = {"type": "assistant", "content": "", "tool_calls": [_call()]}
+    result = {"type": "tool_result", "tool_call_id": "c1", "name": "x", "result": "ok"}
+    result[field] = BAD[bad]
+
+    _refused(world, lambda: world.session().thread().record([step, result]))
+
+
+def test_0_1_0_rows_with_exact_str_ids_are_accepted() -> None:
+    world = World()
+    step = {"type": "assistant", "content": "", "tool_calls": [_call()]}
+    request = {"type": "tool_approval_request", "approvals": [{"id": "c1"}]}
+    result = {"type": "tool_result", "tool_call_id": "c1", "name": "x", "result": "ok"}
+
+    world.session().thread().record([step, request, result])
+
+    assert world.counts == {}
