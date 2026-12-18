@@ -2689,14 +2689,8 @@ class AgentRuntime:
             # writes nothing unless the thread is still that run's: its step
             # the last one, and no call left without an outcome.
             if resumes is not None:
-                step = last_tool_step(stored)
-                owner = (
-                    entries[step].run_id
-                    if step is not None and entries[step].written_by_harness
-                    else None
-                )
                 if (
-                    owner != resumes
+                    not _ends_with_run(stored, entries, resumes)
                     or self._unresolved(live, mode, stored) is not None
                     or replaced_earlier_steps(stored)
                 ):
@@ -3813,6 +3807,27 @@ def _still_waiting(live: Session, run_id: str) -> bool:
         live.run_status(run_id) == "awaiting_tool"
         and not live.cancel_requested_for(run_id)
         and live.pending_tool_record() is None
+        and _ends_with_run(*live.thread().snapshot(), run_id)
+    )
+
+
+def _ends_with_run(
+    stored: Sequence[Mapping[str, Any]], entries: Sequence[ThreadMessage], run_id: str
+) -> bool:
+    """Whether the thread still ends with run ``run_id``'s own rows: its last
+    row and its last tool step were both written by the harness for that run.
+    Only the store's record of who wrote a row counts, never what a row says
+    of itself, so a row a host recorded after the step never passes."""
+    if not entries:
+        return False
+    last = entries[-1]
+    step = last_tool_step(stored)
+    return (
+        last.written_by_harness
+        and last.run_id == run_id
+        and step is not None
+        and entries[step].written_by_harness
+        and entries[step].run_id == run_id
     )
 
 

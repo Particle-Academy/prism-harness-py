@@ -75,7 +75,9 @@
   session lock before they resume it; a run that has moved on is left as it
   is, with nothing written. While that resume runs, a new message on the
   session is refused `run_live`, and the resume answers only its own run's
-  step.
+  step. Whose rows those are is read only from the thread's own record of
+  which rows the harness wrote; a row a host records after the step stops
+  the resume.
 
 - A durable, cross-process cancel: `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
