@@ -616,7 +616,9 @@ A resume judges its step again from the thread it reads under the session
 lock, and answers only the step it judged: when the paused step it finds
 there is not that step, the resume is refused (`offer_probe_required`),
 with nothing written and nothing run. Resume again to act on the step
-that is paused now.
+that is paused now. A resume that finds its step already answered
+(another worker's resume of it finished first) runs nothing and is not
+refused.
 
 A parked step written by the host can only be denied. A step that asks for
 approval and is recorded with no runtime to ask is recorded without a
