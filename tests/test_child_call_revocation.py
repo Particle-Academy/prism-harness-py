@@ -1,4 +1,4 @@
-"""G-479: a linked CHILD whose approved call the policy now refuses (the parent
+"""A linked CHILD whose approved call the policy now refuses (the parent
 revoked the grant while the child was parked) FAILS CLOSED.
 
 It fails with call_not_authorized, makes no further provider request and runs
@@ -247,7 +247,7 @@ def test_a_top_level_session_is_unchanged() -> None:
     assert "Not run: this call to lookup is not authorized." in rows
 
 
-# G-492: a later host send to a child that failed on a policy refusal is a NEW
+# A later host send to a child that failed on a policy refusal is a NEW
 # turn. (a) The failed run stays failed: no later event names its run id, and
 # the new turn has a distinct run id. (b) In the new turn a model re-calling
 # the revoked tool is refused by the policy, and the step's later calls do not

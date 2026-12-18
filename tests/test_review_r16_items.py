@@ -501,8 +501,8 @@ def test_a_failed_ungated_started_write_leaves_one_honest_outcome(
         world.text("Again.")
         world.fresh().runtime.send(world.root(), "")
         # The run that ASKED the approval ended failed, so the approval ends
-        # with it and the gated call never runs (G-500, the reference's rule:
-        # fail closed for a top-level run too). Before G-500 it ran here.
+        # with it and the gated call never runs (the reference's rule:
+        # fail closed for a top-level run too). Before this rule it ran here.
         assert outcomes(world.root(), 1) == [runtime_module.FAILED_RUN_APPROVAL]
         assert ("echo", {"n": 1}) not in world.ran_with
     else:

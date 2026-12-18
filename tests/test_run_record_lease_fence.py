@@ -87,12 +87,7 @@ class _Rig:
         return harness.for_(Participant("User", 1)).session("support")
 
     def session(self) -> Session:
-        return (
-            self.bare()
-            .using_mode("guarded")
-            .using_provider("anthropic")
-            .using_model("m1")
-        )
+        return self.bare().using_mode("guarded").using_provider("anthropic").using_model("m1")
 
     def records(self) -> dict[str, Any]:
         stored = self.durable.get(f"{self.bare().key()}:run-trees") or {}

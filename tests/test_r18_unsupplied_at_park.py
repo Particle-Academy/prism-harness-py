@@ -221,7 +221,9 @@ def test_a_step_with_no_record_but_its_names_resumes_within_them() -> None:
     key = session.thread()._key
     document = store.get(key)
     for entry in document["messages"]:
+        # Written before the offer record and the park mark existed.
         entry["message"].pop("harness_unsupplied", None)
+        entry["message"].pop("harness_park_mark", None)
     store.put(key, document)
     record_approval(world.session(), approval, True)
 

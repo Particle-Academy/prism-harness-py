@@ -1,4 +1,4 @@
-"""G-500: a linked child parks on three gated calls (B, C, D). B's grant is
+"""A linked child parks on three gated calls (B, C, D). B's grant is
 revoked, every call is approved, and resume 1 fails the run at B. The durable
 write of the step's answers then FAILS (a store fault), so C and D are left
 with approvals and no answer. A later send must still not run C or D on
@@ -224,8 +224,8 @@ def test_an_approval_asked_by_a_run_that_failed_on_its_ungated_batch_never_runs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The run that ASKED the approval ended failed, so the approval ends with
-    it and the gated call never runs (G-500, the reference's rule: fail closed
-    for a top-level run too; TS review-r16 U2). Before G-500 it ran here."""
+    it and the gated call never runs (the reference's rule: fail closed
+    for a top-level run too). Before this rule it ran here."""
     from test_concurrent_supersede import Hooked
     from test_repeated_call_ids import say
     from test_review_r15_items import _failing_ungated_write
@@ -248,7 +248,7 @@ def test_an_approval_asked_by_a_run_that_failed_on_its_ungated_batch_never_runs(
 
 def test_a_missing_run_record_fails_closed() -> None:
     """The record of the run an approval was decided into is missing or aged
-    out (G-500): the resume fails closed, and C and D never run."""
+    out: the resume fails closed, and C and D never run."""
     w = _world()
     assert w.store.faults > 0
     key = w.child().key()
