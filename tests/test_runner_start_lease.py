@@ -6,7 +6,8 @@ refused ``child_busy`` (outcome ``denied``) before it writes anything or calls
 the model. That holds whatever the child's delegation step holds say (one
 older than ``lock_ttl`` and never renewed reads as no hold), and it holds for
 a second start that runs entirely between the first start's lease take and
-its hold claim.
+its hold claim. A start made inside the host run's own context (a tool or
+hook of that run) does not share that run's lease either.
 
 Entered at the public seam (``SubagentRunner.run``); the interleaving is
 driven by a hook on the first start's gate read, with the second start on its
@@ -63,7 +64,10 @@ def _child_state(world: World, name: str) -> dict[str, Any]:
     }
 
 
-def test_a_start_is_refused_while_a_host_run_holds_the_child_after_its_hold_went_stale() -> None:
+@pytest.mark.parametrize("where", ["inside the host run", "on another thread"])
+def test_a_start_is_refused_while_a_host_run_holds_the_child_after_its_hold_went_stale(
+    where: str,
+) -> None:
     world = World()
     world.run_child_in_runner("big")
     record_approval(world.fresh().child("big"), world.pending(world.child("big"))[0], True)
@@ -77,9 +81,18 @@ def test_a_start_is_refused_while_a_host_run_holds_the_child_after_its_hold_went
             hold["at"] -= 10_000  # older than lock_ttl, never renewed
         set_child_field(child, "child_steps", record)
         before, state = child_requests(world), _child_state(world, "big")
-        result = delegate(_another_worker(world), "big", "Again.")
-        seen["outcome"] = result.outcome
-        seen["text"] = result.text
+
+        def start() -> None:
+            result = delegate(_another_worker(world), "big", "Again.")
+            seen["outcome"] = result.outcome
+            seen["text"] = result.text
+
+        if where == "on another thread":
+            thread = threading.Thread(target=start)
+            thread.start()
+            thread.join(30)
+        else:
+            start()
         seen["model_calls"] = child_requests(world) - before
         seen["unchanged"] = _child_state(world, "big") == state
 
