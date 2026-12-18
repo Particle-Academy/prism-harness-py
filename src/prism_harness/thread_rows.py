@@ -670,6 +670,10 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
             whole = values
     if sealed_lists or whole is not merged:
         sealed["additional_content"] = whole
+    # Content that is not an object cannot be sealed item by item: beside a
+    # refused call it is not stored (an empty object in its place).
+    if "additional_content" in row and not isinstance(extra, dict) and None in ran:
+        sealed["additional_content"] = {}
     return sealed
 
 

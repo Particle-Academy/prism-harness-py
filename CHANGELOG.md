@@ -107,7 +107,9 @@
   and every call such an object names is refused with it. A
   `server_tool_use` or `mcp_tool_use` item naming a refused call, and an
   item whose `type` or `name` is not text, is not stored at all, and neither
-  is any result block (`tool_use_id`) answering it. Beside a refused
+  is any result block (`tool_use_id`) answering it. An `additional_content`
+  that is not an object is stored as an empty object beside a refused call.
+  Beside a refused
   call, content nested deeper than 512 levels is stored in that sealed form
   as a whole. Rows whose calls all run are stored exactly as before.
 
