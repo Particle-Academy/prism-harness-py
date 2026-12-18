@@ -357,7 +357,10 @@ _ITEMS: dict[str, tuple[str, dict[str, Any], tuple[str, ...]]] = {
 }
 
 _ITEM_CASES = [
-    (items, field, bad) for items, (_, _, fields) in _ITEMS.items() for field in fields for bad in BAD
+    (items, field, bad)
+    for items, (_, _, fields) in _ITEMS.items()
+    for field in fields
+    for bad in BAD
 ] + [("tool_calls", "function.name", bad) for bad in BAD]
 
 
@@ -371,7 +374,9 @@ def _item_with(items: str, field: str, value: Any) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(("items", "field", "bad"), _ITEM_CASES)
-def test_a_host_provider_item_id_field_must_be_an_exact_str(items: str, field: str, bad: str) -> None:
+def test_a_host_provider_item_id_field_must_be_an_exact_str(
+    items: str, field: str, bad: str
+) -> None:
     world = World()
     row = {
         "type": "assistant",
@@ -392,7 +397,7 @@ def test_a_model_client_provider_item_id_field_must_be_an_exact_str(
             LlmResponse(
                 text="",
                 finish_reason="tool_calls",
-                tool_calls=[LlmToolCall("c1", "x", "{bad", result_id="r1")],
+                tool_calls=[LlmToolCall("c1", "x", {}, result_id="r1")],
                 additional_content={items: [_item_with(items, field, BAD[bad])]},
             ),
             LlmResponse(text="done", finish_reason="stop"),
