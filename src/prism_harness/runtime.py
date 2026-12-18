@@ -1730,14 +1730,15 @@ class AgentRuntime:
             # or a provider item carrying ones that cannot be used) never
             # runs. What was checked is what is stored.
             sealed = _sealed_step(response, calls)
+            # Kept per call, never per id: a call sharing its id with an
+            # unusable one is judged by its own arguments.
             unusable = {
-                call.id
-                for call in response.tool_calls
-                if not _digestible(usable_arguments(call.arguments))
-            } | {
-                stored["id"]
-                for stored in sealed["tool_calls"]
-                if isinstance(stored, dict) and stored.get("arguments_malformed") is True
+                id(call)
+                for call, given, stored in zip(
+                    calls, response.tool_calls, sealed["tool_calls"], strict=True
+                )
+                if not _digestible(usable_arguments(given.arguments))
+                or (isinstance(stored, dict) and stored.get("arguments_malformed") is True)
             }
             failed_finish = finish_reason in ("error", "unknown")
             # The host policy is read per call, never cached for the run, so a
@@ -1745,7 +1746,7 @@ class AgentRuntime:
             auto_allowed: list[ToolCallInput] = []
             gated: list[ToolCallInput] = []
             for call in [] if failed_finish else calls:
-                if call.id in unusable:
+                if id(call) in unusable:
                     continue
                 if call.name in person_gated:
                     # Asked about on the resumed step with no trusted offer
@@ -1899,7 +1900,7 @@ class AgentRuntime:
             # asked, a host) that replaced the step gave every call its one
             # outcome already: such a call gets no started row and never
             # runs, so it is never "not run" AND run.
-            batch = [call for call in calls if call not in gated and call.id not in unusable]
+            batch = [call for call in calls if call not in gated and id(call) not in unusable]
             if batch:
                 try:
                     allowed = self._start_batch(thread, run_id, step_position, calls, batch)
@@ -1920,11 +1921,11 @@ class AgentRuntime:
                 if call in gated:
                     continue
 
-                if call.id not in unusable and id(call) not in allowed:
+                if id(call) not in unusable and id(call) not in allowed:
                     continue  # replaced before it started: its outcome stands
 
                 if (
-                    call.id not in unusable
+                    id(call) not in unusable
                     and call is not batch[0]
                     and not self._still_open(thread, run_id, step_position, calls, call)
                 ):
@@ -1934,7 +1935,7 @@ class AgentRuntime:
                     # outcome while it is running.
                     continue
 
-                if call.id in unusable:
+                if id(call) in unusable:
                     results.append(
                         tool_result_entry(
                             call, f"Not run: the arguments for {call.name} are not a JSON object."

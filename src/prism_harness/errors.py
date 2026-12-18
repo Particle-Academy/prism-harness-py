@@ -95,6 +95,9 @@ class ErrorCode(str, Enum):
     #: A tool result in a request cannot be paired with exactly one call, so
     #: two calls or two results would be sent under one id. Nothing was sent.
     DUPLICATE_TOOL_CALL_ID = "duplicate_tool_call_id"
+    #: Stored provider content in a request names a tool call under another
+    #: tool name than the call's own. Nothing was sent.
+    UNREPLAYABLE_STORED_CONTENT = "unreplayable_stored_content"
     #: A structured turn came back with text holding no readable document.
     STRUCTURED_UNREADABLE = "structured_unreadable"
     #: A structured turn returned a document its schema refuses.
@@ -527,6 +530,19 @@ class HarnessError(Exception):
             ErrorCode.DUPLICATE_TOOL_CALL_ID,
             "Two tool calls or two tool results in this request would be sent with the same id, "
             "so they could not be told apart.",
+        )
+
+    @classmethod
+    def unreplayable_stored_content(cls) -> HarnessError:
+        """A stored ``tool_use`` block or ``function_call`` item under a
+        call's id names another tool than that call (or none): the request
+        was not sent. Core's code and text for the same refusal."""
+        return cls(
+            ErrorCode.UNREPLAYABLE_STORED_CONTENT,
+            "Stored provider content in this request could be read as something other than "
+            "what was checked (a key differing from another only in case or form, a type "
+            "that is not one plain lower-case name, or a block or item that does not belong "
+            "where it is), so it was not sent.",
         )
 
     @classmethod

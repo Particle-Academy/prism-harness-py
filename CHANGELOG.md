@@ -106,7 +106,16 @@
   request in the request and each replayed `tool_use` block or
   `function_call` item names its own call's wire id; where an id repeats in
   a row, a replayed block or item goes with the call that has its id, tool
-  name and arguments, whatever order the row stores them in. Only the request
+  name and arguments (or, both stored as unusable, the marker), whatever
+  order the row stores them in, and never with a call of another tool name.
+  A block or item that matches no call by all three holds none. One under a
+  call's id (a Responses item also by its call id) with another tool name,
+  or none, refuses the request with `HarnessError` coded
+  `unreplayable_stored_content`, whatever its arguments, before any other
+  check; it is never dropped in silence. One with the call's name and other
+  arguments is compared with that id's results, and one they contradict
+  refuses the request with `duplicate_tool_call_id`. A `function_call` item of a call with no call id
+  takes its call's wire id as its call id. Only the request
   changes: stored rows keep their ids, an approval stays bound to the stored
   call, and each request is sent again unchanged at the start of the next.
   `request_view()` returns what a request sends.
@@ -221,7 +230,10 @@
   the provider carries it: a JSON string where the item held a string (an
   OpenAI `function_call`'s `arguments`, a `function.arguments`), the object
   where it held an object (a `tool_use` input), the marker when malformed.
-  No raw argument text is kept. Items are matched to calls by type and id
+  No raw argument text is kept. Where calls share an id, each is sealed on
+  its own: a call whose arguments can be used keeps them, and runs, beside a
+  malformed call with its id, and each item goes with the call whose
+  arguments are its own. Otherwise items are matched to calls by type and id
   only: any other item, a free-text custom tool input or an empty object
   elsewhere in the content included, is stored and sent exactly as it came.
 - `additional_content` beyond `output_items`, `content_blocks` and

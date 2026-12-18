@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, ParamSpec, TypeVar
 
+from prism_harness.errors import HarnessError
 from prism_harness.tool_arguments import arguments_as_json, usable_arguments
 from prism_harness.tool_policy import args_digest
 from prism_harness.wire_ids import with_wire_ids
@@ -242,14 +243,65 @@ def request_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     call's wire ids (:mod:`prism_harness.wire_ids`). Raises
     :class:`~prism_harness.errors.HarnessError` ``duplicate_tool_call_id``,
     before anything is sent, when a result cannot be paired with exactly one
-    call. The rows as stored, and every reader, keep the original ids.
+    call, and ``unreplayable_stored_content`` when a stored block or item
+    under a call's id names another tool. The rows as stored, and every
+    reader, keep the original ids.
 
     A user row is sent in the reference's form: with its additional content
     and attributes, empty (``[]``, as the reference writes an empty list),
     when it was stored without them, as a turn with no attachments is. A
     running turn's request and the replay of the same rows send the same
     row; the stored row never changes."""
+    _refuse_foreign_tool_names(rows)
     return [_user_row_as_sent(row) for row in with_wire_ids(placed_view(rows))]
+
+
+def _refuse_foreign_tool_names(rows: Sequence[Mapping[str, Any]]) -> None:
+    """Refuse, before anything is built or sent, a stored ``tool_use`` block
+    or ``function_call`` item under one of its row's call ids (a Responses
+    item also by its call_id, the call's result id) whose tool name is not
+    that call's (an item with no name included), whatever its arguments.
+    Checked before any pairing, and never left to the view, which would
+    drop such content."""
+    for row in without_copied_calls(rows):
+        if row.get("type") != "assistant":
+            continue
+        calls = _dicts(row.get("tool_calls"))
+        extra = row.get("additional_content")
+        if not calls or not isinstance(extra, dict):
+            continue
+        for key, kind in (("content_blocks", "tool_use"), ("output_items", "function_call")):
+            for item in _dicts(extra.get(key)):
+                if item.get("type") != kind:
+                    continue
+                named = {
+                    call.get("name")
+                    for call in calls
+                    if (isinstance(item.get("id"), str) and item["id"] == call.get("id"))
+                    or (
+                        kind == "function_call"
+                        and isinstance(item.get("call_id"), str)
+                        and item["call_id"]
+                        == (
+                            call.get("result_id")
+                            if isinstance(call.get("result_id"), str)
+                            else call.get("id")
+                        )
+                    )
+                }
+                if named and _item_tool_name(item) not in named:
+                    raise HarnessError.unreplayable_stored_content()
+
+
+def _item_tool_name(item: Mapping[str, Any]) -> str | None:
+    """The tool name a stored call item carries: its own ``name``, or a
+    nested ``function.name``; None for none."""
+    if isinstance(item.get("name"), str):
+        return str(item["name"])
+    function = item.get("function")
+    if isinstance(function, dict) and isinstance(function.get("name"), str):
+        return str(function["name"])
+    return None
 
 
 def _user_row_as_sent(row: dict[str, Any]) -> dict[str, Any]:
@@ -687,7 +739,11 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
     claimed: set[int] = set()
     # Every item of the lists, and whether it carries a deciding field that
     # cannot be used.
-    naming: list[tuple[dict[str, Any], bool]] = []
+    naming: list[tuple[dict[str, Any], bool, int | None]] = []
+    # Where calls share an identity, each call item goes with the call whose
+    # arguments are its own; such an item names that call alone.
+    pinned = _pinned_items(content, calls)
+    claimed.update(pinned.values())
     for name in _ITEM_LISTS:
         items = content.get(name)
         if not isinstance(items, list):
@@ -698,9 +754,10 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
                 continue
             if not isinstance(kind, str) or kind not in _CALL_ITEMS:
                 others.append((name, at, item))
-                naming.append((item, False))
+                naming.append((item, False, None))
                 continue
-            owner = _owner(item, kind, calls, claimed)
+            pin = pinned.get((name, at))
+            owner = pin if pin is not None else _owner(item, kind, calls, claimed)
             # Every argument-carrying field of a tool-call item is sealed;
             # only the ones its type is read from decide the call.
             fields: list[tuple[tuple[str, ...], Any, bool]] = [
@@ -722,7 +779,7 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
                 if decides and usable_arguments(value) is None:
                     bad = True
                 slots.append((name, at, path, owner, value))
-            naming.append((item, bad))
+            naming.append((item, bad, pin))
 
     # The refused calls, closed over the items (fail closed): a call whose
     # own arguments cannot be used, then, until nothing changes, every call
@@ -733,7 +790,9 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
     refused = {k for k, call in enumerate(calls) if _unusable_in_itself(call)}
     names = [
         (
-            {
+            {pin}
+            if pin is not None
+            else {
                 k
                 for identity in _identities(item)
                 for k, call in enumerate(calls)
@@ -741,7 +800,7 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
             },
             bad,
         )
-        for item, bad in naming
+        for item, bad, pin in naming
     ]
     grown = True
     while grown:
@@ -778,7 +837,8 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
     # call does. Ownership itself is never crossed.
     slots = [
         (name, at, path, -1, value)
-        if any(identity in marked for identity in _identities(content[name][at]))
+        if (name, at) not in pinned
+        and any(identity in marked for identity in _identities(content[name][at]))
         else (name, at, path, owner, value)
         for name, at, path, owner, value in slots
     ]
@@ -829,6 +889,76 @@ _CALL_ITEMS: dict[str, tuple[str, ...]] = {
     "tool_use": ("input", "partial_json"),
     "function": (),
 }
+
+
+def _pinned_items(
+    content: Mapping[str, Any], calls: list[dict[str, Any]]
+) -> dict[tuple[str, int], int]:
+    """The call items one of whose identities names every call the item
+    names, more than one (calls that share it), each with the call it goes
+    with: the first such call, not yet taken, whose arguments
+    are the item's own (both usable and equal as canonical JSON, or both
+    unusable: such a call is stored as the marker, its item too, whichever it
+    takes). An item that matches none is left out, and names every call its
+    identity names."""
+    pinned: dict[tuple[str, int], int] = {}
+    for name in _ITEM_LISTS:
+        items = content.get(name)
+        if not isinstance(items, list):
+            continue
+        for at, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            if not isinstance(kind, str) or kind not in _CALL_ITEMS:
+                continue
+            named = [
+                k
+                for k, call in enumerate(calls)
+                if any(
+                    identity in (call.get("id"), call.get("result_id"))
+                    for identity in _identities(item)
+                )
+            ]
+            # Only calls that share one identity the item names: an item
+            # whose identities name different calls ties them (fail closed).
+            if len(named) < 2 or not any(
+                all(identity in (calls[k].get("id"), calls[k].get("result_id")) for k in named)
+                for identity in _identities(item)
+            ):
+                continue
+            value = _deciding_value(item, kind)
+            match = next(
+                (k for k in named if k not in pinned.values() and _same_arguments(value, calls[k])),
+                None,
+            )
+            if match is not None:
+                pinned[(name, at)] = match
+    return pinned
+
+
+def _deciding_value(item: Mapping[str, Any], kind: str) -> Any:
+    """The field a provider reads an item's call from (its first present
+    one), or None."""
+    for field in _CALL_ITEMS[kind]:
+        if item.get(field) is not None:
+            return item[field]
+    function = item.get("function")
+    if isinstance(function, dict):
+        return function.get("arguments")
+    return None
+
+
+def _same_arguments(value: Any, call: Mapping[str, Any]) -> bool:
+    """Whether an item's arguments are its call's own: both usable and the
+    same canonical JSON, or both unusable."""
+    if value is None:
+        return False
+    item_ran = usable_arguments(value)
+    call_ran = None if _unusable_in_itself(call) else usable_arguments(call.get("arguments"))
+    if item_ran is not None and call_ran is not None:
+        return _canonical(item_ran) == _canonical(call_ran)
+    return item_ran is None and call_ran is None
 
 
 def _owner(

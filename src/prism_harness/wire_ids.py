@@ -73,6 +73,8 @@ class _TurnCall:
     arguments_key: str | None
     #: Whether its id, or its result id, repeats anywhere in the request.
     repeated: bool = False
+    #: Whether it is stored as unusable (``arguments_malformed``).
+    malformed: bool = False
 
 
 @dataclass
@@ -83,6 +85,9 @@ class _Loose:
     call_id: str | None
     name: str | None
     arguments_key: str | None
+    #: Whether it is stored as unusable (a call ``arguments_malformed``, an
+    #: item carrying the unusable record).
+    malformed: bool = False
 
 
 def with_wire_ids(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -162,6 +167,7 @@ def with_wire_ids(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                         if call.get("arguments_malformed") is True
                         else _canonical_key(call.get("arguments")),
                         repeated=repeats(call["id"], result_id),
+                        malformed=call.get("arguments_malformed") is True,
                     )
                 )
                 if wire == call["id"] and wire_result == result_id:
@@ -235,6 +241,22 @@ def with_wire_ids(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                     raise HarnessError.duplicate_tool_call_id()
                 taken[id_] = index + 1
                 paired = same[index]
+                # Replayed content holding no call, under this call's id, is
+                # compared with the result as well: it is never sent with a
+                # result it contradicts.
+                if any(
+                    (
+                        entry.id == id_
+                        or (
+                            entry.call_id is not None
+                            and result.get("tool_call_result_id") == entry.call_id
+                        )
+                    )
+                    and repeats(entry.id, entry.call_id)
+                    and _contradicts(entry, result)
+                    for entry in loose
+                ):
+                    raise HarnessError.duplicate_tool_call_id()
                 # Same-id results answer that id's calls in order and are
                 # never re-paired by what they carry: where the id repeats
                 # anywhere in the request, one whose own tool name or
@@ -303,6 +325,7 @@ def _unheld(row: Mapping[str, Any]) -> list[_Loose]:
             arguments_key=None
             if call.get("arguments_malformed") is True
             else _canonical_key(call.get("arguments")),
+            malformed=call.get("arguments_malformed") is True,
         )
         for call in (listed if isinstance(listed, list) else [])
         if isinstance(call, dict) and isinstance(call.get("id"), str)
@@ -316,7 +339,7 @@ def _unheld(row: Mapping[str, Any]) -> list[_Loose]:
         for at, item in enumerate(items):
             if at in held or not _is_item(item, kind):
                 continue
-            name, arguments_key = _item_identity(item, kind)
+            name, arguments_key, malformed = _item_identity(item, kind)
             call_id = item.get("call_id") if kind == "function_call" else None
             found.append(
                 _Loose(
@@ -324,6 +347,7 @@ def _unheld(row: Mapping[str, Any]) -> list[_Loose]:
                     call_id=call_id if isinstance(call_id, str) else None,
                     name=name,
                     arguments_key=arguments_key,
+                    malformed=malformed,
                 )
             )
     return found
@@ -335,53 +359,48 @@ def _is_item(item: object, kind: str) -> bool:
     return isinstance(item, dict) and item.get("type") == kind and isinstance(item.get("id"), str)
 
 
-def _item_identity(item: Mapping[str, Any], kind: str) -> tuple[str | None, str | None]:
-    """A replayed item's tool name and its arguments in canonical JSON."""
+#: How a row stores arguments that cannot be used, on a call and on its item
+#: (``thread_rows.UNUSABLE_ARGUMENTS_RECORD``, which imports this module).
+_UNUSABLE = "]"
+
+
+def _item_identity(item: Mapping[str, Any], kind: str) -> tuple[str | None, str | None, bool]:
+    """A replayed item's tool name, its arguments in canonical JSON, and
+    whether it carries the unusable record."""
     name = item.get("name") if isinstance(item.get("name"), str) else None
     value = item.get("input" if kind == "tool_use" else "arguments")
+    if value == _UNUSABLE:
+        return name, None, True
     if kind == "function_call" and isinstance(value, str):
         try:
             value = json.loads(value)
         except ValueError:
             value = None
-    return name, _canonical_key(value)
+    return name, _canonical_key(value), False
 
 
 def _holders(
     items: Sequence[Any], kind: str, calls: Sequence[_TurnCall | _Loose]
 ) -> dict[int, int]:
-    """Which call each replayed item holds, as item index to call index. An
-    item goes with a call that has its id, its name and its arguments, in
-    the order both appear; only one that matches none of those calls takes
-    the next call with its id that no other item holds. An item left over
-    holds none."""
+    """Which call each replayed item holds, as item index to call index: the
+    first call not yet held that has the item's id, its tool name and its
+    arguments (as canonical JSON, or both stored as unusable). Never by
+    position: an item that matches no such call holds none."""
     held: dict[int, int] = {}
     taken: set[int] = set()
-    loose: list[int] = []
     for at, item in enumerate(items):
         if not _is_item(item, kind):
             continue
-        name, key = _item_identity(item, kind)
+        name, key, malformed = _item_identity(item, kind)
         match = next(
             (
                 n
                 for n, c in enumerate(calls)
                 if n not in taken
                 and c.id == item["id"]
-                and key is not None
-                and c.arguments_key == key
-                and (name is None or c.name is None or c.name == name)
+                and c.name == name
+                and ((key is not None and c.arguments_key == key) or (malformed and c.malformed))
             ),
-            None,
-        )
-        if match is None:
-            loose.append(at)
-            continue
-        taken.add(match)
-        held[at] = match
-    for at in loose:
-        match = next(
-            (n for n, c in enumerate(calls) if n not in taken and c.id == items[at]["id"]),
             None,
         )
         if match is not None:
@@ -440,7 +459,8 @@ def _request_as_sent(request: Any, calls: Sequence[_TurnCall]) -> Any:
 def _with_replayed_ids(additional: Mapping[str, Any], calls: Sequence[_TurnCall]) -> dict[str, Any]:
     """Provider content replayed with a row, each tool call it carries named
     by its own call's wire ids (the call :func:`_holders` ties it to); a
-    ``function_call`` item's call_id is renamed as its call's result id."""
+    ``function_call`` item's call_id is renamed as its call's result id, or,
+    for a call with none, as its call's wire id."""
 
     def rename(items: list[Any], kind: str) -> list[Any]:
         held = _holders(items, kind, calls)
@@ -451,12 +471,12 @@ def _with_replayed_ids(additional: Mapping[str, Any], calls: Sequence[_TurnCall]
                 continue
             call = calls[held[at]]
             renamed = {**item, "id": call.wire}
-            if (
-                kind == "function_call"
-                and isinstance(item.get("call_id"), str)
-                and item["call_id"] == call.result_id
-            ):
-                renamed["call_id"] = call.wire_result
+            if kind == "function_call" and isinstance(item.get("call_id"), str):
+                if item["call_id"] == call.result_id:
+                    renamed["call_id"] = call.wire_result
+                elif call.result_id is None and item["call_id"] == call.id:
+                    # A call with no call id is sent with its wire id as one.
+                    renamed["call_id"] = call.wire
             out.append(renamed)
         return out
 
