@@ -846,10 +846,13 @@ class TokenTool:
         return f"{self._name}:{token}"
 
 
-def a_session(directory: str) -> Session:
+def a_session(directory: str, runtime: AgentRuntime) -> Session:
+    """``runtime``: the one serving the session, registered with the harness
+    (a step a host parks records what it supplies, G-493)."""
     harness = PrismHarness(
         drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
         stores={"ephemeral": "memory", "durable": "files"},
+        runtime=runtime,
     )
     session = harness.for_(Participant("User", 1)).session("support")
     session.using_mode("guarded").using_provider("anthropic").using_model("claude-sonnet-5-5")
@@ -1250,7 +1253,7 @@ def check(case: Case) -> list[str]:
     with tempfile.TemporaryDirectory(
         prefix="prism-harness-pairing-", ignore_cleanup_errors=True
     ) as directory:
-        session = a_session(directory)
+        session = a_session(directory, runtime)
         if case.ungated_concurrent is not None:
             row = inserted_row(replace(case, insert=Insert(case.ungated_concurrent, "during", 0)))
 
@@ -1259,7 +1262,74 @@ def check(case: Case) -> list[str]:
 
             ungated_during.append(record_row)
         broken = _check(case, session, runtime, ran, expected, during)
-    return broken + replayed_twice(requests) + sent_unanswered(requests)
+    return (
+        broken + replayed_twice(requests) + sent_unanswered(requests) + calls_sent_twice(requests)
+    )
+
+
+def call_key(call: dict[str, Any]) -> str | None:
+    """A call's identity for invariant 9: id, tool name and canonical
+    arguments; None for the empty id (no provider id)."""
+    if not isinstance(call.get("id"), str) or call["id"] == "":
+        return None
+    arguments = call.get("arguments")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            pass
+    return json.dumps(
+        [call["id"], call.get("name"), arguments],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+def calls_sent_twice(requests: list[LlmRequest]) -> list[str]:
+    """G-387 round 18, invariant 9 (G-418, the reference's fifth-edition
+    wording), read from each request body alone: a call key may appear
+    again in a request only after an answer to its earlier occurrence has
+    been sent; a copy of an IN-FLIGHT call is never sent. A result answers
+    ONE open occurrence: its exact key first, else the first open one with
+    its id and tool. Identical calls in ONE step are the model's own calls,
+    not copies: only an occurrence open from an EARLIER message counts. The
+    empty id is no provider id and is skipped."""
+    broken: list[str] = []
+    for number, request in enumerate(requests):
+        open_keys: list[tuple[str, str, str, int]] = []
+        for at, message in enumerate(request.messages):
+            if message.get("type") == "assistant":
+                for call in message.get("tool_calls") or []:
+                    key = call_key(call) if isinstance(call, dict) else None
+                    if key is None:
+                        continue
+                    found = (str(call["id"]), str(call.get("name")), key)
+                    if any(k[:3] == found and k[3] != at for k in open_keys):
+                        broken.append(
+                            f"9: request {number} sends {key} again before its earlier "
+                            "occurrence was answered"
+                        )
+                    open_keys.append((*found, at))
+            elif message.get("type") == "tool_result":
+                for entry in message.get("tool_results") or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    exact = call_key(
+                        {
+                            "id": entry.get("tool_call_id"),
+                            "name": entry.get("tool_name"),
+                            "arguments": entry.get("args"),
+                        }
+                    )
+                    ident = (str(entry.get("tool_call_id")), str(entry.get("tool_name")))
+                    match = next(
+                        (k for k in open_keys if k[2] == exact),
+                        next((k for k in open_keys if k[:2] == ident), None),
+                    )
+                    if match is not None:
+                        open_keys.remove(match)
+    return broken
 
 
 def sent_unanswered(requests: list[LlmRequest]) -> list[str]:
@@ -2072,3 +2142,33 @@ def test_a_structured_first_step_that_parks_obeys_the_rule() -> None:
     for case in live:
         structured = replace(case, first="structured")
         assert check(structured) == [], structured.describe()
+
+
+def test_invariant_9_catches_a_copy_of_an_in_flight_call() -> None:
+    """The checker itself (G-387 round 18, invariant 9, fifth edition): a
+    request carrying a call again before its earlier occurrence was answered
+    is reported; again after the answer is not; the empty id is never
+    counted."""
+
+    def step(call_id: str) -> dict[str, Any]:
+        return {
+            "type": "assistant",
+            "content": "",
+            "tool_calls": [{"id": call_id, "name": "t", "arguments": {}}],
+        }
+
+    answer: dict[str, Any] = {
+        "type": "tool_result",
+        "tool_results": [{"tool_call_id": "a", "tool_name": "t", "args": {}, "result": "r"}],
+    }
+
+    def request(*messages: dict[str, Any]) -> LlmRequest:
+        return LlmRequest(
+            system_prompt="", messages=list(messages), tools=[], provider="p", model="m"
+        )
+
+    assert calls_sent_twice([request(step("a"), answer, step("a"), answer)]) == []
+    assert len(calls_sent_twice([request(step("a"), step("a"), answer, answer)])) == 1
+    assert calls_sent_twice([request(step(""), step(""))]) == []
+    twice = {**step("a"), "tool_calls": step("a")["tool_calls"] * 2}
+    assert calls_sent_twice([request(twice, answer, answer)]) == []

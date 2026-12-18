@@ -55,11 +55,15 @@ def _no_network(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     yield
 
 
-def _session() -> Session:
+def _session(runtime: AgentRuntime | None = None) -> Session:
+    """``runtime``: the one serving the session (a run's, or one configured
+    as every run here is), registered with the harness: a step a host parks
+    records what it supplies (G-493)."""
     directory = tempfile.mkdtemp(prefix="prism-g351-")
     harness = PrismHarness(
         drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
         stores={"ephemeral": "memory", "durable": "files"},
+        runtime=runtime if runtime is not None else _Run([]).agent,
     )
     return (
         harness.for_(Participant("User", 1))
@@ -115,9 +119,9 @@ def _resume(
     approved: bool = True,
     responses: list[LlmResponse] | None = None,
 ) -> tuple[_Run, Any, list[dict[str, Any]]]:
-    session = _session()
-    session.thread().record(rows)
     run = _Run(responses or [])
+    session = _session(run.agent)
+    session.thread().record(rows)
     record_approval(session, approval_id, approved)
     response = run.agent.send(session, "")
     stored = [entry.message for entry in session.thread().messages()]

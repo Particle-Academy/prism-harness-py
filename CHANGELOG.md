@@ -25,7 +25,7 @@
 
 - Provider tools per mode (`provider_tools`, such as Anthropic's `web_fetch`). They are off unless a mode declares them, and every model request of the run carries them as `request.provider_tools`. A session may narrow them by name (`using_provider_tools()`) and never add one; an undeclared name is refused with `provider_tool_undeclared`. A `cache_control` in their options counts against the four cache marks.
 
-### Added: prompt caching as intent (G-391.2)
+### Added: prompt caching as intent
 
 - `CachePolicy` and the mode keys `cache`, `sensitive` and `context_position`.
   A malformed declaration is refused (`mode_malformed`); a session may narrow
@@ -66,7 +66,237 @@
   codes as `layout["dropped"]` and no prompt text. A run that drops none
   emits nothing.
 
+### Added
+
+- `AgentResponse.decided_awaiting_resume` (and on `StructuredAgentResponse`):
+  true when a turn is `awaiting_approval` with an empty `pending_approvals`,
+  because every approval its step asked for was decided before it returned.
+  Send an empty prompt to act on the decisions; a stream consumer should not
+  wait for an approval to appear.
+- A live turn holds a run lease on its session (`<sessionKey>:lease` in the
+  lock store: `token`, `run_id`, `holder`, `expires_at`), taken before it
+  writes anything, renewed before each model step and each tool, and dropped
+  when the turn ends. A resume while another run on the session still holds
+  an unexpired lease is refused with `HarnessError` coded `run_live`, and
+  writes nothing. A new message is still taken beside a live run, unless it
+  would deny a call of that run's step, in which case it is refused
+  `run_live` too. A lease left by a worker that died lapses at `expires_at`.
+- `HarnessError` coded `session_lock_lost`: a run whose lease another worker
+  took (it lapsed while a call ran) writes nothing more of its turn and fails
+  with "session_lock_lost: the harness run no longer owns the session lock.".
+  A call it started reads, and is replayed, "Tool call was interrupted, it
+  may have run". Restart workers after upgrading, so that no worker runs an
+  older version beside one that writes the lease.
+
+- An optional session-store method, `put_if_lease(key, payload, lease,
+  ttl_seconds=None) -> bool`: `put`, only while `lease()` returns true,
+  checked in the same step as the write. It returns false, having written
+  nothing, when the lease is gone. `MemorySessionStore` and
+  `FileSessionStore` implement it. Every write the harness makes under a run
+  lease or a session lock's lease goes through it when the store offers it,
+  and fails with `session_lock_lost`, writing nothing, when it reports the
+  lease lost. A store without it still works, checked just before the store
+  call, and is warned about once (`RuntimeWarning`). See "Custom session
+  stores" in the README.
+
+- Recording a step that asks for approval asks the runtime that serves the
+  session which of the step's calls no source supplies, and stores that
+  record with the step. The registered runtime
+  (`PrismHarness(runtime=runtime)`) is the one asked, whichever runtime
+  later sends on the session; with none registered, the first runtime to
+  serve the session is. A step recorded with no runtime to ask is recorded
+  without that record: a parked step written by the host can only be
+  denied (see the resume refusal below). `offer_probe_required` has one
+  meaning: the refusal of a resume whose step's offer cannot be verified.
+  The `HarnessError.offer_probe_required()` factory an earlier build of
+  this release had is removed; that refusal is
+  `HarnessError.offer_unverifiable()`.
+
+- **BREAKING CHANGE:** what a host hands the harness is copied once, where it
+  enters, to the plain JSON data a store keeps, and every check and the write
+  use only that copy. A row passed to `thread().record` must be JSON data
+  (tuples are taken as lists); a value strict JSON cannot store (an object,
+  a set, bytes, a cycle, NaN or Infinity) raises `HarnessError` coded
+  `unserialisable_value`, which is also a `TypeError`, with "A value in this
+  message cannot be stored as JSON, so the message was not recorded.", and
+  nothing is written. The same holds for a model client's tool-call fields
+  and `record_approval`'s `approval_id` and `reason`. `record_approval` takes
+  `approved` as a `bool` and `reason` as a string or None, and raises
+  `TypeError` otherwise. A model client's tool call arguments that strict
+  JSON cannot store (NaN and Infinity included) are stored as unusable.
+
+- **BREAKING CHANGE:** `HarnessError` coded `inconsistent_host_value`. A tool
+  call, approval request, tool result or decision a host passes (in a row, from
+  a model client, or to `record_approval`) whose own reads disagree with what
+  it serialises to (a `dict`, `list`, `str`, `int` or `float` subclass that
+  reads otherwise) is refused before anything is recorded, run or announced,
+  with "The {kind} passed to the harness does not match its own serialised
+  form, so it was refused." The message names the kind, never a value. A
+  subclass that only adds attributes is taken as its plain value.
+  Identifiers are stricter: each present id-like field (a tool call's id,
+  name, result id and reasoning id; an approval request's approval id and
+  tool call id, also in a `tool_approval_request` row's `approvals`, read by
+  their `id` too; a tool result's tool call id, tool name and result id, also
+  a single-result `tool_result` row's own `tool_call_id`, `name` and
+  `tool_call_result_id`; the id, call id and name of each provider item an
+  assistant row's `additional_content` carries in `output_items`,
+  `content_blocks` or `tool_calls`; a decision's approval id,
+  listed, as a `tool_approval_response` row's own or as a row's single
+  `tool_approval_response` field, in a row, from a model client, or passed to
+  `record_approval` or `AgentRuntime.decide`) must be exactly a `str`.
+  Bytes, a number, a bool, another object or any `str` subclass is refused
+  with `inconsistent_host_value` before anything is written.
+  `AgentRuntime.decide` now checks `approved` and `reason` as
+  `record_approval` does.
+
+- A tool handler's return value that cannot be serialised (a set, a cycle,
+  bytes), or whose own reads disagree with what it serialises to, is recorded
+  as the tool failing, with exactly "The tool's result could not be
+  serialised, so it was not recorded." or the `inconsistent_host_value`
+  message, and nothing of the value is stored.
+
+- `placed_rows()`: the thread as a reader takes it. It is `placed_view()`
+  except that a call of the step at the end of the thread that has no result
+  is left open; every request still answers it.
+
 ### Changed
+
+- A mode, or a send's own tool list, that names a tool no source supplies
+  now offers the tools that are supplied, as the reference does. It raised
+  `HarnessError` coded `tool_not_available` before. Inside an agent
+  namespace, a name the namespace does not register is still refused.
+- **BREAKING CHANGE:** `ToolRegistry.resolve` and `resolve_detailed` leave
+  out a name no source supplies (it is never granted) instead of raising
+  `tool_not_available`, the one public behaviour the reference and the
+  other port share. Pass `strict=True` to refuse such a name. An agent
+  namespace still refuses a name it does not register.
+- A tool call whose arguments cannot be used is stored, and reaches the model
+  client, as the marker `"]"` (`UNUSABLE_ARGUMENTS_RECORD`) with
+  `arguments_malformed: true`, instead of as `{}`. The model's text is never
+  kept, and a marked call never runs. A client must not send such a call as it
+  is (see "What your model client receives").
+
+- When a provider response item's identifiers name both a usable and a
+  refused call, both calls are refused. A model step is sealed once, before
+  anything about it is decided: the calls that run, with exactly the
+  arguments that run, are the ones the stored step records as usable, and
+  sealing a stored step again changes nothing.
+
+- A host's assistant row is sent with only its own provider content:
+  reasoning it cannot verify, and provider items or blocks that are not
+  exactly its own text and calls, are dropped, whatever keys the row stores.
+- A host call that carries an earlier call's id, tool and arguments is a
+  copy, whether the earlier call is open or already answered: no call for any
+  reader or for what is sent, and its approval requests go with it. A host
+  row left with no call is no step; one left with no call and no text is no
+  row. A call reusing an id for another tool or other arguments is still
+  another call. No provider item id or call id is sent twice for a copy.
+  Arguments stored as a JSON string are that object or list; any other
+  stored value is told apart by its raw value.
+- Which call each stored result answers is one assignment, shared by every
+  reader and by what is sent: per result row, exact matches (id, tool,
+  arguments) first, then id and tool, then id. Only the first result for a
+  call is sent, with that call's ids and tool name.
+- A step resumed without a stored offer the harness wrote (a host's step, an
+  older worker's): every tool its approval requests name needs a person's
+  approval for the whole resumed run, a denied one included, whatever the
+  mode or the tool policy says.
+- A newer step waiting on an approval that was decided but not yet acted on
+  still waits: a run stops before answering past it, and a turn whose step it
+  replaced reports `parked_elsewhere`, never `replaced`.
+- Each call of a batch that needs nobody is checked again, right before it
+  runs, to be still open: one answered meanwhile never runs.
+- A call with neither a started row nor an outcome is answered "Tool call was
+  interrupted, it may have run" on any step, because the 0.5.x line wrote no
+  started row for a call that needed nobody. "Not run: the call could not be
+  started." is written only when the harness knows the call never started.
+- An approved call that is refused instead of run (its tool is not offered to
+  the resuming run, or the authorizer refuses it) is no longer reported in
+  the response's `tool_calls` or the run record's.
+- Two resumes of one session at once: the second is refused `run_live`
+  instead of waiting for the first.
+- An open call of a resumed step to a tool the mode lists (by name or under
+  "*") that no source supplies, or the authorizer refuses, is
+  answered "Tool call was not run because its tool is not offered"; it never
+  runs.
+- The run lease's check and each write it fences are one step: no worker can
+  take the lease between them.
+- The session's mode, model, provider and run record are changed from what
+  is stored at that moment, never from a copy a worker read earlier, so a
+  change another worker made meanwhile is not written over.
+- Run-state writes (the run's status and completion, its failure path
+  included) are fenced by the run lease as thread rows are: a turn whose
+  session another worker took writes no run state, and fails with
+  `session_lock_lost`.
+- A runner start's provisional mode, and the undo of a failed start, are
+  written from the state stored at that write: a mode another worker set
+  meanwhile is never lost.
+- A decision is recorded fenced by the session lock's lease: a holder whose
+  lease lapsed after its pending check, while another worker took the
+  session, writes no decision row (`session_lock_lost`). A denial wins only
+  between decisions made under a valid lock or lease.
+- A host row whose every call is a copy, with no text of its own, replaces
+  nothing when it is recorded: the paused step's calls are not denied, its
+  approvals stay pending, and a decision on them still stands. `Thread.rows()`
+  leaves such a row out.
+- Arguments that are a bare string, a list of strings or a list of pairs are
+  never turned into a map: the call is stored as the marker, answered not
+  run, and never runs.
+- A call is stored as what ran, when the row is written (the runtime's rows
+  and a host's alike): an accepted call's arguments as the decoded object
+  (`""`, `null`, `[]`, `{}` and `0` as `{}`), a malformed call's as the
+  marker, flagged. Its provider-native items take the same value in the form
+  the provider carries it: a JSON string where the item held a string (an
+  OpenAI `function_call`'s `arguments`, a `function.arguments`), the object
+  where it held an object (a `tool_use` input), the marker when malformed.
+  No raw argument text is kept. Items are matched to calls by type and id
+  only: any other item, a free-text custom tool input or an empty object
+  elsewhere in the content included, is stored and sent exactly as it came.
+- `additional_content` beyond `output_items`, `content_blocks` and
+  `tool_calls` is persisted exactly as supplied. Do not put raw provider
+  responses there; they can carry the unvalidated text of refused tool calls.
+  An item of those three lists that names a malformed call is sealed whatever
+  its type, in every field that can carry arguments.
+- A provider field that carries arguments as text is stored as the
+  reference core writes it: no spaces, `/` and non-ASCII escaped, and
+  numbers in PHP's form.
+- A stored call is judged a copy by what it runs with: a host `{}` copy of a
+  call an earlier version stored with the text `"0"` or `"null"` is a copy.
+- A call parked for approval, by the runtime or a host, while nothing
+  supplied its tool never runs, even when a person approves it and the tool
+  is supplied later:
+  the resume answers it "Tool call was not run because its tool is not
+  offered" (it read "Not run: <tool> is not available to this run."). A new
+  message still supersedes it. A step stored by an earlier version, without
+  that record, is resumed within the tool names its own row recorded; the
+  resuming runtime's offer only ever narrows what a step recorded.
+- **BREAKING CHANGE:** a resume whose step cannot be judged by what it
+  recorded when it parked (no record on a host's step or on a step with no
+  recorded tool names, a record that cannot be read, or one that contradicts
+  the step's recorded names) is refused with `HarnessError` coded
+  `offer_probe_required`; nothing is written and nothing runs. A new message
+  still supersedes the step. Before, such a step was judged by what the
+  resuming runtime supplied.
+- Upgrade note: a step parked by an earlier version that recorded no offer
+  the harness can verify can only be denied on resume; approving it is
+  refused. Deny at least one of its calls and resume: every open call of
+  the step gets one not-run outcome in one write (an approved call is
+  answered "Tool call was not run because its step has no offer record the
+  harness can verify"), no tool runs, only `ToolDenied` is emitted, and the
+  run moves on within its step allowance. A new message still supersedes
+  the step. A resume judges its step again from the thread it reads under
+  the session lock and answers only the step it judged: when the paused
+  step there is not that step, the resume is refused
+  `offer_probe_required`, with nothing written and nothing run. A resume
+  that finds its step already answered (no step paused, every call with
+  its outcome) runs nothing and is not refused.
+- Behaviour change: a call in a parked step whose tool the mode does not list
+  at all, and that needed no approval, is now answered "Tool call was not run
+  because its tool is not offered" when the step resumes. It read "Tool call
+  was interrupted, it may have run" before. This matches the reference
+  implementation.
+- The DEL character (U+007F) in canonical argument text is left raw, as the
+  reference core writes it.
 
 - Each step's results are replayed directly after it, oldest first, past any
   user, assistant text, system or other row written while its calls ran (a
@@ -74,7 +304,7 @@
   with none. Within a step's results each result answers one call (its own
   call first), is sent with that call's ids, and one that answers no call is
   not sent, so every request a provider is sent answers each call once, in
-  that step's own result run (G-387 round 17).
+  that step's own result run.
 - Of two results for one call, the first stands in what a provider is sent,
   the one every outcome reader counts; a later one is left out.
 - A turn that parked but whose step a row replaced before it returned is not
@@ -103,7 +333,7 @@
 - The readers' shared index is reused only while a list still holds the same
   rows, so a list edited in place is read afresh.
 
-- One authority for a run's step allowance (G-387). How many model steps a run
+- One authority for a run's step allowance. How many model steps a run
   may take is worked out once, when the run begins, by the pure
   `RunBudgets.allowance` (`prism_harness.run_budgets`), and every consumer
   reads that one answer: the loop's step gate, the paused row, a runner start's
