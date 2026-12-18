@@ -19,8 +19,9 @@ import json
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
+import pytest
 from test_runtime import GUARDED, CountingTool
 
 from prism_harness import (
@@ -37,19 +38,31 @@ from prism_harness import (
     record_approval,
 )
 
+T = TypeVar("T")
+
 
 class _HookedStore(FileSessionStore):
     """Runs ``hook`` once, just before the next write of the run records
-    whose payload ``matches``."""
+    (or of the key ``hooked_key`` names) whose payload ``matches``; and
+    ``read_hook`` once, just before the next read of the run records."""
 
     def __init__(self, directory: str) -> None:
         super().__init__(directory)
         self.hook: Callable[[], None] | None = None
         self.matches: Callable[[str], bool] = lambda text: False
+        self.hooked_key: Callable[[str], bool] = lambda key: key.endswith(":run-trees")
+        self.read_hook: Callable[[], None] | None = None
+
+    def get(self, key: str) -> dict[str, Any] | None:
+        hook = self.read_hook
+        if hook is not None and key.endswith(":run-trees"):
+            self.read_hook = None
+            hook()
+        return super().get(key)
 
     def _fire(self, key: str, payload: dict[str, Any]) -> None:
         hook = self.hook
-        if hook is None or not key.endswith(":run-trees"):
+        if hook is None or not self.hooked_key(key):
             return
         if not self.matches(json.dumps(payload)):
             return
@@ -71,9 +84,35 @@ class _HookedStore(FileSessionStore):
         return super().put_if_lease(key, payload, lease, ttl_seconds)
 
 
+class _HookedLocks(MemorySessionStore):
+    """Runs ``on_lock`` once, as the next lock on the key ``locked_key``
+    names is entered."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_lock: Callable[[], None] | None = None
+        self.locked_key = ""
+
+    def with_lock(
+        self,
+        key: str,
+        callback: Callable[[], T],
+        ttl_seconds: float = 10,
+        wait_seconds: float = 5,
+    ) -> T:
+        def entered() -> T:
+            hook = self.on_lock
+            if hook is not None and key == self.locked_key:
+                self.on_lock = None
+                hook()
+            return callback()
+
+        return super().with_lock(key, entered, ttl_seconds, wait_seconds)
+
+
 @dataclass
 class _Rig:
-    locks: MemorySessionStore
+    locks: _HookedLocks
     durable: _HookedStore
     runtime: AgentRuntime
     counts: dict[str, int] = field(default_factory=dict)
@@ -93,6 +132,12 @@ class _Rig:
         stored = self.durable.get(f"{self.bare().key()}:run-trees") or {}
         runs = stored.get("runs")
         return runs if isinstance(runs, dict) else {}
+
+    def write_run_slot(self, run: dict[str, Any]) -> None:
+        """Another worker stores ``run`` in the session's run slot."""
+        key = f"{self.bare().key()}:ephemeral"
+        stored = self.locks.get(key) or {}
+        self.locks.put(key, {**stored, "run": run})
 
     def take_over(self) -> None:
         """Another worker takes the session's run lease."""
@@ -140,7 +185,7 @@ def _rig(fail_first_request: bool = False) -> _Rig:
         .register(CountingTool("shout", counts)),
     )
     durable = _HookedStore(tempfile.mkdtemp(prefix="prism-run-record-fence-"))
-    return _Rig(MemorySessionStore(), durable, runtime, counts)
+    return _Rig(_HookedLocks(), durable, runtime, counts)
 
 
 def _code(error: BaseException | None) -> str | None:
@@ -264,3 +309,91 @@ def test_records_no_run_tree_entry_for_a_run_that_lost_its_lease_as_it_began() -
     assert _code(error) == "session_lock_lost"
     assert rig.records() == {}
     assert rig.counts.get("echo", 0) == 0
+
+
+def _store_fault() -> None:
+    raise OSError("store fault")
+
+
+def _results(session: Session) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for entry in session.thread().messages():
+        for result in entry.message.get("tool_results") or []:
+            out.setdefault(result["tool_name"], []).append(result["result"])
+    return out
+
+
+def test_never_runs_an_approval_once_its_asking_run_is_stored_failed_after_the_resume_began() -> (
+    None
+):
+    rig = _rig()
+    assert rig.send("go") is None
+    asked = (rig.session().run() or {})["id"]
+    # The asking run fails, and the ``ended`` mark of its record is lost.
+    rig.durable.matches = lambda text: '"ended"' in text
+    rig.durable.hook = _store_fault
+    try:
+        rig.session().fail_run(asked, "boom")
+    except OSError:
+        pass
+    assert rig.durable.hook is None, "the store fault never ran"
+    assert "ended" not in rig.records().get(asked, {})
+    rig.approve_all()
+    # Mid-resume, once the resuming run has begun and holds the step's
+    # lock: another worker stores the asking run, failed, in the run slot.
+    failed = {**(rig.session().state().get("run") or {}), "id": asked, "status": "failed"}
+
+    def arm() -> None:
+        rig.durable.read_hook = lambda: rig.write_run_slot(failed)
+
+    rig.locks.locked_key = rig.bare().key()
+    rig.locks.on_lock = arm
+
+    rig.send("")
+
+    assert rig.locks.on_lock is None, "the step's lock was never entered"
+    assert rig.durable.read_hook is None, "the slot write never ran"
+    assert rig.counts == {}
+    assert _results(rig.session()).get("echo") == [
+        "Not run: the run this call was approved in ended failed."
+    ]
+
+
+def test_stores_no_park_mark_once_another_run_holds_the_run_slot_as_the_run_parks() -> None:
+    rig = _rig()
+    # Another run replaces the run slot just before the step is parked.
+    rig.durable.hooked_key = lambda key: key.endswith(":thread")
+    rig.durable.matches = lambda text: '"tool_approval_requests"' in text
+    rig.durable.hook = lambda: rig.write_run_slot(
+        {"id": "run-other", "status": "running", "mode": "guarded"}
+    )
+
+    rig.send("go")
+
+    assert rig.durable.hook is None, "the slot write never ran"
+    assert rig.counts == {}
+    assert not any(
+        isinstance(entry, dict) and "park_mark" in entry for entry in rig.records().values()
+    )
+
+
+def test_never_begins_a_parked_run_again_once_it_is_stored_failed_with_its_record_unmarked() -> (
+    None
+):
+    rig = _rig()
+    assert rig.send("go") is None
+    asked = (rig.session().run() or {})["id"]
+    rig.durable.matches = lambda text: '"ended"' in text
+    rig.durable.hook = _store_fault
+    try:
+        rig.session().fail_run(asked, "boom")
+    except OSError:
+        pass
+    assert rig.durable.hook is None, "the store fault never ran"
+    assert "ended" not in rig.records().get(asked, {})
+
+    with pytest.raises(HarnessError) as refused:
+        rig.session().begin_run(asked, "guarded", "anthropic", "m1")
+
+    assert _code(refused.value) == "run_id_taken"
+    assert (rig.session().state().get("run") or {}).get("status") == "failed"

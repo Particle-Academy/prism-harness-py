@@ -8,7 +8,9 @@ slot as stored at that moment: a copy this object cached earlier never lets an
 approval run that the stored state refuses.
 
 Entered at the real seams: a person's ``record_approval``, then
-``AgentRuntime.send`` with an empty prompt; and a host's ``begin_run``.
+``AgentRuntime.send`` with an empty prompt; and a host's ``begin_run``. A
+turn reads the session as stored once it holds the run lease: a mode another
+worker set meanwhile governs it, never the one this object read before.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from prism_harness import (
     AgentRuntime,
     HarnessError,
     LlmResponse,
+    LlmToolCall,
     ModeRegistry,
     Session,
     ToolRegistry,
@@ -92,3 +95,53 @@ def test_never_begins_a_parked_run_again_once_the_stored_slot_holds_another_run(
 
     assert str(getattr(raised.value.code, "value", raised.value.code)) == "run_id_taken"
     assert (_session(directory).state().get("run") or {}).get("id") == "run-y"
+
+
+def test_a_turn_runs_under_the_mode_stored_when_it_takes_the_run_lease() -> None:
+    directory = tempfile.mkdtemp(prefix="prism-stale-session-")
+    config: dict[str, Any] = dict(MODES)
+    lead: dict[str, Any] = config["modes"]["lead"]
+    open_mode = {**lead, "requires_approval": []}
+    modes = ModeRegistry({**config, "modes": {"lead": lead, "open": open_mode}})
+    held = _session(directory).using_mode("open")
+    assert held.mode() == "open"
+    # Another worker puts the session under a mode that gates the tool.
+    assert _session(directory).mode() == "lead"
+    requests = {"n": 0}
+
+    def client(request: Any) -> LlmResponse:
+        requests["n"] += 1
+        if requests["n"] == 1:
+            return LlmResponse(
+                text="",
+                finish_reason="tool_calls",
+                tool_calls=[LlmToolCall("c1", "echo", {"n": 1})],
+            )
+        return LlmResponse(text="Done.", finish_reason="stop")
+
+    ran: list[Any] = []
+    runtime = AgentRuntime(
+        client=client,
+        modes=modes,
+        tools=ToolRegistry().register(Tool("echo", ran)).register(Tool("lookup", ran)),
+        config={"provider": "openai", "model": "m"},
+    )
+
+    runtime.send(held, "go")
+
+    assert ran == []
+    assert len(pending_approval_ids(_session(directory).thread().rows())) == 1
+
+
+def test_a_held_session_reads_a_run_stored_failed_since_it_cached_the_slot() -> None:
+    # At the runtime seam this is read under the step's lock, which drops the
+    # cache; pinned here for a Session whose cache holds a newer slot.
+    directory = tempfile.mkdtemp(prefix="prism-stale-session-")
+    held = _session(directory).begin_run("run-y", "lead", "openai", "m")
+    assert (held.state().get("run") or {}).get("id") == "run-y"
+    store = FileSessionStore(directory)
+    key = f"{held.key()}:ephemeral"
+    stored = store.get(key) or {}
+    store.put(key, {**stored, "run": {**stored["run"], "id": "run-x", "status": "failed"}})
+
+    assert held.approvals_ended_failed("run-x") is True
