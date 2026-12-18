@@ -12,6 +12,7 @@ __all__ = [
     "HarnessEvents",
     "HarnessListener",
     "HeldToolsCancelled",
+    "PendingToolSettled",
     "PlanUpdated",
     "RunAwaitingTool",
     "RunCancelRequested",
@@ -185,6 +186,42 @@ class HeldToolsCancelled:
 
 
 @dataclass(frozen=True)
+class PendingToolSettled:
+    """A held call of a run waiting on tools that outlast its turn settled,
+    and its result is now recorded: one event per call, once the step that
+    held it is recorded and every durable decision about it is made (the
+    run's end included). ``status`` is ``done``, ``expired`` or
+    ``cancelled``.
+
+    Its place among the run events is the same in every port: after
+    ``run.cancel_requested``, before ``run.cancelled`` or
+    ``run.held_tools_cancelled`` when a cancel settled it, and before the
+    resumed turn's own events.
+
+    ``completed_by`` is WHO COMPLETED THE CALL, a trust property: the actor
+    the host names on the completing call where a port takes one, otherwise
+    ``host``, as for calls a cancel settled or that expired. This port's
+    completion takes no actor, so it is always ``host``: never a value the
+    model, the tool's output, the job or the turn that went pending
+    asserted."""
+
+    type: str = field(default="run.pending_tool_settled", init=False)
+    session_key: str = ""
+    run_id: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
+    harness_agent: str | None = None
+    #: The reference's turn id; this port has none, so always None.
+    turn_id: str | None = None
+    #: The provider's id for the call, or None when it had none.
+    tool_call_id: str | None = None
+    tool_name: str = ""
+    status: str = ""
+    completed_by: str = "host"
+    at: str = ""
+
+
+@dataclass(frozen=True)
 class RunAwaitingTool:
     """A run parked on tools that outlast its turn (G-391.6 A). The session
     takes no new message until each call completes or reaches its deadline.
@@ -318,6 +355,7 @@ HarnessEvent = (
     | RunFallbackSkipped
     | RunAwaitingTool
     | HeldToolsCancelled
+    | PendingToolSettled
 )
 HarnessListener = Callable[[HarnessEvent], None]
 

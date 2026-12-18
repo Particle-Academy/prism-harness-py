@@ -549,12 +549,21 @@ runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
   calls unsettled, and a caller refused that lock (`session_locked`) has
   written nothing. Whether a waiting run has ended is read from its stored status,
   never from the cancel reading `session.run()` applies.
+- Each held call is announced `run.pending_tool_settled` once its step is
+  recorded (`session_key`, `run_id`, `parent_run_id`, `root_run_id`,
+  `turn_id`, `tool_call_id`, `tool_name`, `status` = `done`, `expired` or
+  `cancelled`, `completed_by`, `at`): after `run.cancel_requested`, before
+  `run.cancelled` or `run.held_tools_cancelled`, and before a resumed turn's
+  own events, whatever an earlier listener does. `completed_by` is `host`:
+  this port's completion names no actor, and nothing the model, the tool's
+  output or the job says is read as one. `turn_id` is always `None` here.
 - A run that ended (`failed` or `completed`) while its step was held still
   blocks the session; cancel it the same way. Then it is the HELD TOOLS that
   are cancelled, not the run: it keeps the status it ended with and gains
   `held_cancelled: True`, the outcome is `ok`, and `run.cancel_requested`
   (state `ended_holding`) is followed by `run.held_tools_cancelled
-  {tool_call_ids}`, never `run.cancelled`. The calls are settled under the
+  {tool_call_ids}`, never `run.cancelled`, with its settled calls'
+  `run.pending_tool_settled` between the two. The calls are settled under the
   session lock and, only once that returned, the mark is written to its own
   durable key (`<session>:held-cancel:<run_id>`, indexed under
   `<session>:held-cancel` and bounded to the last 20 runs), never the run

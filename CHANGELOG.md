@@ -50,6 +50,12 @@
   cancel flags, `<sessionKey>:cancel-announced` =
   `{"runs": {"<runId>": "<iso8601>"}}`, newest 20 kept, so the events match
   the other language ports.
+- New event `run.pending_tool_settled` (`PendingToolSettled`): one per held
+  call once its step is recorded, with `tool_call_id`, `tool_name`, `status`
+  (`done`, `expired` or `cancelled`) and `completed_by` (`host`; the
+  completion takes no actor). It comes after `run.cancel_requested` and
+  before `run.cancelled`, `run.held_tools_cancelled` and a resumed turn's own
+  events, the same place as in the other language ports.
 
 - A durable, cross-process cancel (G-285): `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,

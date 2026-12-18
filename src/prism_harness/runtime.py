@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict, TypeVar
 
 from prism_harness.address import validate_agent
 from prism_harness.attachments import admit_attachments
@@ -21,6 +21,7 @@ from prism_harness.events import (
     HarnessEvent,
     HarnessEvents,
     HeldToolsCancelled,
+    PendingToolSettled,
     RunAwaitingTool,
     RunCancelled,
     RunCancelRequested,
@@ -865,6 +866,7 @@ class AgentRuntime:
             entry.get("lock_ttl", _RESOLUTION_LOCK_SECONDS),
             entry.get("lock_wait", _RESOLUTION_WAIT_SECONDS),
             self._announce_cancelled,
+            self._emit,
         )
         # A cancelled run never resumes (G-285): refused before it begins,
         # with no run, no event and no provider call.
@@ -3227,10 +3229,18 @@ class AgentRuntime:
             # parks. Its held calls settle as cancelled first (each started,
             # so each may have run), then the run ends cancelled as any
             # cancelled run does.
-            session.lock(
-                functools.partial(_cancel_held_of, run_id=run_id),
-                *self._locks(session),
-            )
+            events: list[PendingToolSettled] = []
+            try:
+                _collecting_settled(
+                    lambda: session.lock(
+                        functools.partial(_cancel_held_of, run_id=run_id),
+                        *self._locks(session),
+                    ),
+                    events,
+                )
+            finally:
+                for event in events:
+                    self._emit(event)
             raise HarnessError.run_cancelled()
         self._plans.after_turn(session)
         self._settle_child(session, run_id)
@@ -3360,10 +3370,14 @@ class AgentRuntime:
             _expire_overdue(record, now)
             return outcome, _settle_or_keep(live, record)
 
-        outcome, settled = session.lock(
-            change, *self._locks(session, self._completion_wait(session))
-        )
-        self._announce_cancelled(session, closed)
+        events: list[PendingToolSettled] = []
+        try:
+            outcome, settled = _collecting_settled(
+                lambda: session.lock(change, *self._locks(session, self._completion_wait(session))),
+                events,
+            )
+        finally:
+            self._announce_settled(session, events, closed)
         if settled is not None:
             self._resume(session, settled)
         return outcome
@@ -3386,8 +3400,14 @@ class AgentRuntime:
             count = _expire_overdue(record, now)
             return count, _settle_or_keep(live, record)
 
-        count, settled = session.lock(change, *self._locks(session, self._completion_wait(session)))
-        self._announce_cancelled(session, closed)
+        events: list[PendingToolSettled] = []
+        try:
+            count, settled = _collecting_settled(
+                lambda: session.lock(change, *self._locks(session, self._completion_wait(session))),
+                events,
+            )
+        finally:
+            self._announce_settled(session, events, closed)
         if settled is not None:
             self._resume(session, settled)
         return count
@@ -3416,8 +3436,14 @@ class AgentRuntime:
             elif live.close_cancelled_awaiting(run_id) is True:
                 closed.append(run_id)
 
-        session.lock(change, *self._locks(session, self._completion_wait(session)))
-        self._announce_cancelled(session, closed)
+        events: list[PendingToolSettled] = []
+        try:
+            _collecting_settled(
+                lambda: session.lock(change, *self._locks(session, self._completion_wait(session))),
+                events,
+            )
+        finally:
+            self._announce_settled(session, events, closed)
 
     def cancel_held_tools(self, session: Session, run_id: str) -> bool:
         """Cancel the held tools of run ``run_id``, which had already ENDED
@@ -3460,7 +3486,11 @@ class AgentRuntime:
             live.mark_held_cancelled(run_id)
             return still
 
-        still = session.lock(change, *self._locks(session, self._completion_wait(session)))
+        events: list[PendingToolSettled] = []
+        still = _collecting_settled(
+            lambda: session.lock(change, *self._locks(session, self._completion_wait(session))),
+            events,
+        )
         if still is None:
             return False
         parent_id, root_id = identity.get("parent"), identity.get("root")
@@ -3476,18 +3506,34 @@ class AgentRuntime:
                 at=_now(),
             )
         )
-        self._emit(
-            HeldToolsCancelled(
-                session_key=session.key(),
-                run_id=run_id,
-                parent_run_id=parent_id,
-                root_run_id=root_id,
-                harness_agent=session.agent,
-                tool_call_ids=tuple(still),
-                at=_now(),
+        try:
+            # The settled calls, between the request and the close.
+            for event in events:
+                self._emit(event)
+        finally:
+            self._emit(
+                HeldToolsCancelled(
+                    session_key=session.key(),
+                    run_id=run_id,
+                    parent_run_id=parent_id,
+                    root_run_id=root_id,
+                    harness_agent=session.agent,
+                    tool_call_ids=tuple(still),
+                    at=_now(),
+                )
             )
-        )
         return True
+
+    def _announce_settled(
+        self, session: Session, settled: Sequence[PendingToolSettled], closed: Sequence[str]
+    ) -> None:
+        """The settled calls first, then ``run.cancelled`` for each waiting
+        run this caller's write ended, whatever a settled listener does."""
+        try:
+            for event in settled:
+                self._emit(event)
+        finally:
+            self._announce_cancelled(session, closed)
 
     def _announce_cancelled(self, session: Session, closed: Sequence[str]) -> None:
         """``run.cancelled`` for each waiting run whose end this caller's
@@ -3712,6 +3758,55 @@ def _stripped_stop(stop: BaseException) -> BaseException:
     return bare
 
 
+_R = TypeVar("_R")
+
+#: The ``run.pending_tool_settled`` events of the held steps recorded in
+#: this context, collected under the session lock and announced by the entry
+#: point once it has made every durable decision, in the reference's order.
+_SETTLED: ContextVar[list[PendingToolSettled] | None] = ContextVar("_SETTLED", default=None)
+
+#: Who completed a call when the completing call names no actor.
+_HOST_ACTOR = "host"
+
+
+def _collecting_settled(work: Callable[[], _R], settled: list[PendingToolSettled]) -> _R:
+    """Run ``work`` with ``settled`` collecting the held calls it settles."""
+    token = _SETTLED.set(settled)
+    try:
+        return work()
+    finally:
+        _SETTLED.reset(token)
+
+
+def _settled_events(live: Session, record: Mapping[str, Any]) -> list[PendingToolSettled]:
+    """One ``run.pending_tool_settled`` per call of ``record`` that settled
+    (``done``, ``expired`` or ``cancelled``), tagged with the run as stored."""
+    run_id = str(record.get("run_id"))
+    parent_id, root_id = live._stored_run_tags(run_id)
+    at = _now()
+    out: list[PendingToolSettled] = []
+    for call in calls_of(dict(record)):
+        status = call.get("status")
+        if status not in ("done", "expired", "cancelled"):
+            continue
+        call_id, name = call.get("tool_call_id"), call.get("tool_name")
+        out.append(
+            PendingToolSettled(
+                session_key=live.key(),
+                run_id=run_id,
+                parent_run_id=parent_id,
+                root_run_id=root_id,
+                harness_agent=live.agent,
+                tool_call_id=call_id if isinstance(call_id, str) else None,
+                tool_name=name if isinstance(name, str) else "",
+                status=str(status),
+                completed_by=_HOST_ACTOR,
+                at=at,
+            )
+        )
+    return out
+
+
 def _expire_overdue(record: dict[str, Any], now: int) -> int:
     """Settle every pending call of ``record`` past its deadline as expired."""
     count = 0
@@ -3777,6 +3872,11 @@ def _record_held(live: Session, record: Mapping[str, Any]) -> None:
     _record_in_run(live.thread(), [], run_id, rows_for)
     live.tasks().release_held(run_id)
     live.put_pending_tool_record(None)
+    # Its calls are announced settled by the entry point, once it has made
+    # every durable decision (the run's end included).
+    collector = _SETTLED.get()
+    if collector is not None:
+        collector.extend(_settled_events(live, record))
 
 
 def _forget_pending(session: Session, nonce: str, ttl: float, wait: float) -> None:
@@ -3800,6 +3900,7 @@ def _settle_at_entry(
     ttl: float,
     wait: float,
     announce: Callable[[Session, Sequence[str]], None] | None = None,
+    emit: Callable[[HarnessEvent], None] | None = None,
 ) -> None:
     """Before a new message, a resume or a decision (G-391.6 A), under the
     session lock: a run a cancel reached has its calls settled as cancelled
@@ -3830,15 +3931,24 @@ def _settle_at_entry(
             raise HarnessError.awaiting_tool()
         _record_held(live, record)
 
+    settled: list[PendingToolSettled] = []
     try:
-        session.lock(change, ttl, wait)
+        _collecting_settled(lambda: session.lock(change, ttl, wait), settled)
     finally:
-        if closed:
-            if announce is None:
-                source = session._offer_source
-                announce = source._announce_cancelled if isinstance(source, AgentRuntime) else None
-            if announce is not None:
-                announce(session, closed)
+        source = session._offer_source
+        runtime = source if isinstance(source, AgentRuntime) else None
+        try:
+            if emit is None and runtime is not None:
+                emit = runtime._emit
+            if emit is not None:
+                for event in settled:
+                    emit(event)
+        finally:
+            if closed:
+                if announce is None and runtime is not None:
+                    announce = runtime._announce_cancelled
+                if announce is not None:
+                    announce(session, closed)
 
 
 def _cancel_calls(live: Session, record: Mapping[str, Any]) -> list[str]:
