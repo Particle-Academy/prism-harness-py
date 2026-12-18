@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -2901,14 +2902,11 @@ def _storage_copy(value: Any) -> Any:
     # (value, the container its copy goes into, the key it goes under)
     pending: list[tuple[Any, Any, Any]] = [(value, root, None)]
     leaving: list[tuple[int, int]] = []  # (depth of pending when entered, id)
-    counted = 0
+    counted = 1  # every value is counted when it is put on the stack
     while pending:
         while leaving and len(pending) <= leaving[-1][0]:
             on_path.discard(leaving.pop()[1])
         item, into, key = pending.pop()
-        counted += 1
-        if counted > MAX_RESULT_VALUES:
-            raise TypeError("more values than a result may hold")
         kind = type(item)  # never the value's own __class__, which can raise
         copy: Any
         children: list[tuple[Any, Any]]
@@ -2921,17 +2919,23 @@ def _storage_copy(value: Any) -> Any:
         elif issubclass(kind, float):
             copy, children = float.__float__(item), []
         elif issubclass(kind, dict):
-            keys = list(dict.keys(item))
-            if any(not issubclass(type(name), str) for name in keys):
+            # The stored pairs, never a lookup: no key is hashed or compared,
+            # and no __missing__ or __getitem__ runs.
+            pairs = list(dict.items(item))
+            if issubclass(kind, OrderedDict):
+                # Its own order, read with OrderedDict's own iteration.
+                by_key = {id(name): stored for name, stored in pairs}
+                pairs = [(name, by_key[id(name)]) for name in OrderedDict.__iter__(item)]
+            if any(not issubclass(type(name), str) for name, _ in pairs):
                 raise TypeError("a key JSON would write as another")
             copy = {}
-            children = [(str.__str__(name), dict.__getitem__(item, name)) for name in keys]
+            children = [(str.__str__(name), stored) for name, stored in pairs]
         elif issubclass(kind, list | tuple):
-            stored = (
+            stored_items = (
                 list(list.__iter__(item)) if issubclass(kind, list) else list(tuple.__iter__(item))
             )
-            copy = [None] * len(stored)
-            children = list(enumerate(stored))
+            copy = [None] * len(stored_items)
+            children = list(enumerate(stored_items))
         else:
             raise TypeError("a value JSON cannot hold")
         if into is root:
@@ -2939,6 +2943,9 @@ def _storage_copy(value: Any) -> Any:
         else:
             into[key] = copy
         if children:
+            counted += len(children)
+            if counted > MAX_RESULT_VALUES:
+                raise TypeError("more values than a result may hold")
             if id(item) in on_path:
                 raise TypeError("a value inside itself")
             on_path.add(id(item))

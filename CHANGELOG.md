@@ -87,7 +87,8 @@
 
 - A tool handler's return value is recorded as copied from its storage with
   the base types' own methods (a `dict`, `list` or `tuple` subclass by its
-  stored items, a `str`, `int` or `float` subclass as its plain value), never
+  stored items, an `OrderedDict` in its own order, a `str`, `int` or `float`
+  subclass as its plain value), never
   through its own methods. One that cannot be serialised (a set, a cycle,
   bytes, NaN or Infinity, more than 1,000,000 values, or a mapping with a key
   that is not a string, which JSON would write as another key), or whose own
