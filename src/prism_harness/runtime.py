@@ -2866,36 +2866,66 @@ def _result_text(result: Any) -> str:
     is and anything else as its JSON text. A result JSON cannot hold, or
     whose own reads disagree with its stored form, raises
     :class:`_ResultRefused`, and the call's outcome is exactly that refusal;
-    the value is never kept."""
+    the value is never kept. The value is first walked through its storage
+    alone (:func:`_string_keyed`), so a cycle or a key JSON would rewrite is
+    refused before any of its own methods run; whatever its own methods do
+    after that (raise, or read otherwise) fails only this call."""
     try:
-        stored = stored_form(result)
         if not _string_keyed(result):
-            raise TypeError("a key JSON would write as another")
-    except (TypeError, ValueError, RecursionError):
+            raise TypeError("a value JSON cannot hold exactly")
+        stored = stored_form(result)
+        agreeing = agrees(result, stored)
+    except Exception:  # noqa: BLE001 - a tool's own value may raise anything when read
         raise _ResultRefused(UNSERIALISABLE_RESULT) from None
-    if not agrees(result, stored):
+    if not agreeing:
         raise _ResultRefused(str(HarnessError.inconsistent_host_value(TOOL_RESULT)))
     return stored if isinstance(stored, str) else json.dumps(stored)
 
 
+#: The most values a tool's result may hold, each counted in every place it
+#: appears (a value shared by several places counts in each), as core counts
+#: a tool's output.
+MAX_RESULT_VALUES = 1_000_000
+
+
 def _string_keyed(value: Any) -> bool:
-    """Whether every mapping in ``value`` is keyed by strings only. JSON
-    writes a key of any other type (``1``, ``None``, ``True``, ``1.5``) as a
-    different, string key, so the value it holds is not the one returned.
-    Read from storage, as JSON reads it; called once ``value`` is known to
-    serialise, so it holds no cycle."""
-    pending: list[Any] = [value]
+    """Whether ``value``, read from its storage alone (never its own
+    methods), is a tree JSON writes exactly: every mapping keyed by strings
+    only (JSON writes a key of any other type -- ``1``, ``None``, ``True``,
+    ``1.5`` -- as a different, string key), no container inside itself (a
+    cycle), and at most :data:`MAX_RESULT_VALUES` values. A value shared by
+    several places is not a cycle."""
+    # Depth-first, with each container on the current path marked: meeting
+    # one again on its own path is a cycle; meeting it on another is sharing.
+    on_path: set[int] = set()
+    pending: list[tuple[Any, bool]] = [(value, False)]
+    counted = 0
     while pending:
-        item = pending.pop()
+        item, leaving = pending.pop()
+        if leaving:
+            on_path.discard(id(item))
+            continue
+        counted += 1
+        if counted > MAX_RESULT_VALUES:
+            return False
         kind = type(item)  # never the value's own __class__, which can raise
         if issubclass(kind, dict):
-            if any(not issubclass(type(key), str) for key in dict.keys(item)):
-                return False
-            pending.extend(dict.values(item))
+            children: list[Any] = []
+            for key in dict.keys(item):
+                if not issubclass(type(key), str):
+                    return False
+            children = list(dict.values(item))
         elif issubclass(kind, list):
-            pending.extend(list.__iter__(item))
+            children = list(list.__iter__(item))
         elif issubclass(kind, tuple):
-            pending.extend(tuple.__iter__(item))
+            children = list(tuple.__iter__(item))
+        else:
+            continue
+        if id(item) in on_path:
+            return False
+        on_path.add(id(item))
+        pending.append((item, True))
+        pending.extend((child, False) for child in reversed(children))
     return True
 
 
