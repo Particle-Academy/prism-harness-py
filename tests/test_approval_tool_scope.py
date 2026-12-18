@@ -44,9 +44,12 @@ def exercise(
     directory = tempfile.mkdtemp(prefix="prism-approval-scope-")
 
     def open_session() -> Session:
+        # The runtime serving the session, as it stands when opened, is
+        # registered (a step written parked records what it supplies, G-493).
         harness = PrismHarness(
             drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
             stores={"ephemeral": "memory", "durable": "files"},
+            runtime=runtime(),
         )
         return (
             harness.for_(Participant("User", 1))
@@ -232,7 +235,7 @@ def exercise(
             else:
                 runtime().send(fresh, "")
     except HarnessError as failure:
-        if failure.code != "tool_not_available":
+        if failure.code not in ("tool_not_available", "offer_probe_required"):
             raise
         refusal = failure.code
     assert offers
@@ -317,7 +320,11 @@ def test_completed_turn_does_not_reuse_a_scope() -> None:
     assert approval_tool_scope([assistant_row("", []), {"type": "user", "content": "new"}]) is None
 
 
-def test_refreshed_approval_keeps_its_own_scope_after_waiting_for_the_real_lock() -> None:
+def test_a_step_parked_while_the_resume_waited_for_the_lock_is_not_answered_by_it() -> None:
+    # The resume judged the step it read; a concurrent run parked another
+    # before the lock was held. The resume answers only the step it judged,
+    # so it is refused, with nothing written and nothing run.
     row = exercise(decision=True, refresh_before_lock=True)
-    assert row["counts"]["scope_ceiling"] == 0
-    assert row["offers"][-1] == ["scope_safe"]
+    assert row["refusal"] == "offer_probe_required"
+    assert row["counts"] == {"scope_safe": 0, "scope_ceiling": 0, "scope_late": 0}
+    assert len(row["offers"]) == 1

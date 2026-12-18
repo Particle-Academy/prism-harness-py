@@ -713,6 +713,9 @@ def _top_rig(calls: Callable[[int], list[str]]) -> tuple[AgentRuntime, FileSessi
     harness = PrismHarness(
         drivers={"memory": MemorySessionStore, "files": lambda: store},
         stores={"ephemeral": "files", "durable": "files"},
+        # Registered, so a step the host records is stored with the record of
+        # what the runtime supplies, and an approval on it can be resumed.
+        runtime=runtime,
     )
     session = harness.for_(Participant("User", 2)).session("top").using_mode("top")
     return runtime, store, session

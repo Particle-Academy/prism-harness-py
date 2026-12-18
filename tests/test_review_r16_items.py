@@ -481,9 +481,14 @@ def test_a_failed_ungated_started_write_leaves_one_honest_outcome(
     monkeypatch: pytest.MonkeyPatch, then: str, writes: int
 ) -> None:
     """Item 3 (TS run20 F3b, also Python): the started-row write for the
-    step's ungated call fails, so it never runs. It gets ONE honest outcome,
-    never "interrupted" (it did not start) and never a result it did not
-    produce, and every later provider request answers every call."""
+    step's ungated call fails, so it never runs. It gets ONE outcome, never a
+    result it did not produce, and every later provider request answers every
+    call. When the run's own "not run" write succeeds, that is the outcome.
+    When it fails too (``and_the_answer``) and a resume answers the step, the
+    resume cannot tell a call that never started from one an older worker
+    ran without a started row, so it says "interrupted, it may have run"
+    (G-387 round 18, A21: the absence of a started row never proves "not
+    run"; fail-safe, never a false "not run")."""
     world = Hooked()
     say(world, ("u1", "lookup", {"n": 5}), ("c1", "echo", {"n": 1}))
     _failing_started_write(monkeypatch, writes)
@@ -505,7 +510,11 @@ def test_a_failed_ungated_started_write_leaves_one_honest_outcome(
         world.fresh().runtime.send(world.root(), "Something else.")
     assert ("lookup", {"n": 5}) not in world.ran_with
     [outcome] = outcomes(world.root(), 5)
-    assert outcome not in (INTERRUPTED_RESULT, "lookup:5")
+    assert outcome != "lookup:5"
+    if then == "approve" and writes == 2:
+        assert outcome == INTERRUPTED_RESULT  # A21
+    else:
+        assert outcome != INTERRUPTED_RESULT
     world.text("Later.")
     world.fresh().runtime.send(world.root(), "Later.")
     for request in world.requests:
