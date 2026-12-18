@@ -6,8 +6,12 @@ parent. Python has no such path: every ungated call runs in THIS process and
 thread, one after another, after ONE write of all their started rows. A tool
 that says it is concurrent (a PHP habit) changes nothing. Proved at the public
 seam (``AgentRuntime.send``), and by a scan of the code in ``src`` (comments
-and strings left out) that fails the day it names a process pool, a thread
-pool, an executor, a new thread or a fork.
+and strings left out) that fails the day it names ``multiprocessing``,
+``concurrent.futures``, ``ProcessPoolExecutor``, ``ThreadPoolExecutor``,
+``to_thread``, ``run_in_executor``, ``threading.Thread(``, ``os.fork`` or
+``asyncio.gather``, or has a line beginning ``from concurrent``, or a line
+beginning ``import subprocess`` or ``from subprocess`` outside the file store's
+two identity-query files.
 
 The store lock contract (README "Store lock contract"): ``with_lock`` is not
 reentrant on one key, is released when the callback raises, and re-raises the
