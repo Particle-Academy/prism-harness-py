@@ -2951,6 +2951,10 @@ def _storage_copy(value: Any) -> Any:
                 raise TypeError("more text than a result may hold")
             copy = {}
             children = [(str.__str__(name), stored) for name, stored in pairs]
+            if len({name for name, _ in children}) != len(children):
+                # Two keys of a str subclass with the same text: JSON would
+                # keep one and drop the other's value.
+                raise TypeError("keys JSON would write as one")
         elif issubclass(kind, list | tuple):
             _within(counted, list.__len__(item) if issubclass(kind, list) else tuple.__len__(item))
             stored_items = (

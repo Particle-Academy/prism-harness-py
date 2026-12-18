@@ -92,7 +92,8 @@
   through its own methods. One that cannot be serialised (a set, a cycle,
   bytes, NaN or Infinity, more than 1,000,000 values or 16,000,000 characters
   of text counted in every place they appear, a mapping with a key that is not
-  a string, which JSON would write as another key, or an `OrderedDict` with a
+  a string, which JSON would write as another key, two keys with the same
+  text, or an `OrderedDict` with a
   key that is not exactly a `str` or whose order does not hold exactly its
   stored pairs), or whose own
   reads raise or disagree with that copy, is recorded
