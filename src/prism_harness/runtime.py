@@ -3412,7 +3412,7 @@ class AgentRuntime:
             record = live.pending_tool_record()
             if record is not None and record.get("run_id") == run_id:
                 _settle_if_cancelled(live, record, closed)
-            elif live.close_cancelled_awaiting(run_id):
+            elif live.close_cancelled_awaiting(run_id) is True:
                 closed.append(run_id)
 
         session.lock(change, *self._locks(session, self._completion_wait(session)))
@@ -3883,10 +3883,21 @@ def _settle_if_cancelled(
     settled = record.get("cancelled") is True and not record.get("held")
     if not settled and not live.cancel_requested_for(run_id):
         return None
-    if record.get("held"):
-        _cancel_calls(live, record)
-    if live.close_cancelled_awaiting(run_id):
+    holding = bool(record.get("held"))
+
+    def settle() -> None:
+        if holding:
+            _cancel_calls(live, record)
+
+    # A waiting run: its calls are settled and its end written in one
+    # cancel-lock section (refused whole, or done whole).
+    ended = live.close_cancelled_awaiting(run_id, settle)
+    if ended:
         closed.append(run_id)
+    elif ended is None:
+        # Not a waiting run (it ended while holding, or still runs): its
+        # calls settle as cancelled, and no end is written here.
+        settle()
     return live.pending_tool_record() or record
 
 

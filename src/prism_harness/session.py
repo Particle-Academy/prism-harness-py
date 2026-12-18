@@ -1372,18 +1372,33 @@ class Session:
             return None, None
         return _tag(run, "parent_run_id"), _tag(run, "root_run_id")
 
-    def close_cancelled_awaiting(self, run_id: str) -> bool:
+    def close_cancelled_awaiting(
+        self, run_id: str, settle: Callable[[], None] | None = None
+    ) -> bool | None:
         """End a run that waited on tools that outlast its turn and that a
-        cancel reached, its own or its run tree's (G-391.6 A). Under the
-        cancel lock the STORED status moves from ``awaiting_tool`` to
-        ``cancelled`` at most once; True for the caller whose write moved it,
-        which announces ``run.cancelled``, and False for everyone else. The
+        cancel reached, its own or its run tree's (G-391.6 A), in ONE section
+        under the cancel lock, taken once and never again inside it: the
+        STORED status is checked, ``settle`` settles its held calls, and only
+        then is its end written ``cancelled``. So no reader finds the run
+        ended with its calls unsettled, and the status moves from
+        ``awaiting_tool`` to ``cancelled`` at most once.
+
+        True for the caller whose write ended it, which announces
+        ``run.cancelled``; False when it had already ended cancelled (someone
+        else announced it); None, with nothing done, when it is not a waiting
+        run a cancel reached. While another holder keeps the cancel lock past
+        the wait this raises ``session_locked`` having written nothing. The
         end is marked settled by the cancel, so no later end of the run
         announces it again. Internal."""
 
-        def close() -> bool:
-            if self.run_status(run_id) != "awaiting_tool" or not self.cancel_requested_for(run_id):
+        def close() -> bool | None:
+            status = self.run_status(run_id)
+            if status == "cancelled":
                 return False
+            if status != "awaiting_tool" or not self.cancel_requested_for(run_id):
+                return None
+            if settle is not None:
+                settle()
             self._finish_run(
                 run_id,
                 "cancelled",

@@ -540,7 +540,10 @@ runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
   ends it `cancelled` once it holds its calls, never parked. A run cancelled
   through its run tree is settled the same way when something reaches it.
   `run.cancelled` is announced once per run, by whichever caller's write
-  ended it. Whether a waiting run has ended is read from its stored status,
+  ended it: the held calls are settled and the end written in one section
+  under the session's cancel lock, so the run never reads ended with its
+  calls unsettled, and a caller refused that lock (`session_locked`) has
+  written nothing. Whether a waiting run has ended is read from its stored status,
   never from the cancel reading `session.run()` applies.
 - A run that ended (`failed` or `completed`) while its step was held still
   blocks the session; cancel it the same way. Then it is the HELD TOOLS that

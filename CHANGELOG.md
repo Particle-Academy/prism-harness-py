@@ -35,6 +35,14 @@
   status. The pending-call record, the held step, the run's status and the
   held-cancel mark are written only while the run still holds the session's
   lease (`session_lock_lost` otherwise, nothing written).
+- A waiting run is cancelled once: `run.cancelled` is announced exactly once
+  however many instances or workers cancel it, complete or expire its calls
+  at the same moment. Its held calls are settled and its end written in one
+  section under the session's cancel lock, so it never reads ended with its
+  calls unsettled; another instance holding that lock makes the section wait
+  and then see the run done, or, past the wait, refuses it
+  (`session_locked`) with nothing written, and the next caller to reach the
+  run finishes it.
 
 - A durable, cross-process cancel (G-285): `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
