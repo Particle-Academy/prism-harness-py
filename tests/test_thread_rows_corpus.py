@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -353,6 +354,22 @@ def output_for(case: dict[str, Any]) -> Any:
         return in_run(case["in_run"]) if "in_run" in case else rows_for(case)
     except HarnessError as error:
         return {"refused": error.code}
+
+
+#: Set to an absolute path to write what this port produces for every row
+#: (for the parity recorder): each case id to its value as compact JSON text.
+RECORD = os.environ.get("HARNESS_THREAD_ROWS_RECORD", "")
+
+if RECORD:
+
+    def test_records_this_ports_rows() -> None:
+        recorded = {
+            case["id"]: json.dumps(output_for(case), ensure_ascii=False, separators=(",", ":"))
+            for case in CORPUS["cases"]
+        }
+        Path(RECORD).write_text(
+            json.dumps(recorded, ensure_ascii=False, indent=2), encoding="utf-8", newline=""
+        )
 
 
 @pytest.mark.parametrize("case", CORPUS["cases"], ids=[case["id"] for case in CORPUS["cases"]])
