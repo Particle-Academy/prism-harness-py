@@ -14,12 +14,14 @@ the runtime's turn entry. Scripted fake client, no network.
 
 from __future__ import annotations
 
+import os
 import threading
 from typing import Any
 
 from test_pending_tools import DOC, Script, World, Writer, calls, done
 
 from prism_harness import AgentRuntime
+from prism_harness.events import RunStarted
 from prism_harness.failures import harness_code
 from prism_harness.session import _cancel_tree
 
@@ -299,3 +301,52 @@ def test_a_held_step_recorded_since_the_settle_is_not_resumed() -> None:
     assert world.session.pending_tool_record() is not None
     assert entered == []
     assert len(client.sent) == 1
+
+
+def _stored_bytes(directory: str) -> dict[str, bytes]:
+    found: dict[str, bytes] = {}
+    for root, _, files in os.walk(directory):
+        for name in files:
+            path = os.path.join(root, name)
+            with open(path, "rb") as handle:
+                found[os.path.relpath(path, directory)] = handle.read()
+    return found
+
+
+def test_a_new_message_refused_during_the_resume_writes_nothing_and_never_runs() -> None:
+    world = World("chat")
+    runtime, writer, client, _ = _held(world, calls(("e1", "echo")), done("resumed"))
+    original = runtime._run_turn
+    seen: dict[str, Any] = {}
+
+    def hooked(session: Any, prompt: str, *args: Any, **kwargs: Any) -> Any:
+        resume = args[4] if len(args) > 4 else kwargs.get("resume")
+        if resume is not None and "refused" not in seen:
+            before = _stored_bytes(world.directory)
+            sent, started = len(client.sent), len(world.of(RunStarted))
+
+            def other() -> None:
+                try:
+                    runtime.send(world.session, "please echo")
+                    seen["refused"] = None
+                except Exception as failure:  # noqa: BLE001 - recorded for the assertion
+                    seen["refused"] = failure
+
+            worker = threading.Thread(target=other)
+            worker.start()
+            worker.join(20)
+            seen["same"] = _stored_bytes(world.directory) == before
+            seen["sent"] = len(client.sent) - sent
+            seen["started"] = len(world.of(RunStarted)) - started
+        return original(session, prompt, *args, **kwargs)
+
+    runtime._run_turn = hooked  # type: ignore[method-assign]
+    runtime.complete_tool(world.session, writer.capabilities[0], "doc body")
+
+    assert harness_code(seen["refused"]) == "run_live"
+    assert seen["same"] is True
+    assert seen["sent"] == 0 and seen["started"] == 0
+    assert not any(row.get("content") == "please echo" for row in world.session.thread().rows())
+    # The resume itself then ran its own continuation.
+    assert world.results_for("e1") == ["echoed:e1"]
+    assert len(client.sent) == 3
