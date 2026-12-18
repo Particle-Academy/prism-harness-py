@@ -26,6 +26,7 @@ from typing import Any, Protocol
 from prism_harness.errors import HarnessError
 from prism_harness.stores.base import SessionStore, T
 from prism_harness.subagents import RunBudget, RunLedger
+from prism_harness.thread import _as_run, _put_fenced
 
 __all__ = [
     "DEFAULT_LEASE_SECONDS",
@@ -737,7 +738,10 @@ class StoreTaskSource:
         return stored, [dict(entry) for entry in entries if isinstance(entry, dict)]
 
     def _write(self, stored: dict[str, Any], records: list[dict[str, Any]]) -> None:
-        self._store.put(self._key, {**stored, "tasks": records})
+        # Conditioned on the lease of the run whose fence this write runs
+        # under (the completion tool's), when there is one; a host's own
+        # write is a plain put.
+        _put_fenced(self._store, self._key, {**stored, "tasks": records})
 
     @staticmethod
     def _locate(records: list[dict[str, Any]], task_id: str) -> dict[str, Any]:
@@ -827,7 +831,12 @@ class TaskCompletionTool:
             raise HarnessError.task_lease_not_held(task_id, "this agent is not holding it")
 
         outcome = self._outcome(args)
-        self._source.release(task, self._worker, outcome)
+        # The run's own write: made while the run calling the tool still
+        # holds its session lease, under that lease's lock, so a run that
+        # lost it closes nothing (``session_lock_lost``). A source of
+        # another kind runs its release() inside the same hold; keep it
+        # short. Called outside any run, unfenced.
+        _as_run(_calling_run_session(), lambda: self._source.release(task, self._worker, outcome))
 
         return {"task_id": task_id, "state": outcome.state().value}
 
@@ -877,6 +886,13 @@ class TaskCompletionTool:
             raise HarnessError.task_outcome_not_supplied()
 
         return TaskOutcome.parse(supplied)
+
+
+def _calling_run_session() -> str | None:
+    """The session key of the run whose turn is running in this context."""
+    from prism_harness.runtime import current_turn_session_key
+
+    return current_turn_session_key()
 
 
 def _expire(records: Iterable[dict[str, Any]], now: float) -> bool:

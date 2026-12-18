@@ -32,10 +32,12 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from prism_harness.errors import HarnessError
+from prism_harness.failures import harness_code
 from prism_harness.plans import budget
 from prism_harness.run_starts import StartRefused
 from prism_harness.stores.base import SessionStore
 from prism_harness.subagents import RunBudget, RunContext
+from prism_harness.thread import _forget_as_run, _put_as_run
 from prism_harness.thread_rows import paused_approval_row
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -206,6 +208,14 @@ class RunTrees:
         if context is None or self._child_contexts.get(id(context)) is not context:
             return None
         return dict(self._starts.get(id(context)) or {})
+
+    def parent_session_of(self, context: RunContext | None) -> str | None:
+        """The session key of the turn a runner context was started from,
+        whose run lease fences the start's writes; None for any other
+        context, or a start made outside a turn."""
+        if context is None or self._child_contexts.get(id(context)) is not context:
+            return None
+        return self._parents.get(id(context), (None, None))[1]
 
     def binding_context_kind(self, context: RunContext | None) -> str:
         """The kind of context a turn was handed, for
@@ -524,6 +534,9 @@ class RunTrees:
         taken = entry.pop("start_hold")
         entry["held"] = False
         holder = str(spends)
+        # A REFUND, fenced by the lease of the run that spends (the run whose
+        # turn made the start): a stale release gives nothing back.
+        spender = entry["session"]
         store = session.plan_store()
         key = _key(entry["tree"])
         plan_id = entry["tree"]["run"]
@@ -535,14 +548,17 @@ class RunTrees:
             holds = dict(stored.get("holds") or {})
             holds.pop(holder, None)
             if taken["created"] and not holds and stored.get("steps") == 0:
-                store.forget(key)
+                _forget_as_run(spender, store, key)
                 return
-            store.put(key, {**stored, "holds": holds})
+            _put_as_run(spender, store, key, {**stored, "holds": holds})
 
         try:
             store.with_lock(key, undo, 10, 5)
         except Exception as failure:  # noqa: BLE001 - the hold is charged in full once it expires
-            _log.warning("A run tree hold release failed: %s.", _label(failure))
+            # A release the lease refused is not a failure: a stale refund
+            # simply does not land.
+            if harness_code(failure) != "session_lock_lost":
+                _log.warning("A run tree hold release failed: %s.", _label(failure))
 
     def committed(self, member: Mapping[str, Any], run_id: str | None = None) -> None:
         """A runner start's commit finished (its task is recorded): the tree
@@ -585,9 +601,11 @@ class RunTrees:
             )
 
         try:
-            _write(session.plan_store(), entry["tree"], settle)
+            # A REFUND, fenced by the run's own lease.
+            _write(session.plan_store(), entry["tree"], settle, entry["session"])
         except Exception as failure:  # noqa: BLE001 - the hold is charged in full once it expires
-            _log.warning("A run tree budget update failed: %s.", _label(failure))
+            if harness_code(failure) != "session_lock_lost":
+                _log.warning("A run tree budget update failed: %s.", _label(failure))
 
 
 def saved_tree(row: Mapping[str, Any] | None) -> Tree | None:
@@ -634,8 +652,11 @@ def _write(
     store: SessionStore,
     tree: Tree,
     change: Callable[[dict[str, Any] | None], tuple[dict[str, Any] | None, Any]],
+    fence_key: str | None = None,
 ) -> Any:
-    """One locked change to a tree's record."""
+    """One locked change to a tree's record. A refund (a settle) is fenced by
+    the lease of the run that spends, on ``fence_key``; a debit (a hold)
+    passes none and is not fenced."""
     key = _key(tree)
 
     def swap() -> Any:
@@ -643,7 +664,7 @@ def _write(
         state = stored if isinstance(stored, dict) and stored.get("planId") == tree["run"] else None
         following, result = change(state)
         if following is not None:
-            store.put(key, following)
+            _put_as_run(fence_key, store, key, following)
         return result
 
     return store.with_lock(key, swap, 10, 5)

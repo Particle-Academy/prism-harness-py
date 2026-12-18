@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+### Changed: a run's own durable writes are fenced by its lease
+
+- A run's lease is held only while it is the run's own and unexpired, even
+  when no other worker took the session. A run whose lease lapsed or was
+  taken writes nothing more of its turn and fails `session_lock_lost`.
+- Renewal, before each model step and each tool call, extends a lease only
+  while it is still the run's own and unexpired; a lapsed lease is never
+  brought back, and the run stops with `session_lock_lost` before its next
+  request or tool. There is no heartbeat: a single model or tool call longer
+  than `lock_ttl` is refused. Set `lock_ttl` above your longest single call.
+- Every durable write a run makes for itself lands only while it holds its
+  lease: its run-tree record, the child records a subagent start writes and
+  their confirmation and undo (under the lease of the parent run), the
+  budget it gives back (delegation count, run tree and plan settles, a
+  start's released tree hold), the task the completion tool closes, and its
+  plan and live-plans index writes. Budget debits are not fenced: a run that
+  has lost its lease can still be charged for a step it started, never
+  credited. Host writes outside a run are not fenced.
+- A nested run's writes (a subagent child's, or a run started from a tool
+  inside another run) require every enclosing run's lease as well as its own,
+  checked root first under each lease's lock: once any enclosing run has lost
+  its lease, the nested run writes nothing, its failure path included.
+- `Session.forget()` takes the state's lock; inside a run it takes the run's
+  lease lock first, in the same order as every state write, so a forget and a
+  state write never wait on each other. A run's end is decided from the run as
+  stored under that lock.
+- `AgentRuntime.decide()` called inside a run that has lost its lease fails
+  `session_lock_lost` instead of reporting the plan update quietly, as the
+  other plan hooks do.
+- The session lock taken inside a live turn whose lease lapsed or was taken
+  fails `session_lock_lost` instead of taking a fresh token.
+
 ### Added
 
 - A durable, cross-process cancel (G-285): `session.cancel(run_id)` and

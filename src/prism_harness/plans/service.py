@@ -21,6 +21,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from prism_harness.events import HarnessEvents, PlanBudgetExhausted, PlanUpdated
+from prism_harness.failures import harness_code
 from prism_harness.plans import budget, machine, view
 from prism_harness.plans.ids import PlanIds
 from prism_harness.plans.limits import PlanLimits
@@ -28,6 +29,7 @@ from prism_harness.plans.refusal import PlanRefused, PlansDisabled
 from prism_harness.plans.thread_facts import approval_decisions, pending_approval_calls
 from prism_harness.run_trees import saved_refs
 from prism_harness.stores.base import SessionStore
+from prism_harness.thread import _put_as_run
 from prism_harness.thread_rows import paused_approval_row
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -167,7 +169,10 @@ class Plans:
                 and not machine.is_live(current)
             ):
                 raise PlanRefused("plan.conflict")
-            store.put(key, {"plan": plan})
+            # Made inside a run on this session (its plan tools, its plan
+            # context, its end-of-turn bookkeeping), the run's own write: it
+            # lands only while the run holds its lease. A host's is unfenced.
+            _put_as_run(session.key(), store, key, {"plan": plan})
 
         store.with_lock(key, swap, 10, 5)
         self._indexed(session.key(), plan)
@@ -209,7 +214,7 @@ class Plans:
                 live[session_key] = plan["id"]
             else:
                 live.pop(session_key, None)
-            store.put(INDEX_KEY, live)
+            _put_as_run(session_key, store, INDEX_KEY, live)
 
         store.with_lock(INDEX_KEY, index, 10, 5)
 
@@ -240,7 +245,10 @@ class Plans:
             return
         try:
             self.reconciled(session)
-        except Exception as failure:  # noqa: BLE001 - the next advance reconciles again
+        except Exception as failure:
+            # A run that lost its lease is refused, as for any of its writes.
+            if harness_code(failure) == "session_lock_lost":
+                raise
             _report_quietly(failure)
 
     def decided(self, session: Session) -> None:
@@ -249,7 +257,11 @@ class Plans:
             return
         try:
             self.reconciled(session)
-        except Exception as failure:  # noqa: BLE001 - the decision is recorded either way
+        except Exception as failure:
+            # The decision is recorded either way; but a run that lost its
+            # lease is refused, as for any of its writes.
+            if harness_code(failure) == "session_lock_lost":
+                raise
             _report_quietly(failure)
 
     def context(self, session: Session, prompt: str, mode: str | None = None) -> str:
@@ -262,7 +274,10 @@ class Plans:
             return ""
         try:
             plan = self.reconciled(session, superseding=prompt != "")
-        except Exception as failure:  # noqa: BLE001 - a turn without the block still runs
+        except Exception as failure:
+            # A run that lost its lease is refused, as for any of its writes.
+            if harness_code(failure) == "session_lock_lost":
+                raise
             _report_quietly(failure)
             return ""
         return "" if plan is None else view.context(plan, self._limits)
@@ -521,6 +536,10 @@ class Plans:
                 turn["plan"],
                 self._budget,
                 lambda state: (budget.settle(state, run_id, steps, cost), None),
+                # A REFUND, fenced by the spending run's own lease. A debit
+                # (plan_turn's hold) is not: a run that lost its lease can
+                # still be charged for a step it started, never credited.
+                session.key(),
             )
         except Exception as failure:  # noqa: BLE001 - the hold is charged in full once it expires
             _report_quietly(failure)
@@ -543,9 +562,11 @@ class Plans:
         plan_id: str,
         chosen: dict[str, Any],
         change: Callable[[dict[str, Any]], tuple[dict[str, Any], Any]],
+        fence_key: str | None = None,
     ) -> tuple[dict[str, Any], Any]:
         """The same change to the budget record of the plan kept under another
-        session key, in the same durable store (a subagent child's parent)."""
+        session key, in the same durable store (a subagent child's parent).
+        A refund passes the spending run's session as ``fence_key``."""
         key = _budget_key(session_key)
 
         def swap() -> tuple[dict[str, Any], Any]:
@@ -556,7 +577,7 @@ class Plans:
                 else budget.open_ledger(plan_id, chosen)
             )
             following, result = change(state)
-            store.put(key, following)
+            _put_as_run(fence_key, store, key, following)
             return following, result
 
         return store.with_lock(key, swap, 10, 5)

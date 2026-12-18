@@ -28,7 +28,17 @@ from prism_harness.errors import HarnessError
 from prism_harness.events import HarnessEvents, RunCancelled, RunCancelRequested
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
-from prism_harness.thread import _CONCURRENT, _LEASES, Thread, _put_fenced, _under_lease
+from prism_harness.thread import (
+    _CONCURRENT,
+    _LEASES,
+    Thread,
+    _as_run,
+    _forget_as_run,
+    _forget_fenced,
+    _put_as_run,
+    _put_fenced,
+    _under_lease,
+)
 from prism_harness.thread_rows import (
     decided_unresolved_ids,
     ended_approval_ids,
@@ -56,6 +66,41 @@ def _lease_record(lease: _TurnLease) -> dict[str, Any]:
 
 def _holder() -> str:
     return f"{socket.gethostname() or 'unknown-host'}:{os.getpid()}"
+
+
+def _holds(record: object, token: str | None) -> bool:
+    """Whether ``record`` (a ``<sessionKey>:lease`` value) is still held by
+    ``token``: the token is the stored one and, for a run lease (one that
+    names an expiry), that expiry is still ahead on the lease clock. A run
+    lease that lapsed is not held, even when nobody has taken it since. A
+    bare fence token (a lock's) carries no expiry and is held by its token."""
+    if token is None or not isinstance(record, dict) or record.get("token") != token:
+        return False
+    if "expires_at" not in record:
+        return True
+    return _live_lease(record)
+
+
+#: The lease keys whose lock this context holds while a fenced write runs:
+#: a fenced write made inside another under the same lease runs in that hold
+#: rather than waiting on a lock it already has.
+_HOLDING: ContextVar[frozenset[str]] = ContextVar("_HOLDING", default=frozenset())
+
+
+def _in_lease_lock(store: SessionStore, key: str, work: Callable[[], R]) -> R:
+    """``work`` under the lock of lease key ``key`` (once per context)."""
+    held = _HOLDING.get()
+    if key in held:
+        return work()
+
+    def holding() -> R:
+        token = _HOLDING.set(held | {key})
+        try:
+            return work()
+        finally:
+            _HOLDING.reset(token)
+
+    return store.with_lock(key, holding, 10, 5)
 
 
 def _live_lease(record: object) -> bool:
@@ -105,6 +150,42 @@ class _TurnLease:
     token: str
     ttl_seconds: int
     run_id: str | None = None
+    #: The leases of the turns this one runs inside (a subagent child's
+    #: parent, that parent's own parent, ...), ROOT FIRST. A write this turn
+    #: makes as its own lands only while every one of them is held too.
+    enclosing: tuple[_TurnLease, ...] = ()
+
+    def key(self) -> str:
+        return f"{self.session.key()}:lease"
+
+    def held(self) -> bool:
+        """Whether this lease is still its turn's own and unexpired."""
+        return _holds(self.session._lock_store.get(self.key()), self.token)
+
+
+def _chain_held(enclosing: tuple[_TurnLease, ...]) -> bool:
+    """Whether every lease in ``enclosing`` is still held."""
+    return all(lease.held() for lease in enclosing)
+
+
+def _under_enclosing(enclosing: tuple[_TurnLease, ...], work: Callable[[], R]) -> R:
+    """Run ``work`` while every lease in ``enclosing`` is held: each one's
+    lease lock is taken, ROOT FIRST, and under it that lease is checked
+    (its token, unexpired). A lease is only taken, renewed or retaken under
+    that same lock, so none of them can change hands before ``work`` is
+    done. A lease found gone raises ``session_lock_lost`` and ``work`` never
+    runs. Every writer takes these locks in the same order (root down to the
+    turn's own), so two of them never wait on each other."""
+    if not enclosing:
+        return work()
+    first, rest = enclosing[0], enclosing[1:]
+
+    def checked() -> R:
+        if not first.held():
+            raise HarnessError.session_lock_lost()
+        return _under_enclosing(rest, work)
+
+    return _in_lease_lock(first.session._lock_store, first.key(), checked)
 
 
 #: The run leases this context's turns hold, by session key. A nested turn on
@@ -114,9 +195,11 @@ _TURN_LEASES: ContextVar[dict[str, _TurnLease]] = ContextVar("_TURN_LEASES", def
 
 def renew_turn_leases(run_id: str | None = None) -> None:
     """Renew every run lease this context's turns hold, before a model step
-    and before a tool (G-387 round 18, A10). A lease another worker took
-    meanwhile (it lapsed) is left alone: the turn's next fenced write then
-    finds it gone (G-414)."""
+    and before a tool. There is no heartbeat: a renewal extends a lease
+    only while it is still the turn's own and unexpired. A lease that
+    lapsed, or that another worker took, is left as it is, and the turn
+    stops here with ``session_lock_lost``: it sends no further request and
+    runs no further tool."""
     for lease in _TURN_LEASES.get().values():
         if run_id is not None and lease.run_id is None:
             lease.run_id = run_id
@@ -341,9 +424,22 @@ class Session:
         return deepcopy(self._cached_state) if self._resolution_only else self._cached_state
 
     def forget(self) -> Session:
+        """Drop the ephemeral half. THE CONVERSATION IS UNTOUCHED.
+
+        Under the state's lock, the one every state write holds between its
+        read and its write, so a forget and a state write apply one after the
+        other; and, made inside a run on this session, fenced by its lease.
+        The fence is taken OUTSIDE the state lock, as every state write takes
+        it, so a forget and a fenced write never wait on each other."""
         self._assert_writable()
-        """Drop the ephemeral half. THE CONVERSATION IS UNTOUCHED."""
-        self._ephemeral.forget(self._ephemeral_key())
+        key = self._ephemeral_key()
+
+        def drop() -> None:
+            self._lock_store.with_lock(
+                f"{key}:write", lambda: _forget_fenced(self._ephemeral, key), 10, 5
+            )
+
+        _as_run(self.key(), drop)
         self._cached_state = None
         return self
 
@@ -627,7 +723,10 @@ class Session:
             else:
                 return
             record["steps"] += max(0, took)
-            self._durable.put(key, {**current, "child_steps": record})
+            # A REFUND: fenced by the lease of the run that spends here. A
+            # run that lost it gives nothing back (its hold is charged in
+            # full once it expires).
+            _put_as_run(self.key(), self._durable, key, {**current, "child_steps": record})
 
         self._durable.with_lock(key, change, 10, 5)
 
@@ -687,6 +786,7 @@ class Session:
         refs: dict[str, dict[str, str] | None],
         mode: str | None = None,
         recheck: Callable[[], None] | None = None,
+        fence_key: str | None = None,
     ) -> dict[str, Any]:
         """A runner start's child records, in ONE locked write (G-387 start
         gate): a fresh delegation count with this run holding ``steps``, the
@@ -706,6 +806,11 @@ class Session:
 
         Returns what :meth:`undo_child_start` needs to put the child back: the
         records as they were before this write, and what it wrote.
+
+        Written by the PARENT run that starts the child, so fenced by that
+        run's lease (``fence_key``, the parent's session key): a parent that
+        lost its lease writes nothing here, and the start fails
+        ``session_lock_lost``.
 
         Internal: called by the runtime once the start gate let a start through
         and its tree hold is taken."""
@@ -760,7 +865,7 @@ class Session:
                 },
             }
             before: dict[str, Any] = {}
-            self._durable.put(key, written)
+            _put_as_run(fence_key, self._durable, key, written)
             if mode is not None:
                 try:
                     # Provisional too (G-387 round 10): absent, with the mode
@@ -776,13 +881,15 @@ class Session:
                             _MODE_PRIOR: self._mode_of(state),
                         }
 
-                    self._update_state(provisional)
+                    _as_run(fence_key, lambda: self._update_state(provisional))
                 except BaseException:
-                    # One write: the child's records go back with the mode.
+                    # One write: the child's records go back with the mode,
+                    # under the same fence. A parent that lost its lease
+                    # leaves them provisional, which reads as absent.
                     if isinstance(stored, dict):
-                        self._durable.put(key, stored)
+                        _put_as_run(fence_key, self._durable, key, stored)
                     else:
-                        self._durable.forget(key)
+                        _forget_as_run(fence_key, self._durable, key)
                     raise
             handle.update(
                 {
@@ -801,7 +908,9 @@ class Session:
         self._committed_start = run_id
         return handle
 
-    def undo_child_start(self, run_id: str, handle: Mapping[str, Any]) -> None:
+    def undo_child_start(
+        self, run_id: str, handle: Mapping[str, Any], fence_key: str | None = None
+    ) -> None:
         """Put a child back as it was before :meth:`start_child`, when the
         start failed before its task was recorded (G-387). Housekeeping only:
         what :meth:`start_child` wrote is provisional, absent to every reader
@@ -810,6 +919,9 @@ class Session:
         and only what is still exactly what that write left. A record another
         writer changed since is never clobbered; only this run's own hold is
         removed from it. The same for the session mode.
+
+        The parent run's own write, fenced by its lease (``fence_key``): a
+        parent that lost it undoes nothing.
 
         Internal: called by the runtime."""
         self._assert_writable()
@@ -820,14 +932,14 @@ class Session:
             if stored == handle.get("written"):
                 prior = handle.get("prior")
                 if isinstance(prior, dict):
-                    self._durable.put(key, deepcopy(prior))
+                    _put_as_run(fence_key, self._durable, key, deepcopy(prior))
                 else:
-                    self._durable.forget(key)
+                    _forget_as_run(fence_key, self._durable, key)
             elif isinstance(stored, dict):
                 record = _child_steps(stored.get("child_steps"))
                 if record is not None and run_id in record["holds"]:
                     del record["holds"][run_id]
-                    self._durable.put(key, {**stored, "child_steps": record})
+                    _put_as_run(fence_key, self._durable, key, {**stored, "child_steps": record})
             written_mode = handle.get("mode_written")
             if written_mode is None:
                 return
@@ -845,7 +957,7 @@ class Session:
                     current.update(deepcopy(mode_before))
                 return current
 
-            self._update_state(undone)
+            _as_run(fence_key, lambda: self._update_state(undone))
 
         self._durable.with_lock(key, change, 10, 5)
 
@@ -950,10 +1062,13 @@ class Session:
             if entry.run_id is not None and entry.message.get("type") == "user"
         }
 
-    def confirm_child_start(self, run_id: str) -> None:
+    def confirm_child_start(self, run_id: str, fence_key: str | None = None) -> None:
         """Housekeeping once a runner start's task row is recorded: drop the
         ``provisional`` mark from the child's records and its run state. The
         task row is the authority; whether this write lands changes nothing.
+
+        The parent run's own write, fenced by its lease (``fence_key``), the
+        run mark as well: a parent that lost it confirms nothing.
 
         Internal: called by the runtime, best effort."""
         self._assert_writable()
@@ -962,7 +1077,9 @@ class Session:
         def change() -> None:
             stored = self._durable.get(key)
             if isinstance(stored, dict) and stored.get(_PROVISIONAL) == run_id:
-                self._durable.put(
+                _put_as_run(
+                    fence_key,
+                    self._durable,
                     key,
                     {
                         name: value
@@ -986,7 +1103,7 @@ class Session:
                 state.pop(_MODE_PRIOR, None)
             return state
 
-        self._update_state(confirmed)
+        _as_run(fence_key, lambda: self._update_state(confirmed))
 
     def _child_field(self, name: str) -> Any:
         """A saved child field: from the child key, or, for a child saved
@@ -1240,7 +1357,8 @@ class Session:
             for held, entry in sorted(runs.items(), key=order, reverse=True):
                 if len(kept) < _RUN_TREE_HISTORY or held in parked:
                     kept[held] = entry
-            self._durable.put(key, {"seq": seq, "runs": kept})
+            # The run's own write: it lands only while the run holds its lease.
+            _put_as_run(self.key(), self._durable, key, {"seq": seq, "runs": kept})
 
         self._durable.with_lock(key, change, 10, 5)
 
@@ -1292,21 +1410,31 @@ class Session:
         Internal: written by the runtime."""
 
         def write() -> tuple[str, bool]:
-            self._cached_state = None
-            stored = self.state().get("run")
-            if (
-                isinstance(stored, dict)
-                and stored.get("id") == run_id
-                and stored.get("status") == "cancelled"
-            ):
-                # Already ended cancelled: by this process's own last write
-                # (announced once, here) or by a cancel that settled it.
-                return "cancelled", stored.get(_SETTLED_BY_CANCEL) is not True
             final, details = status, extra
             if status != "cancelled" and self.cancel_requested_for(run_id):
                 final, details = "cancelled", {"failure": "cancelled", "ended_as": status}
-            self._finish_run(run_id, final, details)
-            return final, final == "cancelled"
+            outcome = [(final, final == "cancelled")]
+            finish = self._finished_change(run_id, final, details)
+
+            def ended(state: dict[str, Any]) -> dict[str, Any]:
+                # Decided from the run AS STORED at the write, under the
+                # state lock (and the run's lease, when this context holds
+                # one), never from an earlier read.
+                stored = state.get("run")
+                if (
+                    isinstance(stored, dict)
+                    and stored.get("id") == run_id
+                    and stored.get("status") == "cancelled"
+                ):
+                    # Already ended cancelled: by this process's own last
+                    # write (announced once, here) or by a cancel that
+                    # settled it.
+                    outcome[0] = ("cancelled", stored.get(_SETTLED_BY_CANCEL) is not True)
+                    return state
+                return finish(state)
+
+            self._update_state(ended)
+            return outcome[0]
 
         return self._under_cancel_lock(write)
 
@@ -1595,7 +1723,9 @@ class Session:
         return self._lock_store.with_lock(f"{self.key()}:cancel-lock", work, 10, 10)
 
     @contextmanager
-    def run_lease(self, ttl_seconds: float, new_message: bool = False) -> Iterator[None]:
+    def run_lease(
+        self, ttl_seconds: float, new_message: bool = False, start: bool = False
+    ) -> Iterator[None]:
         """Hold this session's RUN LEASE for a live turn (G-387 round 18,
         A10): ``<sessionKey>:lease`` = ``{"token", "run_id", "holder",
         "expires_at"}`` in the lock store, the key the G-414 fence and the
@@ -1613,12 +1743,24 @@ class Session:
         (:data:`~prism_harness.thread._CONCURRENT`). A nested turn on the same
         session in this context (a tool's own send) shares the outer turn's
         lease. Every write the runtime makes as its own while the lease is
-        held is fenced by it."""
+        held is fenced by it.
+
+        A subagent runner's START (``start``) takes the lease the way a resume
+        does and never shares one: another run's unexpired lease, or a turn
+        on this session in this context, refuses it ``run_live`` before it
+        writes anything."""
         held = _TURN_LEASES.get()
         if self.key() in held:
+            if start:
+                raise HarnessError.run_live()
             yield
             return
-        lease = _TurnLease(self, secrets.token_hex(16), max(1, int(ttl_seconds)))
+        new_message = new_message and not start
+        # The turns this one runs inside, root first: a subagent child's
+        # writes need its parent's lease (and so on up) as well as its own.
+        lease = _TurnLease(
+            self, secrets.token_hex(16), max(1, int(ttl_seconds)), enclosing=tuple(held.values())
+        )
         store = self._lock_store
         key = f"{self.key()}:lease"
         beside: list[bool] = []
@@ -1645,24 +1787,32 @@ class Session:
             return
 
         def ours() -> bool:
-            current = store.get(key)
-            return isinstance(current, dict) and current.get("token") == lease.token
+            # The token AND an unexpired lease: one that lapsed is no
+            # longer this turn's, whether or not anyone took it since.
+            return _holds(store.get(key), lease.token)
+
+        def all_ours() -> bool:
+            # This turn's lease and every enclosing turn's.
+            return _chain_held(lease.enclosing) and ours()
 
         wrote: list[bool] = []
 
         def fenced(write: Callable[[], Any], thread: bool) -> Any:
             # Every write the runtime makes as this turn's own, run under the
-            # lease key's lock with the check that the lease is still ours
-            # (G-472 W2b): no worker can take it between the two.
+            # lease key's lock with the check that the lease is still ours:
+            # no worker can take it between the two. A nested
+            # turn's write first holds every enclosing turn's lease lock,
+            # root first, each checked: a child whose parent lost its lease
+            # writes nothing, its failure path included.
             def checked() -> Any:
                 if thread:
                     wrote.append(True)
                 if not ours():
                     raise HarnessError.session_lock_lost()
-                # The store re-checks ``ours`` in its own write step.
-                return _under_lease(ours, write)
+                # The store re-checks the whole chain in its own write step.
+                return _under_lease(all_ours, write)
 
-            return store.with_lock(key, checked, 10, 5)
+            return _under_enclosing(lease.enclosing, lambda: _in_lease_lock(store, key, checked))
 
         def fence(write: Callable[[], Any]) -> Any:
             return fenced(write, True)
@@ -1702,15 +1852,19 @@ class Session:
                 )
 
     def _renew_run_lease(self, lease: _TurnLease) -> None:
+        """Renew ``lease`` from now, as ONE conditional write under the lease
+        key's lock: only while it is still this turn's AND unexpired.
+        Otherwise ``session_lock_lost`` and nothing written: a lapsed lease
+        is never brought back."""
         store = self._lock_store
         key = f"{self.key()}:lease"
 
         def renew() -> None:
-            current = store.get(key)
-            if isinstance(current, dict) and current.get("token") == lease.token:
-                store.put(key, _lease_record(lease))
+            if not _holds(store.get(key), lease.token):
+                raise HarnessError.session_lock_lost()
+            store.put(key, _lease_record(lease))
 
-        store.with_lock(key, renew, 10, 5)
+        _in_lease_lock(store, key, renew)
 
     def lock(
         self,
@@ -1751,22 +1905,27 @@ class Session:
                 # Under the lease key's lock, as every lease write is (G-472
                 # W2b): read and claim as one step.
                 current = self._lock_store.get(lease_key)
-                if (
-                    mine is not None
-                    and isinstance(current, dict)
-                    and current.get("token") == mine.token
-                ):
+                if mine is not None:
+                    # Inside a live turn on this session: its own run lease
+                    # is the fence, and only while it still holds. A turn
+                    # whose lease lapsed or was taken never takes a fresh
+                    # token here.
+                    if not _holds(current, mine.token):
+                        raise HarnessError.session_lock_lost()
                     return mine.token
                 if _live_lease(current):
                     return None
                 self._lock_store.put(lease_key, {"token": token})
                 return token
 
-            fence = self._lock_store.with_lock(lease_key, claim, 10, 5)
+            fence = _in_lease_lock(self._lock_store, lease_key, claim)
+
+            # Inside a live turn, the leases of the turns it runs inside
+            # fence this lock's writes too, root first.
+            enclosing = mine.enclosing if mine is not None else ()
 
             def still_held() -> bool:
-                now = self._lock_store.get(lease_key)
-                return isinstance(now, dict) and now.get("token") == fence
+                return _chain_held(enclosing) and _holds(self._lock_store.get(lease_key), fence)
 
             def held(write: Callable[[], Any]) -> Any:
                 def checked() -> Any:
@@ -1775,7 +1934,9 @@ class Session:
                     # The store re-checks the lease in its own write step.
                     return _under_lease(still_held, write)
 
-                return self._lock_store.with_lock(lease_key, checked, 10, 5)
+                return _under_enclosing(
+                    enclosing, lambda: _in_lease_lock(self._lock_store, lease_key, checked)
+                )
 
             entered = _LEASES.set(
                 {
@@ -1869,6 +2030,12 @@ class Session:
         the state lock (and the run lease's fence, when this context holds
         one): a field another worker wrote on the run since this worker read
         it is kept, never overwritten from a cached copy."""
+        return self._update_state(self._finished_change(run_id, status, extra))
+
+    def _finished_change(
+        self, run_id: str, status: str, extra: dict[str, Any]
+    ) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        """The change :meth:`_finish_run` applies to the state as stored."""
         finished_at = datetime.now(timezone.utc).isoformat()
 
         def finished(state: dict[str, Any]) -> dict[str, Any]:
@@ -1905,7 +2072,7 @@ class Session:
                 },
             }
 
-        return self._update_state(finished)
+        return finished
 
 
 #: The runner start whose own run is in progress in this context, with the

@@ -8,6 +8,7 @@ import logging
 import math
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -284,6 +285,14 @@ def current_turn_run_id(session_key: str) -> str | None:
     if turn is None or turn[0] != session_key:
         return None
     return turn[2]
+
+
+def current_turn_session_key() -> str | None:
+    """The session key of the turn whose tools are running now, or None
+    outside one. Internal: a run's own write from a tool (the completion
+    tool's) is fenced by that session's run lease."""
+    turn = _TURN_RUN.get()
+    return None if turn is None else turn[0]
 
 
 def current_turn_run(session_key: str | None = None) -> RunContext | None:
@@ -732,7 +741,20 @@ class AgentRuntime:
             tool_names = stored_form(list(tool_names))
         if isinstance(prompt, str):
             prompt = stored_form(prompt)
-        with outside_any_start(), session.run_lease(self.lock_ttl(session), prompt != ""):
+        # A runner start takes the child's lease the way a resume does and
+        # never shares one: it never runs beside or inside another live run
+        # on the child, whatever the child's delegation step holds say.
+        # Refused ``child_busy`` before it writes anything or calls the model.
+        runner = self._trees.context_kind(context) == "runner"
+        with outside_any_start(), ExitStack() as held:
+            try:
+                held.enter_context(
+                    session.run_lease(self.lock_ttl(session), prompt != "", start=runner)
+                )
+            except HarnessError as error:
+                if runner and harness_code(error) == "run_live":
+                    raise StartRefused("child_busy", "denied") from None
+                raise
             return self._run_turn(session, prompt, tool_names, context, additional_content, schema)
 
     def offers_now(self, session: Session) -> frozenset[str]:
@@ -776,6 +798,9 @@ class AgentRuntime:
         # A runner start names the child's mode on its context: the session's
         # mode is written only once the start is committed (G-387 start gate).
         start = self._trees.start_of(context) if kind == "runner" else None
+        # The session of the parent run that makes a runner start: its run
+        # lease fences every write the start makes for the child.
+        parent_key = self._trees.parent_session_of(context) if kind == "runner" else None
         start_mode = start.get("mode") if start is not None else None
         mode = self._modes.for_agent(session.agent).resolve(
             start_mode if isinstance(start_mode, str) else session.mode()
@@ -844,7 +869,16 @@ class AgentRuntime:
         # child's records in one locked write. A refusal writes nothing.
         started = (
             self._start_child(
-                session, mode, run, run_id, member, context, prompt, start or {}, runner_binding
+                session,
+                mode,
+                run,
+                run_id,
+                member,
+                context,
+                prompt,
+                start or {},
+                runner_binding,
+                parent_key,
             )
             if kind == "runner"
             else None
@@ -881,7 +915,7 @@ class AgentRuntime:
                 # The run could not begin: the child is put back as it was,
                 # and the start's tree hold released. Housekeeping: the
                 # start's writes are provisional, absent until a task row.
-                self._undo_start(session, member, run_id, started)
+                self._undo_start(session, member, run_id, started, parent_key)
                 _quietly(lambda: self._trees.finished(session, run_id))
             raise
 
@@ -1227,7 +1261,7 @@ class AgentRuntime:
                 # never makes a start whose task row exists be undone.
                 started = None
                 self._trees.committed(member, run_id)
-                _quietly(lambda: session.confirm_child_start(run_id))
+                _quietly(lambda: session.confirm_child_start(run_id, parent_key))
             # Only now, with the row that ended them durable and the start
             # marked recorded, the decision events for the calls it ended.
             for call in ended:
@@ -1274,12 +1308,12 @@ class AgentRuntime:
                 # after the write (G-387 round 13). Never undone.
                 started = None
                 _quietly(lambda: self._trees.committed(member, run_id))
-                _quietly(lambda: session.confirm_child_start(run_id))
+                _quietly(lambda: session.confirm_child_start(run_id, parent_key))
             if started is not None:
                 # Failed before its task was recorded: the child is put back
                 # as it was before the start, and the tree hold released.
                 # Housekeeping: the start's writes are provisional.
-                self._undo_start(session, member, run_id, started)
+                self._undo_start(session, member, run_id, started, parent_key)
             failure = _failure(error)
             ending = _end_failed(session, run_id, run, error, failure)
             _quietly(lambda: self._plans.after_turn(session))
@@ -1301,9 +1335,9 @@ class AgentRuntime:
             if started is not None and task_recorded[0]:
                 started = None
                 _quietly(lambda: self._trees.committed(member, run_id))
-                _quietly(lambda: session.confirm_child_start(run_id))
+                _quietly(lambda: session.confirm_child_start(run_id, parent_key))
             if started is not None:
-                self._undo_start(session, member, run_id, started)
+                self._undo_start(session, member, run_id, started, parent_key)
             failure = _failure(error)
             ending = _end_failed(session, run_id, run, error, failure)
             # The plan reads the thread the run left, as on every other exit
@@ -1366,6 +1400,7 @@ class AgentRuntime:
         prompt: str,
         start: Mapping[str, Any],
         binding: ChildBinding | None,
+        parent_key: str | None = None,
     ) -> dict[str, Any]:
         """A runner start (G-387 start gate): every fact it depends on READ
         first, :func:`~prism_harness.run_starts.gate` asked ONCE, then the
@@ -1466,6 +1501,7 @@ class AgentRuntime:
                     refs,
                     mode.name,
                     recheck,
+                    parent_key,
                 )
         except HarnessError as error:
             self._trees.release_start(session, member, run_id)
@@ -1490,6 +1526,7 @@ class AgentRuntime:
         member: Mapping[str, Any],
         run_id: str,
         started: Mapping[str, Any],
+        parent_key: str | None = None,
     ) -> None:
         """A committed runner start failed before its task was recorded: the
         child's records and mode go back to what they were before (b) (only
@@ -1505,7 +1542,7 @@ class AgentRuntime:
         written = started.get("written")
         if isinstance(written, dict):
             try:
-                session.undo_child_start(run_id, written)
+                session.undo_child_start(run_id, written, parent_key)
             except Exception as failure:  # noqa: BLE001 - charged in full once it expires
                 logging.getLogger(__name__).warning(
                     "A child start could not be undone: %s.", class_label(failure)
@@ -2716,8 +2753,11 @@ class AgentRuntime:
                 call.name, [candidate.name for candidate in offered]
             )
 
+        # Before each tool, and outside the handler's own failure
+        # handling: a lease that lapsed or was taken ends the run with
+        # ``session_lock_lost``, and the tool never runs.
+        renew_turn_leases()
         try:
-            renew_turn_leases()  # before each tool (A10)
             result = tool.handle(dict(call.arguments))
         except HarnessError as error:
             # A refused call propagates. A refusal fed back to the model reads
