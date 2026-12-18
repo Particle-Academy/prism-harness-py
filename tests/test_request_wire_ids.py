@@ -22,6 +22,7 @@ from test_g418_duplicate_item_ids import duplicate_ids
 
 from prism_harness import (
     AgentRuntime,
+    Durability,
     HarnessError,
     LlmRequest,
     LlmResponse,
@@ -50,8 +51,8 @@ def with_wire_ids(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 class _Durable(MemorySessionStore):
-    def durability(self) -> Any:
-        return "durable"
+    def durability(self) -> Durability:
+        return Durability.DURABLE
 
 
 class _Weather:
@@ -109,7 +110,8 @@ class Rig:
         )
 
     def messages(self, at: int) -> list[dict[str, Any]]:
-        return json.loads(json.dumps(self.requests[at].messages))
+        plain: list[dict[str, Any]] = json.loads(json.dumps(self.requests[at].messages))
+        return plain
 
     def stored_call_ids(self) -> list[str]:
         return [

@@ -16,6 +16,7 @@ import pytest
 
 from prism_harness import (
     AgentRuntime,
+    Durability,
     HarnessError,
     LlmRequest,
     LlmResponse,
@@ -240,8 +241,8 @@ def rows_for(case: dict[str, Any]) -> list[Any]:
 
 
 class _Durable(MemorySessionStore):
-    def durability(self) -> Any:
-        return "durable"
+    def durability(self) -> Durability:
+        return Durability.DURABLE
 
 
 class _CityTool:

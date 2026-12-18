@@ -104,12 +104,20 @@ def test_sends_attachments_and_stores_them_in_the_shape_prism_ai_rebuilds() -> N
 
 
 def test_keeps_a_turn_without_attachments_in_its_existing_shape() -> None:
+    """Stored as it always was; sent in the reference's form, with empty
+    additional content and attributes."""
     session = a_session()
     client, requests = recording()
 
     a_runtime(client).send(session, "Hi")
 
-    assert requests[0].messages[0] == {"type": "user", "content": "Hi"}
+    assert session.thread().messages()[0].message == {"type": "user", "content": "Hi"}
+    assert requests[0].messages[0] == {
+        "type": "user",
+        "content": "Hi",
+        "additional_content": [],
+        "additional_attributes": [],
+    }
 
 
 REFUSALS: list[tuple[str, object, str, str]] = [
