@@ -1,0 +1,649 @@
+"""Each tool call is sent under a wire id no earlier row of the request used.
+
+Read as OUTPUT only: the messages each model request carries, and the bodies
+prism-py's own provider maps build from them (Anthropic ``messages``, OpenAI
+Responses ``input``, Chat Completions ``messages``). No request carries a
+tool call id (or a Responses item id or call id) twice; every call is
+answered by the result written for ITS arguments; request k is sent again
+unchanged at the start of request k+1; the rows as stored keep the original
+ids and an approval stays bound to the stored call. Offline; every store is
+in memory.
+"""
+
+from __future__ import annotations
+
+import copy
+import itertools
+import json
+from typing import Any
+
+import pytest
+from test_g418_duplicate_item_ids import duplicate_ids
+
+from prism_harness import (
+    AgentRuntime,
+    HarnessError,
+    LlmRequest,
+    LlmResponse,
+    LlmToolCall,
+    MemorySessionStore,
+    ModeRegistry,
+    Participant,
+    PrismHarness,
+    Session,
+    ToolRegistry,
+    record_approval,
+)
+from prism_harness.thread_rows import placed_view, thread_view
+
+
+def request_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from prism_harness.thread_rows import request_view as view
+
+    return view(rows)
+
+
+def with_wire_ids(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from prism_harness.wire_ids import with_wire_ids as wire
+
+    return wire(rows)
+
+
+class _Durable(MemorySessionStore):
+    def durability(self) -> Any:
+        return "durable"
+
+
+class _Weather:
+    def __init__(self, ran: list[dict[str, Any]]) -> None:
+        self._ran = ran
+
+    @property
+    def name(self) -> str:
+        return "weather"
+
+    def handle(self, args: dict[str, Any]) -> Any:
+        self._ran.append(dict(args))
+        return f"weather in {args.get('city')}"
+
+
+class Rig:
+    def __init__(
+        self, steps: list[LlmResponse], gated: tuple[str, ...] = (), extra: tuple[Any, ...] = ()
+    ) -> None:
+        harness = PrismHarness(
+            drivers={"m": MemorySessionStore, "d": _Durable},
+            stores={"ephemeral": "m", "durable": "d"},
+        )
+        self.session: Session = harness.for_(Participant("User", 1)).session("wire")
+        self.session.using_mode("m").using_provider("anthropic")
+        self.ran: list[dict[str, Any]] = []
+        self.requests: list[LlmRequest] = []
+        queue = list(steps)
+        tools = ToolRegistry().register(_Weather(self.ran))
+        for tool in extra:
+            tools.register(tool)
+
+        def client(request: LlmRequest) -> LlmResponse:
+            self.requests.append(request)
+            if queue:
+                return queue.pop(0)
+            return LlmResponse(text="Done.", finish_reason="stop")
+
+        self.agent = AgentRuntime(
+            client=client,
+            modes=ModeRegistry(
+                {
+                    "default": "m",
+                    "modes": {
+                        "m": {
+                            "system_prompt": "W.",
+                            "tools": ["weather", *(tool.name for tool in extra)],
+                            "max_steps": 6,
+                            "requires_approval": list(gated),
+                        }
+                    },
+                }
+            ),
+            tools=tools,
+        )
+
+    def messages(self, at: int) -> list[dict[str, Any]]:
+        return json.loads(json.dumps(self.requests[at].messages))
+
+    def stored_call_ids(self) -> list[str]:
+        return [
+            call["id"]
+            for entry in self.session.thread().messages()
+            if entry.message.get("type") == "assistant"
+            for call in entry.message.get("tool_calls") or []
+            if isinstance(call, dict)
+        ]
+
+
+def step(*calls: LlmToolCall) -> LlmResponse:
+    return LlmResponse(text="", finish_reason="tool_calls", tool_calls=list(calls))
+
+
+def call(id: str, city: str, result_id: str | None = None) -> LlmToolCall:
+    return LlmToolCall(id, "weather", {"city": city}, result_id)
+
+
+def wire(messages: list[dict[str, Any]]) -> tuple[list[str], list[tuple[str, str, str]]]:
+    """Every id a request sends for a call, and for each result the call it
+    names with the arguments of both."""
+    ids: list[str] = []
+    args: dict[str, str] = {}
+    pairs: list[tuple[str, str, str]] = []
+    for row in messages:
+        if row["type"] == "assistant":
+            for sent in row.get("tool_calls") or []:
+                ids.append(sent["id"])
+                if isinstance(sent.get("result_id"), str) and sent["result_id"] != sent["id"]:
+                    ids.append(sent["result_id"])
+                args[sent["id"]] = json.dumps(sent["arguments"], sort_keys=True)
+        if row["type"] == "tool_result":
+            for result in row.get("tool_results") or []:
+                pairs.append(
+                    (
+                        result["tool_call_id"],
+                        args.get(result["tool_call_id"], "?"),
+                        json.dumps(result["args"], sort_keys=True),
+                    )
+                )
+    return ids, pairs
+
+
+def assert_clean(rig: Rig) -> None:
+    for at, request in enumerate(rig.requests):
+        ids, pairs = wire(rig.messages(at))
+        assert len(set(ids)) == len(ids), (at, ids)
+        for id_, sent, answered in pairs:
+            assert answered == sent, (at, id_)
+        for provider in ("anthropic", "openai", "mistral"):
+            assert duplicate_ids(request) == [], (at, provider)
+
+
+def assert_prefixes(rig: Rig) -> None:
+    for at in range(1, len(rig.requests)):
+        earlier = rig.messages(at - 1)
+        assert rig.messages(at)[: len(earlier)] == earlier, at
+
+
+# --- each same-id instance gets its own result, at the runtime's seam ------
+
+
+def test_two_calls_the_model_emits_in_one_step_with_one_id_each_get_their_own_result() -> None:
+    rig = Rig([step(call("c1", "Paris"), call("c1", "Rome"))])
+    rig.agent.send(rig.session, "Paris and Rome?")
+
+    assert rig.ran == [{"city": "Paris"}, {"city": "Rome"}]
+    ids, pairs = wire(rig.messages(1))
+    assert ids == ["c1", "c1_1"]
+    assert pairs == [
+        ("c1", '{"city": "Paris"}', '{"city": "Paris"}'),
+        ("c1_1", '{"city": "Rome"}', '{"city": "Rome"}'),
+    ]
+    results = [
+        (r["tool_call_id"], r["result"])
+        for m in rig.messages(1)
+        if m["type"] == "tool_result"
+        for r in m["tool_results"]
+    ]
+    assert results == [("c1", "weather in Paris"), ("c1_1", "weather in Rome")]
+    assert_clean(rig)
+    # Stored: both calls keep the id the model gave them.
+    assert rig.stored_call_ids() == ["c1", "c1"]
+
+
+def test_a_later_step_reusing_an_answered_id_is_sent_under_a_new_wire_id() -> None:
+    rig = Rig([step(call("c1", "Paris")), step(call("c1", "Rome"))])
+    rig.agent.send(rig.session, "Paris, then Rome?")
+
+    assert wire(rig.messages(-1))[0] == ["c1", "c1_1"]
+    assert_clean(rig)
+    assert_prefixes(rig)
+    assert rig.stored_call_ids() == ["c1", "c1"]
+
+
+def test_a_responses_call_reused_keeps_the_fc_prefix_and_renames_its_call_id() -> None:
+    rig = Rig([step(call("fc_1", "Paris", "call_1")), step(call("fc_1", "Rome", "call_1"))])
+    rig.session.using_provider("openai")
+    rig.agent.send(rig.session, "Paris, then Rome?")
+
+    last = rig.messages(-1)
+    assert wire(last)[0] == ["fc_1", "call_1", "fc_1_1", "call_1_1"]
+    results = [
+        (r["tool_call_id"], r["tool_call_result_id"])
+        for m in last
+        if m["type"] == "tool_result"
+        for r in m["tool_results"]
+    ]
+    assert results == [("fc_1", "call_1"), ("fc_1_1", "call_1_1")]
+    assert_clean(rig)
+
+
+def test_an_item_id_equal_to_its_call_id_stays_equal_when_renamed() -> None:
+    rig = Rig([step(call("c1", "Paris", "c1")), step(call("c1", "Rome", "c1"))])
+    rig.agent.send(rig.session, "Paris, then Rome?")
+
+    calls = [
+        (c["id"], c["result_id"])
+        for m in rig.messages(-1)
+        if m["type"] == "assistant"
+        for c in m.get("tool_calls") or []
+    ]
+    assert calls == [("c1", "c1"), ("c1_1", "c1_1")]
+
+
+@pytest.mark.parametrize("order", ["decided-first", "copied-first"])
+@pytest.mark.parametrize("shape", ["changed-args", "original-and-changed"])
+def test_a_host_changed_copy_of_the_parked_step_never_sends_an_id_twice(
+    order: str, shape: str
+) -> None:
+    """A host records a copy of the parked step with other arguments (alone,
+    or beside the original call): every request sends each call once, each
+    answered for its own arguments; the stored steps still name c1."""
+    rig = Rig([step(call("c1", "Paris"))], gated=("weather",))
+    first = rig.agent.send(rig.session, "go")
+    approval = first.pending_approvals[0].id
+
+    def decide() -> None:
+        try:
+            record_approval(rig.session, approval, True)
+        except HarnessError:
+            pass
+
+    if order == "decided-first":
+        decide()
+    parked = next(
+        entry.message
+        for entry in rig.session.thread().messages()
+        if entry.message.get("type") == "assistant" and entry.message.get("tool_calls")
+    )
+    copied = copy.deepcopy(parked)
+    original = copied["tool_calls"][0]
+    changed = {**original, "arguments": {"city": "Rome"}}
+    copied["tool_calls"] = [changed] if shape == "changed-args" else [original, changed]
+    rig.session.thread().record([copied])
+    if order == "copied-first":
+        decide()
+    for _ in range(3):
+        try:
+            rig.agent.send(rig.session, "")
+        except HarnessError:
+            pass
+    rig.agent.send(rig.session, "next")
+
+    assert len(rig.requests) > 1
+    assert_clean(rig)
+    assert set(rig.stored_call_ids()) == {"c1"}
+
+
+def test_the_request_view_names_an_approval_by_its_calls_wire_id_and_storage_keeps_the_original() -> (
+    None
+):
+    """thr-0079/thr-0080's shape at the seam: weather w1 runs, then book w1
+    needs approval. Stored, both calls and the approval name w1; the view
+    sent names the second call and its approval request w1_1; the decision
+    binds the stored call and it runs."""
+    ran: list[str] = []
+
+    class Book:
+        name = "book"
+
+        def handle(self, args: dict[str, Any]) -> Any:
+            ran.append("book")
+            return "booked"
+
+    rig = Rig(
+        [
+            step(LlmToolCall("w1", "weather", {"city": "Paris"})),
+            step(LlmToolCall("w1", "book", {"city": "Rome"})),
+        ],
+        gated=("book",),
+        extra=(Book(),),
+    )
+    paused = rig.agent.send(rig.session, "Weather in Paris, then book Rome?")
+    assert rig.stored_call_ids() == ["w1", "w1"]
+    stored_requests = [
+        request["tool_call_id"]
+        for entry in rig.session.thread().messages()
+        if entry.message.get("type") == "assistant"
+        for request in entry.message.get("tool_approval_requests") or []
+    ]
+    assert stored_requests == ["w1"]
+
+    view = request_view(list(rig.session.thread().rows()))
+    steps = [m for m in view if m["type"] == "assistant" and m["tool_calls"]]
+    assert [c["id"] for s in steps for c in s["tool_calls"]] == ["w1", "w1_1"]
+    assert [r["tool_call_id"] for r in steps[-1]["tool_approval_requests"]] == ["w1_1"]
+
+    record_approval(rig.session, paused.pending_approvals[0].id, True)
+    rig.agent.send(rig.session, "")
+    assert ran == ["book"]
+    assert_clean(rig)
+    assert rig.stored_call_ids() == ["w1", "w1"]
+
+
+def test_a_stored_step_whose_same_id_results_contradict_their_calls_is_refused_and_nothing_is_sent() -> (
+    None
+):
+    rig = Rig([])
+    rig.session.thread().record(
+        [
+            {"type": "user", "content": "Paris and Rome?"},
+            assistant([("c1", "weather", "Paris"), ("c1", "weather", "Rome")]),
+            results([("c1", "weather", "Rome"), ("c1", "weather", "Paris")]),
+        ]
+    )
+    with pytest.raises(HarnessError) as refused:
+        rig.agent.send(rig.session, "next")
+    assert refused.value.code == "duplicate_tool_call_id"
+    assert rig.requests == []
+
+
+# --- rows straight through the request view --------------------------------
+
+
+def assistant(calls: list[tuple[str, str, str]]) -> dict[str, Any]:
+    return {
+        "type": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": id_,
+                "name": name,
+                "arguments": {"city": city},
+                "result_id": None,
+                "reasoning_id": None,
+                "reasoning_summary": None,
+            }
+            for id_, name, city in calls
+        ],
+        "additional_content": {},
+        "tool_approval_requests": [],
+    }
+
+
+def results(entries: list[tuple[str, str | None, str]]) -> dict[str, Any]:
+    return {
+        "type": "tool_result",
+        "tool_results": [
+            {
+                "tool_call_id": id_,
+                **({} if name is None else {"tool_name": name}),
+                "args": {"city": city},
+                "result": f"{name}-{city}",
+                "tool_call_result_id": None,
+                "artifacts": [],
+            }
+            for id_, name, city in entries
+        ],
+        "tool_approval_responses": [],
+    }
+
+
+def sent_calls(view: list[dict[str, Any]]) -> list[str]:
+    return [c["id"] for m in view if m["type"] == "assistant" for c in m.get("tool_calls") or []]
+
+
+def sent_results(view: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    return [
+        (r["tool_call_id"], r["result"])
+        for m in view
+        if m["type"] == "tool_result"
+        for r in m["tool_results"]
+    ]
+
+
+def test_an_original_lookalike_id_moves_the_remap_past_it() -> None:
+    """An original c1_1 beside two c1: the second c1 skips c1_1 (taken) and
+    is sent as c1_2."""
+    rows = [
+        {"type": "user", "content": "Go."},
+        assistant([("c1", "weather", "A"), ("c1_1", "weather", "B"), ("c1", "weather", "C")]),
+        results([("c1", "weather", "A"), ("c1_1", "weather", "B"), ("c1", "weather", "C")]),
+    ]
+    view = request_view(rows)
+    assert sent_calls(view) == ["c1", "c1_1", "c1_2"]
+    assert sent_results(view) == [
+        ("c1", "weather-A"),
+        ("c1_1", "weather-B"),
+        ("c1_2", "weather-C"),
+    ]
+
+
+def test_an_id_at_the_64_character_cap_takes_the_hash_form_when_repeated() -> None:
+    long = "a" * 64
+    view = request_view(
+        [
+            {"type": "user", "content": "Go."},
+            assistant([(long, "weather", "A"), (long, "weather", "B")]),
+            results([(long, "weather", "A"), (long, "weather", "B")]),
+        ]
+    )
+    first, second = sent_calls(view)
+    assert first == long
+    assert second != long and len(second) <= 64
+    assert set(second) <= set("abcdefghijklmnopqrstuvwxyz0123456789_-ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    assert sent_results(view) == [(long, "weather-A"), (second, "weather-B")]
+
+
+def test_an_id_outside_the_wire_alphabet_takes_the_hash_form_when_repeated() -> None:
+    view = request_view(
+        [
+            {"type": "user", "content": "Go."},
+            assistant([("call.x", "weather", "A"), ("call.x", "weather", "B")]),
+            results([("call.x", "weather", "A"), ("call.x", "weather", "B")]),
+        ]
+    )
+    first, second = sent_calls(view)
+    assert first == "call.x"
+    assert second.startswith("callx_") and len(second) == len("callx_") + 16
+    assert sent_results(view) == [("call.x", "weather-A"), (second, "weather-B")]
+
+
+def test_two_long_ids_sharing_a_prefix_are_sent_under_four_distinct_ids() -> None:
+    one, two = "y" * 47 + "_tail_one_xxxxxxx", "y" * 47 + "_tail_two_xxxxxxx"
+    view = request_view(
+        [
+            {"type": "user", "content": "Go."},
+            assistant([(one, "weather", "A"), (one, "weather", "B")]),
+            results([(one, "weather", "A"), (one, "weather", "B")]),
+            assistant([(two, "weather", "C"), (two, "weather", "D")]),
+            results([(two, "weather", "C"), (two, "weather", "D")]),
+        ]
+    )
+    ids = sent_calls(view)
+    assert len(set(ids)) == 4 and all(len(i) <= 64 for i in ids)
+
+
+def test_an_empty_id_is_sent_once_and_its_repeat_is_renamed() -> None:
+    view = request_view(
+        [
+            {"type": "user", "content": "Go."},
+            assistant([("", "weather", "A"), ("", "weather", "B")]),
+            results([("", "weather", "A"), ("", "weather", "B")]),
+        ]
+    )
+    first, second = sent_calls(view)
+    assert first == "" and second not in ("", None)
+    assert sent_results(view) == [("", "weather-A"), (second, "weather-B")]
+
+
+def test_request_k_is_sent_again_unchanged_at_the_start_of_request_k_plus_one() -> None:
+    rows: list[dict[str, Any]] = [{"type": "user", "content": "Go."}]
+    views = []
+    for city in ("A", "B", "C"):
+        rows += [assistant([("c1", "weather", city)]), results([("c1", "weather", city)])]
+        views.append(request_view(rows))
+    for earlier, later in itertools.pairwise(views):
+        assert later[: len(earlier)] == earlier
+    assert sent_calls(views[-1]) == ["c1", "c1_1", "c1_2"]
+
+
+def test_the_rows_given_are_never_changed() -> None:
+    rows = [
+        {"type": "user", "content": "Go."},
+        assistant([("c1", "weather", "A"), ("c1", "weather", "B")]),
+        results([("c1", "weather", "A"), ("c1", "weather", "B")]),
+    ]
+    before = copy.deepcopy(rows)
+    request_view(rows)
+    assert rows == before
+
+
+def test_a_result_for_an_earlier_steps_call_after_the_next_steps_calls_is_refused() -> None:
+    with pytest.raises(HarnessError) as refused:
+        with_wire_ids(
+            [
+                assistant([("c1", "weather", "A")]),
+                results([("c1", "weather", "A")]),
+                assistant([("c2", "weather", "B")]),
+                results([("c2", "weather", "B"), ("c1", "weather", "A")]),
+            ]
+        )
+    assert refused.value.code == "duplicate_tool_call_id"
+
+
+def test_more_same_id_results_than_calls_is_refused() -> None:
+    with pytest.raises(HarnessError) as refused:
+        with_wire_ids(
+            [
+                assistant([("c1", "weather", "A"), ("c1", "weather", "B")]),
+                results([("c1", "weather", "A"), ("c1", "weather", "B"), ("c1", "weather", "B")]),
+            ]
+        )
+    assert refused.value.code == "duplicate_tool_call_id"
+
+
+def test_fewer_same_id_results_than_calls_is_refused_and_none_at_all_is_sent() -> None:
+    with pytest.raises(HarnessError):
+        with_wire_ids(
+            [
+                assistant([("c1", "weather", "A"), ("c1", "weather", "B")]),
+                results([("c1", "weather", "A")]),
+            ]
+        )
+    sent = with_wire_ids([assistant([("c1", "weather", "A"), ("c1", "weather", "B")])])
+    assert sent_calls(sent) == ["c1", "c1_1"]
+
+
+def test_same_id_results_with_absent_or_empty_arguments_make_no_claim() -> None:
+    bare = results([("c1", "weather", "A"), ("c1", "weather", "B")])
+    del bare["tool_results"][0]["args"]
+    bare["tool_results"][1]["args"] = {}
+    sent = with_wire_ids([assistant([("c1", "weather", "A"), ("c1", "weather", "B")]), bare])
+    assert [r["tool_call_id"] for r in sent[1]["tool_results"]] == ["c1", "c1_1"]
+
+
+def test_distinct_ids_pair_by_id_in_any_order() -> None:
+    sent = with_wire_ids(
+        [
+            assistant([("a", "weather", "A"), ("b", "weather", "B")]),
+            results([("b", "weather", "B"), ("a", "weather", "A")]),
+        ]
+    )
+    assert [r["tool_call_id"] for r in sent[1]["tool_results"]] == ["b", "a"]
+
+
+# --- reorder rule v2 ---------------------------------------------------------
+
+
+def test_g392_shrunk_case_is_sent_each_result_to_its_own_call() -> None:
+    """b/free, b/echo (gated, denied), b/free; results stored free, free,
+    echo: the frees fill the two free calls in row order and echo its call."""
+    rows = [
+        {"type": "user", "content": "Go."},
+        assistant([("b", "free", "1"), ("b", "echo", "2"), ("b", "free", "3")]),
+        results([("b", "free", "1"), ("b", "free", "3"), ("b", "echo", "2")]),
+    ]
+    view = request_view(rows)
+    assert sent_calls(view) == ["b", "b_1", "b_2"]
+    assert sent_results(view) == [("b", "free-1"), ("b_1", "echo-2"), ("b_2", "free-3")]
+    assert placed_view(rows)[-1]["tool_results"][1]["tool_name"] == "echo"
+
+
+def test_the_g392_shrunk_case_at_the_seam_is_sent_and_each_result_answers_its_own_call() -> None:
+    rig = Rig([])
+    rig.session.thread().record(
+        [
+            {"type": "user", "content": "Go."},
+            assistant([("b", "free", "1"), ("b", "echo", "2"), ("b", "free", "3")]),
+            results([("b", "free", "1"), ("b", "free", "3"), ("b", "echo", "2")]),
+        ]
+    )
+    rig.agent.send(rig.session, "next")
+    assert len(rig.requests) == 1
+    assert sent_results(rig.messages(0)) == [
+        ("b", "free-1"),
+        ("b_1", "echo-2"),
+        ("b_2", "free-3"),
+    ]
+    assert_clean(rig)
+
+
+def test_two_same_id_calls_with_different_tools_stored_in_the_other_order_are_put_in_call_order() -> (
+    None
+):
+    rows = [
+        {"type": "user", "content": "Go."},
+        assistant([("dup", "echo", "1"), ("dup", "free", "2")]),
+        results([("dup", "free", "2"), ("dup", "echo", "1")]),
+    ]
+    view = request_view(rows)
+    assert sent_results(view) == [("dup", "echo-1"), ("dup_1", "free-2")]
+
+
+def test_same_id_calls_sharing_a_tool_name_keep_row_order_and_a_contradiction_is_refused() -> None:
+    """thr-0049's rule: the name cannot decide, row order is kept, and a
+    result whose arguments contradict its in-order call is refused."""
+    rows = [
+        {"type": "user", "content": "Go."},
+        assistant([("x", "echo", "1"), ("x", "echo", "2")]),
+        results([("x", "echo", "2"), ("x", "echo", "1")]),
+    ]
+    with pytest.raises(HarnessError) as refused:
+        request_view(rows)
+    assert refused.value.code == "duplicate_tool_call_id"
+
+
+def test_a_result_with_no_name_under_a_repeated_id_keeps_row_order_and_contradiction_refuses() -> (
+    None
+):
+    rows = [
+        {"type": "user", "content": "Go."},
+        assistant([("dup", "echo", "1"), ("dup", "free", "2")]),
+        results([("dup", None, "2"), ("dup", "echo", "1")]),
+    ]
+    with pytest.raises(HarnessError) as refused:
+        request_view(rows)
+    assert refused.value.code == "duplicate_tool_call_id"
+
+
+def test_a_step_whose_call_ids_are_all_distinct_is_never_reordered() -> None:
+    rows = [
+        {"type": "user", "content": "Go."},
+        assistant([("a", "echo", "1"), ("b", "free", "2")]),
+        results([("b", "free", "2"), ("a", "echo", "1")]),
+    ]
+    assert sent_results(request_view(rows)) == [("b", "free-2"), ("a", "echo-1")]
+
+
+def test_a_later_steps_results_are_never_moved_into_an_earlier_step() -> None:
+    rows = [
+        {"type": "user", "content": "Go."},
+        assistant([("dup", "echo", "1"), ("dup", "free", "2")]),
+        results([("dup", "echo", "1"), ("dup", "free", "2")]),
+        assistant([("dup", "free", "3"), ("dup", "echo", "4")]),
+        results([("dup", "echo", "4"), ("dup", "free", "3")]),
+    ]
+    assert sent_results(request_view(rows)) == [
+        ("dup", "echo-1"),
+        ("dup_1", "free-2"),
+        ("dup_2", "free-3"),
+        ("dup_3", "echo-4"),
+    ]
+    # The fold readers see is not the request: it keeps the stored ids.
+    assert [c["id"] for m in thread_view(rows) for c in m.get("tool_calls") or []] == ["dup"] * 4

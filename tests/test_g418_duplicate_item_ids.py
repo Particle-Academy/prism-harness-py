@@ -111,6 +111,22 @@ def duplicate_ids(request: LlmRequest) -> list[str]:
     return found
 
 
+def answered_by_own_arguments(request: LlmRequest) -> bool:
+    """Every result in the request names, by its wire id, the call it was
+    written for: the call sent under that id carries the result's arguments."""
+    args: dict[str, Any] = {}
+    for m in request.messages:
+        if m["type"] == "assistant":
+            for c in m.get("tool_calls") or []:
+                args[c["id"]] = c["arguments"]
+    return all(
+        args.get(e["tool_call_id"]) == e["args"]
+        for m in request.messages
+        if m["type"] == "tool_result"
+        for e in m["tool_results"]
+    )
+
+
 def parked(provider: str) -> tuple[Session, Any, list[LlmRequest], dict[str, int]]:
     session = a_session("guarded")
     session.using_provider(provider)
@@ -250,9 +266,12 @@ def test_a_later_host_copy_of_a_host_call_still_open_is_no_call_and_its_other_ca
     assert misplaced(list(request.messages)) == []
     steps = [m for m in request.messages if m["type"] == "assistant" and m["tool_calls"]]
     assert [c["arguments"] for c in steps[-1]["tool_calls"]] == [{"value": "b"}]
-    # (h1 is still sent twice: the first host step's call, replaced, and the
-    # kept call reusing its id with other arguments. That is READY's stated
-    # "not covered" shape, a provider id reused for a different call.)
+    # The first host step's call (replaced) and the kept call reusing its id
+    # with other arguments: each is sent under its own wire id, with its own
+    # result, and no body carries an id twice.
+    assert [c["id"] for s in steps[-2:] for c in s["tool_calls"]] == ["h1", "h1_1"]
+    assert duplicate_ids(request) == []
+    assert answered_by_own_arguments(request)
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
@@ -281,20 +300,23 @@ def test_a_host_repeat_of_an_answered_call_under_its_id_is_a_copy_and_its_other_
     steps = [m for m in request.messages if m["type"] == "assistant" and m["tool_calls"]]
     assert [c["arguments"] for c in steps[-1]["tool_calls"]] == [{"value": "b"}]
     answers = [
-        e["result"]
+        (e["tool_call_id"], e["result"])
         for m in request.messages
         if m["type"] == "tool_result"
         for e in m["tool_results"]
-        if e["tool_call_id"] == "h1"
+        if e["tool_call_id"].startswith("h1")
     ]
-    assert answers == ["r:{}", 'r:{"value": "b"}']
+    # The kept call reuses the answered call's id: it is sent as h1_1.
+    assert answers == [("h1", "r:{}"), ("h1_1", 'r:{"value": "b"}')]
+    assert duplicate_ids(request) == []
+    assert answered_by_own_arguments(request)
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
 def test_a_host_row_reusing_an_id_with_other_arguments_keeps_both_calls(provider: str) -> None:
     """One host row, h1 shout {} and h1 shout {value: b}, no earlier copy:
-    both are calls (G-392), each answered once in its own run. (The id is
-    then sent twice: not covered, stated, fail-closed.)"""
+    both are calls (G-392), each answered once in its own run, each under
+    its own wire id."""
     session, runtime, requests, _ = parked(provider)
     host_turn(
         session,
@@ -307,6 +329,10 @@ def test_a_host_row_reusing_an_id_with_other_arguments_keeps_both_calls(provider
     assert misplaced(list(request.messages)) == []
     steps = [m for m in request.messages if m["type"] == "assistant" and m["tool_calls"]]
     assert [c["arguments"] for c in steps[-1]["tool_calls"]] == [{}, {"value": "b"}]
+    # Both calls are sent, each under its own wire id with its own result.
+    assert [c["id"] for c in steps[-1]["tool_calls"]] == ["h1", "h1_1"]
+    assert duplicate_ids(request) == []
+    assert answered_by_own_arguments(request)
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)

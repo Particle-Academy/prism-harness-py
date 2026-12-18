@@ -15,7 +15,17 @@ from typing import Any
 import pytest
 
 from prism_harness import (
+    AgentRuntime,
+    HarnessError,
+    LlmRequest,
+    LlmResponse,
+    LlmToolCall,
+    MemorySessionStore,
+    ModeRegistry,
+    Participant,
+    PrismHarness,
     ToolCallInput,
+    ToolRegistry,
     assistant_row,
     ended_by_start_row,
     thread_view,
@@ -37,6 +47,13 @@ from prism_harness.thread_rows import (
     step_calls,
 )
 from prism_harness.tool_arguments import usable_arguments
+
+
+def with_wire_ids(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from prism_harness.wire_ids import with_wire_ids as wire
+
+    return wire(rows)
+
 
 CORPUS: dict[str, Any] = json.loads(
     (Path(__file__).parent / "fixtures" / "harness-thread-rows.json").read_text(encoding="utf-8")
@@ -85,8 +102,10 @@ def rows_for(case: dict[str, Any]) -> list[Any]:
         # 0.5.1 (G-387 round 15): the rows AS STORED, ``harness: true`` on a
         # row the harness wrote, positions 1-based by index; what a provider
         # is sent (the harness's own placement, then the fold), as a READER
-        # takes it: a tail step's open calls are left open (round 18).
-        return placed_rows(case["place"])
+        # takes it: a tail step's open calls are left open (round 18). 0.10.0:
+        # as a request SENDS them, every call under a wire id no earlier row
+        # of the request used (the reference's requestView).
+        return with_wire_ids(placed_rows(case["place"]))
 
     spec = case["input"]
 
@@ -220,26 +239,116 @@ def rows_for(case: dict[str, Any]) -> list[Any]:
     ]
 
 
+class _Durable(MemorySessionStore):
+    def durability(self) -> Any:
+        return "durable"
+
+
+class _CityTool:
+    def __init__(self, name: str, results: dict[str, str]) -> None:
+        self._name = name
+        self._results = results
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def handle(self, args: dict[str, Any]) -> Any:
+        return self._results.get(str(args.get("city")), "")
+
+
+def in_run(spec: dict[str, Any]) -> Any:
+    """An IN-RUN case (0.10.0), run through the public runtime: a model that
+    takes ``model_steps`` (each a step of tool calls, then a stop), each
+    call's result ``tool_results[city]``. Its output is the messages of the
+    1-based model request ``request``, or, for ``observe: stored_ids``, the
+    stored call ids and approval request call ids."""
+    harness = PrismHarness(
+        drivers={"m": MemorySessionStore, "d": _Durable},
+        stores={"ephemeral": "m", "durable": "d"},
+    )
+    session = harness.for_(Participant("User", 1)).session("in-run")
+    names = list(
+        dict.fromkeys(call["name"] for step in spec["model_steps"] for call in step["tool_calls"])
+    )
+    tools = ToolRegistry()
+    for name in names:
+        tools.register(_CityTool(name, spec["tool_results"]))
+    steps = list(spec["model_steps"])
+    requests: list[list[dict[str, Any]]] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(json.loads(json.dumps(request.messages)))
+        if not steps:
+            return LlmResponse(text="Done.", finish_reason="stop")
+        step = steps.pop(0)
+        return LlmResponse(
+            text="",
+            finish_reason="tool_calls",
+            tool_calls=[
+                LlmToolCall(call["id"], call["name"], call["arguments"], call.get("result_id"))
+                for call in step["tool_calls"]
+            ],
+        )
+
+    runtime = AgentRuntime(
+        client=client,
+        modes=ModeRegistry(
+            {
+                "default": "m",
+                "modes": {
+                    "m": {
+                        "system_prompt": "Corpus.",
+                        "tools": names,
+                        "max_steps": len(steps) + 2,
+                        "requires_approval": spec.get("approval_required", []),
+                    }
+                },
+            }
+        ),
+        tools=tools,
+    )
+    session.using_mode("m")
+    runtime.send(session, spec["prompt"])
+    if spec.get("observe") == "stored_ids":
+        stored = [
+            entry.message
+            for entry in session.thread().messages()
+            if entry.message.get("type") == "assistant"
+        ]
+        return {
+            "call_ids": [call["id"] for row in stored for call in row.get("tool_calls") or []],
+            "approval_tool_call_ids": [
+                request["tool_call_id"]
+                for row in stored
+                for request in row.get("tool_approval_requests") or []
+            ],
+        }
+    return requests[spec.get("request", 1) - 1]
+
+
 #: The rows the corpus holds no recording of this port for (its value is
 #: null). Each is held to the REFERENCE's recording instead.
 UNRECORDED = frozenset(case["id"] for case in CORPUS["cases"] if case["rows"].get("py") is None)
 
-#: Of those, the rows that need the wire ids a request sends its tool calls
-#: under, which this branch does not build. They are expected to fail until it
-#: is built (strict: one that starts passing fails, so the list stays honest).
-#: The one unrecorded row left out, thr-0076, already matches the reference: it
-#: is the request before a repeated id, and its replay has nothing to rename.
-NOT_BUILT = UNRECORDED - {"thr-0076"}
+#: Rows whose vendored reference recording predates a coordinator ruling this
+#: port builds to. Strict: one that starts matching fails, so the list stays
+#: honest. Each waits for the reference to be recorded again.
+AGAINST_A_RULING: dict[str, str] = {
+    "thr-0049": (
+        "the reference recording sends the first call r9, a result whose arguments contradict "
+        "the call it pairs with in order; under the pairing ruling (same-id results pair in "
+        "order, a contradiction is refused) this port refuses the request with "
+        "duplicate_tool_call_id, as the TypeScript port's recording does"
+    ),
+}
 
 
 def _case(case: dict[str, Any]) -> Any:
-    if case["id"] in NOT_BUILT:
+    reason = AGAINST_A_RULING.get(case["id"])
+    if reason is not None:
         return pytest.param(
-            case,
-            id=case["id"],
-            marks=pytest.mark.xfail(
-                strict=True, reason="wire ids in the request view are not built on this branch"
-            ),
+            case, id=case["id"], marks=pytest.mark.xfail(strict=True, reason=reason)
         )
     return pytest.param(case, id=case["id"])
 
@@ -247,15 +356,31 @@ def _case(case: dict[str, Any]) -> Any:
 def test_is_the_whole_suite_not_a_subset_someone_trimmed_to_green() -> None:
     assert len(CORPUS["cases"]) == 80
     assert len(UNRECORDED) == 18
-    assert len(NOT_BUILT) == 17
+    assert set(AGAINST_A_RULING) <= UNRECORDED
+
+
+def output_for(case: dict[str, Any]) -> Any:
+    """What this port produces for a case. A refused value is recorded as
+    ``{"refused": "<code>"}`` (the harness's own code, never its message); a
+    stored row value is always a list, so the two cannot be confused."""
+    try:
+        return in_run(case["in_run"]) if "in_run" in case else rows_for(case)
+    except HarnessError as error:
+        return {"refused": error.code}
 
 
 @pytest.mark.parametrize("case", [_case(case) for case in CORPUS["cases"]])
 def test_stores_and_replays_the_rows_the_corpus_records_for_this_port(case: dict[str, Any]) -> None:
-    produced = json.dumps(rows_for(case), ensure_ascii=False, separators=(",", ":"))
+    produced = json.dumps(output_for(case), ensure_ascii=False, separators=(",", ":"))
 
     expected = case["rows"]["php"] if case["id"] in UNRECORDED else case["rows"]["py"]
     assert produced == expected
+
+
+def test_the_contradicting_row_is_refused_with_the_pairing_code() -> None:
+    """thr-0049, by the ruling it is held to: refused, not sent."""
+    case = next(case for case in CORPUS["cases"] if case["id"] == "thr-0049")
+    assert output_for(case) == {"refused": "duplicate_tool_call_id"}
 
 
 def test_agrees_with_the_reference_and_the_typescript_port_on_every_recorded_row() -> None:
