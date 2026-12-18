@@ -4,7 +4,7 @@
 
 ### Added
 
-- Sequential provider fallback (G-391.6 B): a mode's `fallback` list,
+- Sequential provider fallback: a mode's `fallback` list,
   `step_retries`, `fallback_backoff_ms`, `pricing` and `provider_urls` config,
   `ProviderUnavailable`, `LimitWindows`, `RunContext.with_fallback()`, and the
   `run.fell_back` / `run.fallback_skipped` events. Only availability failures
@@ -12,7 +12,7 @@
   start (`budget_unpriced`); a binding is never sent another binding's own
   content, with or without a chain, while every call keeps its `call_id`
   pairing; the wait between attempts is at most 5000 ms.
-- Tools that outlast their turn (G-391.6 A): `pending_tool()`,
+- Tools that outlast their turn: `pending_tool()`,
   `AgentRuntime.complete_tool()`, `expire_pending_tools()`,
   `pending_tools()`, the `awaiting_tool` run status
   and refusal, the `run.awaiting_tool` event, `run.cancel_requested` /
@@ -57,7 +57,7 @@
   before `run.cancelled`, `run.held_tools_cancelled` and a resumed turn's own
   events, the same place as in the other language ports.
 
-- A durable, cross-process cancel (G-285): `session.cancel(run_id)` and
+- A durable, cross-process cancel: `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
   `not-running`, `no-turn`, `unsupported`, `refused`). The flag is written to
   the session's durable store and read before every model step and
