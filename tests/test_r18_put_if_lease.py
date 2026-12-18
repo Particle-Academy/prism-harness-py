@@ -19,7 +19,7 @@ import warnings
 from typing import Any
 
 import pytest
-from test_r18_g472 import _sessions
+from test_run_lease_and_unsupplied_tools import _sessions
 
 from prism_harness import FileSessionStore, HarnessError, Session
 from prism_harness.thread import _record_in_run
