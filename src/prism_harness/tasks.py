@@ -76,7 +76,7 @@ class TaskState(str, Enum):
     worker dying is not the task failing, and conflating them burns a retry that
     never ran.
 
-    :attr:`HELD` (G-391.6): a claimed task whose turn is waiting on a tool
+    :attr:`HELD`: a claimed task whose turn is waiting on a tool
     that outlasts it. Never claimed, never lease-expired, never released or
     extended by a worker: it returns to :attr:`CLAIMED` (same worker) when
     the tool call settles, or once its ``held_until`` passes.
@@ -252,7 +252,7 @@ class StoredTask:
     #: formatting is exactly where three languages produce three strings from
     #: one instant.
     claimed_until: int | None = None
-    #: Set only while :attr:`TaskState.HELD` (G-391.6): the run waiting on a
+    #: Set only while :attr:`TaskState.HELD`: the run waiting on a
     #: tool that outlasts its turn, that call's id, and the unix second after
     #: which the task reads as claimed again.
     held_run: str | None = None
@@ -331,7 +331,7 @@ class AgentTaskMixin:
     def state(self) -> TaskState:
         state = TaskState(self.agent_task_state())
         if state is TaskState.HELD:
-            # Held is the harness's own source's state (G-391.6): a host
+            # Held is the harness's own source's state: a host
             # record has nowhere to keep whose run holds it, so it refuses it.
             raise HarnessError.unmappable_content(
                 f"the task [{self.agent_task_id()}] reports the state [held], which only "
@@ -369,7 +369,7 @@ def task_record(
         "state": TaskState(task.state).value,
     }
     if held is not None:
-        # A held task's fields (G-391.6), absent unless it is held.
+        # A held task's fields, absent unless it is held.
         for key in ("held_call", "held_run", "held_until"):
             record[key] = held.get(key)
     return dict(sorted(record.items()))
@@ -750,7 +750,7 @@ class StoreTaskSource:
         self, run_id: str, call_id: str | None, until: int, workers: Iterable[str] = ()
     ) -> list[str]:
         """Hold the tasks this list has CLAIMED with a live lease by one of
-        ``workers`` (G-391.6, F11: only claims the run can answer for): the
+        ``workers`` (F11: only claims the run can answer for): the
         run ``run_id`` is waiting on tool call ``call_id``, until unix second
         ``until``. Internal: the runtime calls it when a turn goes pending,
         naming the workers its own complete_task tools act as. The ids it
@@ -782,7 +782,7 @@ class StoreTaskSource:
 
     def release_held(self, run_id: str) -> list[str]:
         """Return the tasks run ``run_id`` held to :attr:`TaskState.CLAIMED`,
-        by the same worker, for one lease from now (G-391.6). Internal: the
+        by the same worker, for one lease from now. Internal: the
         runtime calls it when the held tool calls settle. The ids it moved."""
 
         def release() -> list[str]:
@@ -906,7 +906,7 @@ class TaskCompletionTool:
     @property
     def worker(self) -> str:
         """The worker identity this tool releases tasks as. A run that offers
-        it answers for that worker's claims (G-391.6 F11)."""
+        it answers for that worker's claims."""
         return self._worker
 
     def handle(self, args: dict[str, Any]) -> Any:
@@ -992,7 +992,7 @@ def _unhold(record: dict[str, Any], claimed_until: int) -> None:
 def _expire(records: Iterable[dict[str, Any]], now: float, lease: float | None = None) -> bool:
     """Return every lapsed claim to ``todo``. Reports whether anything moved.
 
-    A HELD task (G-391.6) is never lease-expired: past its ``held_until``
+    A HELD task is never lease-expired: past its ``held_until``
     it reads as claimed by the same worker until ``held_until + lease``,
     and that claim then lapses like any other.
 
@@ -1051,7 +1051,7 @@ def _to_task(record: dict[str, Any]) -> StoredTask:
         or not isinstance(claimed_by, str)
     ):
         # A held task that does not say whose run holds it, for which call,
-        # until when and for which worker is not one to guess at (G-391.6).
+        # until when and for which worker is not one to guess at.
         raise HarnessError.unmappable_content(
             f"the stored task [{record.get('id')}] is held without a complete hold"
         )

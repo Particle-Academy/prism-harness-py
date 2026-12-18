@@ -1,4 +1,4 @@
-"""G-391.6 B: sequential provider fallback.
+"""Sequential provider fallback.
 
 Every row enters where a host enters (``runtime.send`` / ``send_structured``)
 and is checked at the client seam, where a provider would see it: a scripted
@@ -255,7 +255,7 @@ def test_classifies_only_availability_failures() -> None:
     assert classify(Refused("no")) is None
     assert classify(_wrapped(ProviderUnavailable(status=503), Refused("no"))) is None
     assert classify(_wrapped(RuntimeError("w"), Refused("no"))) is None
-    # The harness's own refusals: cancel, budget, deadline (G-430 composes).
+    # The harness's own refusals: cancel, budget, deadline (composed by the deadline work).
     assert classify(HarnessError("run_not_permitted", "cancelled")) is None
     assert classify(HarnessError("budget_unpriced", "x")) is None
     assert classify(HarnessError("step_deadline_exceeded", "x")) is None
@@ -268,7 +268,7 @@ def test_classifies_only_availability_failures() -> None:
     assert classify(ProviderUnavailable("Read timed out", kind="connection")) is None
     assert classify(_wrapped(RuntimeError("step"), ConnectionError("timed out"))) is None
     assert classify(RuntimeError("plain")) is None
-    # "stalled" is reserved for G-391.5: nothing produces it yet.
+    # "stalled" is reserved for liveness: nothing produces it yet.
     with pytest.raises(ValueError):
         ProviderUnavailable(kind="stalled")
 
@@ -718,7 +718,7 @@ def test_a_child_run_does_not_inherit_the_narrowing() -> None:
     assert child.fallback is None
 
 
-# -- independent review of G-391.6 (F4, F6, F7, F10) --------------------------------
+# -- independent review of sequential provider fallback (F4, F6, F7, F10) --------------------------------
 
 
 class Boom:
@@ -955,11 +955,11 @@ def test_r8_the_backoff_is_capped_at_five_seconds() -> None:
     assert waits == [5000]
 
 
-@pytest.mark.xfail(strict=True, reason="awaits G-470")
+@pytest.mark.xfail(strict=True, reason="awaits descriptor-only request tools")
 def test_f5_nothing_callable_is_reachable_from_request_tools() -> None:
-    """The contract G-470 makes true: request.tools carries descriptors
+    """The contract descriptor-only request tools make true: request.tools carries descriptors
     only, so no client can dispatch a tool inside an attempt (F5 by
-    construction). Strict: it fails loudly once G-470 lands, so the mark is
+    construction). Strict: it fails loudly once that lands, so the mark is
     removed then."""
     wire = Wire().reply("claude-a", text("ok"))
 
