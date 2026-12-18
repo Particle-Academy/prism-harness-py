@@ -22,7 +22,14 @@ BREAKING CHANGE: LlmRequest.tools carries read-only tool descriptors (name, desc
   `provider`, `model` and `max_output_tokens`, are plain `str` and `int`
   copies: a subclass a tool or host passes reaches the client as its plain
   value only, with none of its attributes or overrides, and a tool is
-  described under the name it is registered by.
+  described under the name it is registered by. A `system_prompt`,
+  `provider` or `model` that is not a `str` is refused before the client is
+  called.
+- `request.messages` is plain JSON data, copied from the thread's rows for
+  every request: a row a session store returns holding anything JSON cannot
+  hold is refused with `inconsistent_host_value` before the client is called,
+  and a `dict` or `list` subclass in a row reaches the client as its plain
+  type.
 - `request.provider_options` and `request.schema` are fresh JSON copies for
   every request, shared with no caller: a mode's `provider_options` is copied
   when the mode is built, and a structured turn's schema when

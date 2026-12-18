@@ -1712,7 +1712,7 @@ class AgentRuntime:
                 system_prompt=_base_str(
                     mode.system_prompt if system_prompt is None else system_prompt
                 ),
-                messages=placed_view(rows),
+                messages=_plain_rows(placed_view(rows)),
                 tools=tool_descriptors(offered),
                 provider=_base_str(provider),
                 model=_base_str(model),
@@ -2898,10 +2898,25 @@ def _result_text(result: Any) -> str:
     return stored if isinstance(stored, str) else json.dumps(stored)
 
 
-def _base_str(value: Any) -> Any:
+def _base_str(value: Any) -> str:
     """A ``str`` (or subclass) as a plain ``str``, read with ``str``'s own
-    method; any other value as it is."""
-    return str.__str__(value) if isinstance(value, str) else value
+    method. Any other value is refused with ``TypeError``: nothing but text
+    reaches a model client in a text field."""
+    if not isinstance(value, str):
+        raise TypeError("a request's text field must be a str")
+    return str.__str__(value)
+
+
+def _plain_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The rows a request sends as plain JSON data (:func:`stored_form`): a
+    host's store may return rows holding its own objects, and none of them
+    reaches a model client. Rows JSON cannot hold are refused with
+    ``inconsistent_host_value``."""
+    try:
+        plain = stored_form(rows)
+    except (TypeError, ValueError, RecursionError):
+        raise HarnessError.inconsistent_host_value("thread row") from None
+    return plain if isinstance(plain, list) else []
 
 
 class _ResultRefused(Exception):

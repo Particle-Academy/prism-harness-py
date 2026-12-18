@@ -636,7 +636,8 @@ def test_the_walk_reports_a_container_subclass_and_a_host_object() -> None:
 def test_a_provider_or_model_that_is_not_text_never_reaches_the_client(field: str) -> None:
     from prism_harness.runtime import _base_str
 
-    assert _base_str(None) is None
+    with pytest.raises(TypeError):
+        _base_str(None)
     assert type(_base_str(_OtherName("x"))) is str
     with pytest.raises(TypeError):
         _base_str(_HostThing(field))
