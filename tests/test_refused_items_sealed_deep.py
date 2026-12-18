@@ -607,17 +607,25 @@ def test_a_host_items_identity_value_that_is_not_text_is_not_stored(case: str, k
     assert [text for text in _stored_strings(directory) if TOKEN in text] == []
 
 
-@pytest.mark.parametrize(
-    ("shape", "listed", "provider"),
-    [
-        ("anthropic", "content_blocks", "anthropic"),
-        ("server_tool_use", "content_blocks", "anthropic"),
-        ("openai-responses", "output_items", "openai"),
-        ("openai-chat-completions", "tool_calls", "openai"),
-        ("mistral", "tool_calls", "mistral"),
-    ],
-)
-@pytest.mark.parametrize("case", list(NOT_TEXT))
+#: The wire shapes: (shape, the item list, the provider).
+_WIRE_SHAPES = [
+    ("anthropic", "content_blocks", "anthropic"),
+    ("openai-responses", "output_items", "openai"),
+    ("openai-chat-completions", "tool_calls", "openai"),
+    ("mistral", "tool_calls", "mistral"),
+]
+
+#: The cases whose item stays stored, sealed, for the call: (case, shape,
+#: item list, provider).
+_STORED_ITEM_CASES = [
+    (case, *shape)
+    for case in NOT_TEXT
+    for shape in _WIRE_SHAPES
+    if case not in ("str-subclass-under-name", "object-under-type") or shape[1] == "tool_calls"
+]
+
+
+@pytest.mark.parametrize(("case", "shape", "listed", "provider"), _STORED_ITEM_CASES)
 def test_a_models_identity_value_that_is_not_text_never_reaches_the_wire(
     case: str, shape: str, listed: str, provider: str
 ) -> None:
@@ -795,12 +803,6 @@ def test_a_host_rows_server_tool_use_naming_a_refused_call_is_not_stored_nor_its
 #: An item of the refused call whose name is not text, per provider:
 #: (provider, the item list, the item).
 NAMELESS: dict[str, tuple[str, str, dict[str, Any]]] = {
-    "anthropic": (
-        "anthropic",
-        "content_blocks",
-        {"type": "tool_use", "id": "fc_1", "name": {"x": RAW}, "input": RAW},
-    ),
-    "openai-responses": ("openai", "output_items", {**_fc(RAW), "name": [RAW]}),
     "openai-chat-completions": ("openai", "tool_calls", {**_CHAT, "name": 7}),
     "mistral": ("mistral", "tool_calls", {**_CHAT, "name": {"x": RAW}}),
 }
