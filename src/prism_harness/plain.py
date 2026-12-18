@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import math
+from itertools import islice
 from typing import Any
 
 from prism_harness.errors import HarnessError
@@ -255,7 +256,9 @@ def _walk(value: Any, stored: Any) -> bool:
         elif isinstance(value, dict):
             if not isinstance(stored, dict):
                 return False
-            keys = list(iter(value))
+            # At most one more than the stored form holds: an iteration that
+            # never ends reads as more, and disagrees.
+            keys = list(islice(iter(value), len(stored) + 1))
             written = [_key(key) for key in keys]
             if len(set(written)) != len(written) or set(written) != set(stored):
                 return False
@@ -263,7 +266,7 @@ def _walk(value: Any, stored: Any) -> bool:
         elif isinstance(value, list | tuple):
             if not isinstance(stored, list):
                 return False
-            items = list(iter(value))
+            items = list(islice(iter(value), len(stored) + 1))
             if len(items) != len(stored) or len(value) != len(stored):
                 return False
             if kind not in (*_EXACT, tuple) and any(
