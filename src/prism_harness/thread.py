@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypeVar
 
 from prism_harness.errors import HarnessError
 from prism_harness.plain import host_row, stored_form, stored_ids_exact
@@ -30,6 +30,8 @@ from prism_harness.thread_rows import (
 )
 
 __all__ = ["Thread", "ThreadMessage"]
+
+R = TypeVar("R")
 
 #: A FENCE runs a thread write ATOMICALLY with the check that the lease the
 #: run took on the thread's session is still the session's (G-387 round 18,
@@ -96,6 +98,48 @@ def _put_fenced(
         return
     if not conditional(key, payload, lease, ttl_seconds):
         raise HarnessError.session_lock_lost()
+
+
+def _forget_fenced(store: SessionStore, key: str) -> None:
+    """``store.forget``, conditioned on the lease of the fence running it (if
+    any): a lost lease forgets nothing and raises ``session_lock_lost``. The
+    fence holds the lease key's lock, so the lease cannot change hands
+    between this check and the forget."""
+    lease = _WRITE_LEASE.get()
+    if lease is not None and not lease():
+        raise HarnessError.session_lock_lost()
+    store.forget(key)
+
+
+def _as_run(session_key: str | None, write: Callable[[], R]) -> R:
+    """Run ``write`` as a write the run on ``session_key`` makes as its own:
+    under the fence of the lease this context holds on that session (its run
+    lease, or its lock's), so it lands only while that lease is still held.
+    With no such lease (a host's own write, or no session), unfenced.
+
+    Inside ``write``, store writes go through :func:`_put_fenced` and
+    :func:`_forget_fenced`, which re-check the lease in the store call."""
+    fence = None if session_key is None else _LEASES.get().get(f"{session_key}:state")
+    if fence is None:
+        return write()
+    written: R = fence(write)
+    return written
+
+
+def _put_as_run(
+    session_key: str | None,
+    store: SessionStore,
+    key: str,
+    payload: dict[str, Any],
+    ttl_seconds: float | None = None,
+) -> None:
+    """``store.put`` as a write of the run on ``session_key`` (:func:`_as_run`)."""
+    _as_run(session_key, lambda: _put_fenced(store, key, payload, ttl_seconds))
+
+
+def _forget_as_run(session_key: str | None, store: SessionStore, key: str) -> None:
+    """``store.forget`` as a write of the run on ``session_key`` (:func:`_as_run`)."""
+    _as_run(session_key, lambda: _forget_fenced(store, key))
 
 
 #: The threads this context's turns write BESIDE another run that is still

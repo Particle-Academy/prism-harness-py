@@ -225,7 +225,16 @@ def test_a_parent_that_lost_its_lease_does_not_confirm_the_start(
     raises_lost(lambda: world.runtime.send(world.root(), "go"))
 
     assert seen, "the start never committed"
-    assert durable.get(child_key) == seen[0]
+    # Confirmation is the parent's write: the provisional mark stays. (The
+    # child's own delegation settle is fenced by the CHILD's lease, which
+    # nobody took, so its count is not part of this probe.)
+    after = durable.get(child_key)
+    assert isinstance(after, dict) and "provisional" in after
+
+    def keep(record: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in record.items() if k != "child_steps"}
+
+    assert keep(after) == keep(seen[0])
 
 
 def test_a_parent_that_lost_its_lease_does_not_undo_the_start(
@@ -418,7 +427,7 @@ def test_a_task_the_model_closes_after_the_lease_is_lost_stays_open(clock: list[
             source.release(found, worker, outcome)
 
         def pending(self) -> int:
-            return source.pending()
+            return int(source.pending())
 
     modes = ModeRegistry(
         {
@@ -441,7 +450,7 @@ def test_a_task_the_model_closes_after_the_lease_is_lost_stays_open(clock: list[
     runtime = AgentRuntime(
         client=lambda request: next(replies),
         modes=modes,
-        tools=ToolRegistry().register(TaskCompletionTool(Taken(), "worker-1")),  # type: ignore[arg-type]
+        tools=ToolRegistry().register(TaskCompletionTool(Taken(), "worker-1")),
     )
     first.using_mode("work")
 
@@ -465,7 +474,7 @@ def test_forget_drops_the_ephemeral_half_under_the_state_lock() -> None:
         taken.append(key)
         return real(key, callback, *args, **kwargs)
 
-    store.with_lock = with_lock  # type: ignore[method-assign]
+    store.with_lock = with_lock
     first.forget()
     assert f"{first.key()}:ephemeral:write" in taken
     assert first.state() == {}

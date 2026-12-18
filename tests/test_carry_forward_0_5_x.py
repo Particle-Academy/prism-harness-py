@@ -349,23 +349,20 @@ def _lease_world(second: str, clock: list[float], locks: LeaseLocks) -> dict[str
 @pytest.mark.parametrize("second", ["resume", "prompt"])
 def test_a_second_worker_never_stores_interrupted_for_a_call_still_running(second: str) -> None:
     """0.5.x #95's scenario on main: the call runs ONCE, "interrupted" is
-    never STORED, and every request sent is valid. A second worker's resume
-    finds the call started and writes nothing, so it hands the lease back
-    untouched and the first run's real result is the call's one stored
-    outcome. A second worker's new message writes its turn, holding the run
-    lease the first one let lapse (round 18, A10), so the first run's result
-    write is fenced off: the call's one outcome is its started row, replayed
-    "interrupted" (before the round, the late result was stored)."""
+    never STORED, and every request sent is valid. The call outlives the
+    first worker's run lease, and a lapsed lease is no longer held, whether
+    or not another worker took the session since: the first run's result
+    write is fenced off either way. A second worker's resume finds the call
+    started and writes nothing; a second worker's new message writes its
+    turn. The call's one outcome is its started row, replayed "interrupted"
+    (before the round, the late result was stored)."""
     measured = lease_world(second)
 
     assert measured["runs"] == 1
     assert INTERRUPTED not in measured["outcomes"]
     assert measured["sent"] == []
-    if second == "resume":
-        assert measured["outcomes"] == ["echo:P"]
-    else:
-        assert measured["outcomes"] == []
-        assert measured["replayed_interrupted"] is True
+    assert measured["outcomes"] == []
+    assert measured["replayed_interrupted"] is True
 
 
 # -- A3 (round 18): readers and what is sent use ONE assignment ---------------------
@@ -525,17 +522,11 @@ def test_a_run_whose_session_lease_lapsed_writes_nothing_of_its_turn(second: str
 
     assert measured["runs"] == 1
     assert measured["sent"] == []
-    if second == "resume":
-        # The second worker's resume found the call started and wrote
-        # nothing: it handed the lease back as it found it, and the run kept
-        # it; its result is the call's one outcome.
-        assert measured["errors"] == []
-        assert measured["outcomes"] == ["echo:P"]
-        assert measured["first_turn_recorded"] is True
-        return
-    # Another holder took the session's lease after it lapsed while the call
-    # ran: a host under the session lock, or (round 18, A10: every turn takes
-    # the run lease) a second worker's new message, which wrote its turn.
+    # The lease lapsed while the call ran. Whether another holder then took
+    # it (a host under the session lock, or a second worker's new message,
+    # which wrote its turn) or not (a second worker's resume found the call
+    # started, wrote nothing and handed the lease back as it found it), the
+    # lapsed lease is no longer the run's: it writes nothing more.
     assert measured["errors"] == ["first:session_lock_lost"]
     assert measured["outcomes"] == []
     if second != "prompt":  # there the second worker's own answer is recorded
