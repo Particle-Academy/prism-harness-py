@@ -1383,10 +1383,11 @@ class Session:
         ended with its calls unsettled, and the status moves from
         ``awaiting_tool`` to ``cancelled`` at most once.
 
-        True for the caller whose write ended it, which announces
-        ``run.cancelled``; False when it had already ended cancelled (someone
-        else announced it); None, with nothing done, when it is not a waiting
-        run a cancel reached. While another holder keeps the cancel lock past
+        True for the caller whose write ended it and took the run's one
+        announcement claim (:meth:`_claim_cancel_announcement`), which
+        announces ``run.cancelled``; False when it had already ended
+        cancelled, or when its own cancel already announced it; None, with
+        nothing done, when it is not a waiting run a cancel reached. While another holder keeps the cancel lock past
         the wait this raises ``session_locked`` having written nothing. The
         end is marked settled by the cancel, so no later end of the run
         announces it again. Internal."""
@@ -1404,7 +1405,9 @@ class Session:
                 "cancelled",
                 {"failure": "cancelled", "finish_reason": "cancelled", _SETTLED_BY_CANCEL: True},
             )
-            return True
+            # Its one run.cancelled is claimed with its end: none when its own
+            # cancel already announced it.
+            return self._claim_cancel_announcement(run_id)
 
         return self._under_cancel_lock(close)
 
@@ -1458,7 +1461,9 @@ class Session:
         calls settle "Tool call was interrupted, it may have run" under the
         session lock, its held step is recorded and it ends ``cancelled``,
         never resuming; ``run.cancel_requested`` (``awaiting_tool``) first,
-        ``run.cancelled`` once its end is written. While another request
+        ``run.cancelled`` last, announced by this cancel once it has tried
+        to settle the calls, even when that settle is left for later (the
+        settle that ends the run then announces nothing more). While another request
         holds the session lock, or when no runtime serves the session
         (``held_tools``, the runtime :meth:`AgentRuntime.cancel` passes), the
         flag stands and whoever reaches the run next (a completion, an expiry,
@@ -1485,6 +1490,9 @@ class Session:
         record = self.pending_tool_record()
         holding = record is not None and record.get("run_id") == run_id and bool(record.get("held"))
         announced: list[RunCancelRequested | RunCancelled] = []
+        # A waiting run's run.cancelled: announced after its calls settle,
+        # whatever that settle does.
+        last: list[RunCancelled] = []
         settle = [False]
         ended_holding = [False]
 
@@ -1534,6 +1542,7 @@ class Session:
                     return CancelOutcome.NOT_RUNNING
                 self._record_cancel(run_id)
                 self._cancel_tree_of(run_id)
+                at = _now()
                 announced.append(
                     RunCancelRequested(
                         run_id=run_id,
@@ -1542,9 +1551,26 @@ class Session:
                         root_run_id=root,
                         harness_agent=self.agent,
                         state="awaiting_tool",
-                        at=_now(),
+                        at=at,
                     )
                 )
+                # Its one run.cancelled is announced by this cancel, as in
+                # every port: the claim stops the settle that ends it from
+                # announcing a second, and it is announced even when that
+                # settle has to wait for a busy session. Claimed only when
+                # this cancel has someone to tell; otherwise the settle that
+                # ends the run claims and announces it.
+                if events is not None and self._claim_cancel_announcement(run_id):
+                    last.append(
+                        RunCancelled(
+                            run_id=run_id,
+                            session_key=self.key(),
+                            parent_run_id=parent,
+                            root_run_id=root,
+                            harness_agent=self.agent,
+                            at=at,
+                        )
+                    )
                 return CancelOutcome.OK
             if not requested and status in ("failed", "completed") and holding:
                 # It ENDED while its step was held: only its held tools are
@@ -1605,14 +1631,21 @@ class Session:
         if events is not None:
             for event in announced:
                 events.emit(event)
-        if settle[0] and held_tools is not None:
-            try:
-                held_tools.settle_cancelled_tools(self, run_id)
-            except HarnessError as error:
-                # A busy session: the flag is durable, and the next
-                # completion, expiry or request settles the run first.
-                if error.code != "session_locked":
-                    raise
+        try:
+            if settle[0] and held_tools is not None:
+                try:
+                    held_tools.settle_cancelled_tools(self, run_id)
+                except HarnessError as error:
+                    # A busy session: the flag is durable, and the next
+                    # completion, expiry or request settles the run first.
+                    if error.code != "session_locked":
+                        raise
+        finally:
+            # The request first, the cancellation last: whatever the settle
+            # between them did.
+            if events is not None:
+                for ended in last:
+                    events.emit(ended)
         return outcome
 
     def approval_status(self, approval_id: str) -> str:
@@ -1723,6 +1756,22 @@ class Session:
 
     def _cancel_key(self) -> str:
         return f"{self.key()}:cancel"
+
+    def _claim_cancel_announcement(self, run_id: str) -> bool:
+        """Claim a cancelled waiting run's one ``run.cancelled``: True the
+        first time for a run, False ever after. Durable, beside the cancel
+        flags under a key of its own (``<sessionKey>:cancel-announced`` =
+        ``{"runs": {"<runId>": "<iso8601>"}}``, the record every port keeps)
+        and bounded like them. Called under the cancel lock."""
+        key = f"{self.key()}:cancel-announced"
+        record = self._durable.get(key) or {}
+        stored = record.get("runs")
+        runs = dict(stored) if isinstance(stored, dict) else {}
+        if run_id in runs:
+            return False
+        runs[run_id] = _now()
+        self._durable.put(key, {"runs": dict(list(runs.items())[-RUN_HISTORY:])})
+        return True
 
     def _record_cancel(self, run_id: str) -> None:
         record = self._durable.get(self._cancel_key()) or {}

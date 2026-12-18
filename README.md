@@ -539,8 +539,12 @@ runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
   `already_done`. A cancel that lands while the run's step is still running
   ends it `cancelled` once it holds its calls, never parked. A run cancelled
   through its run tree is settled the same way when something reaches it.
-  `run.cancelled` is announced once per run, by whichever caller's write
-  ended it: the held calls are settled and the end written in one section
+  `run.cancelled` is announced once per run. A direct cancel announces it
+  itself, after `run.cancel_requested` and after trying to settle the calls,
+  even when the session is busy and the settle is left for later; a run
+  cancelled through its run tree is announced by whichever caller's write
+  ended it. The claim is kept in the session's durable store
+  (`<sessionKey>:cancel-announced`, newest 20 runs). The held calls are settled and the end written in one section
   under the session's cancel lock, so the run never reads ended with its
   calls unsettled, and a caller refused that lock (`session_locked`) has
   written nothing. Whether a waiting run has ended is read from its stored status,

@@ -43,6 +43,13 @@
   and then see the run done, or, past the wait, refuses it
   (`session_locked`) with nothing written, and the next caller to reach the
   run finishes it.
+- A waiting run cancelled directly announces `run.cancel_requested` and then
+  `run.cancelled` from the cancel itself, even when its calls must wait for a
+  busy session to settle; the settle that later ends it announces nothing
+  more. The one announcement is claimed in a durable record beside the
+  cancel flags, `<sessionKey>:cancel-announced` =
+  `{"runs": {"<runId>": "<iso8601>"}}`, newest 20 kept, so the events match
+  the other language ports.
 - `complete_tool()` and `expire_pending_tools()` re-read the run under the
   session lock before they resume it; a run that has moved on is left as it
   is, with nothing written.
