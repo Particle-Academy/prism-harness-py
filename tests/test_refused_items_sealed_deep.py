@@ -489,3 +489,60 @@ def test_the_argument_key_is_kept_only_on_its_exact_type(
     row, directory = _record({"output_items": [item]}, RAW)
     assert row["additional_content"]["output_items"] == [stored]
     assert [text for text in _stored_strings(directory) if TOKEN in text] == []
+
+
+def _chain(levels: int, leaf: dict[str, Any]) -> dict[str, Any]:
+    value = leaf
+    for _ in range(levels):
+        value = {"w": value}
+    return value
+
+
+def test_an_object_naming_a_refused_call_by_any_link_keeps_its_identity_only() -> None:
+    wrapper = {"type": "wrapper", "ref": {"to": "call_1"}, "note": RAW, "arguments": RAW}
+    row, directory = _record({"output_items": [wrapper]}, RAW)
+    assert row["additional_content"]["output_items"] == [{"type": "wrapper"}]
+    assert [text for text in _stored_strings(directory) if TOKEN in text] == []
+
+
+def test_content_nested_past_the_depth_bound_beside_a_refused_call_is_sealed_whole() -> None:
+    """Past 512 levels nothing is walked: an object reaching that deep beside
+    a refused call is stored in its sealed form, whatever lies below."""
+    deep = {"type": "wrapper", "k": "kept", "w": _chain(600, {"note": RAW})}
+    row, directory = _record({"output_items": [deep]}, RAW)
+    assert row["additional_content"]["output_items"] == [{"type": "wrapper"}]
+    assert [text for text in _stored_strings(directory) if TOKEN in text] == []
+
+
+def test_content_nested_within_the_depth_bound_naming_no_call_is_kept() -> None:
+    shallow = {"type": "wrapper", "k": "kept", "w": _chain(400, {"note": "x"})}
+    row, _ = _record({"output_items": [shallow]}, RAW)
+    assert row["additional_content"]["output_items"] == [shallow]
+
+
+def test_deep_content_in_a_row_whose_calls_all_run_is_stored_as_written() -> None:
+    deep = {"type": "wrapper", "w": _chain(600, {"note": "x"})}
+    row, _ = _record({"output_items": [deep]}, ACCEPTED)
+    assert row["additional_content"]["output_items"] == [deep]
+
+
+def test_a_call_named_by_content_past_the_depth_bound_is_refused_with_a_refused_one() -> None:
+    directory = tempfile.mkdtemp(prefix="prism-seal-deep-close-")
+    session = _harness(directory).for_(Participant("User", 1)).session("close")
+    deep = {"type": "wrapper", "id": "c2", "w": _chain(600, {"note": "x"})}
+    session.thread().record(
+        [
+            {
+                "type": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "fc_1", "name": "clock", "arguments": RAW, "result_id": "call_1"},
+                    {"id": "c2", "name": "clock", "arguments": ACCEPTED},
+                ],
+                "additional_content": {"output_items": [deep]},
+            }
+        ]
+    )
+    row = session.thread().messages()[0].message
+    assert [call["arguments"] for call in row["tool_calls"]] == [SEALED, SEALED]
+    assert row["additional_content"]["output_items"] == [{"type": "wrapper", "id": "c2"}]

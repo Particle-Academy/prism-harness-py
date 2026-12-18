@@ -71,12 +71,8 @@ def test_the_three_lists_are_sealed_and_every_other_key_is_stored_as_supplied() 
     assert stored["output_items"][0]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
     assert stored["content_blocks"][0]["input"] == UNUSABLE_ARGUMENTS_RECORD
     assert stored["tool_calls"][0] == {"type": "function", "id": "c1"}
-    # The raw response's entry names the refused call by its call_id: that
-    # entry keeps its identity keys and sealed arguments only.
-    assert stored["raw_response"] == {
-        "output": [
-            {"type": "function_call", "call_id": "r1", "arguments": UNUSABLE_ARGUMENTS_RECORD}
-        ]
-    }
+    # The raw response names the refused call (its nested entry has no id of
+    # its own, so it is part of it): it keeps its identity keys only.
+    assert stored["raw_response"] == {}
     assert stored["message"] == {"type": "message", "content": [{"type": "function", "id": "c1"}]}
     assert json.dumps(stored["note"]) == json.dumps(host_keys["note"])
