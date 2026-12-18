@@ -24,10 +24,18 @@ from typing import Any
 import pytest
 from test_repeated_call_ids import Recording, rows, say
 
-from prism_harness import AgentResponse, Participant, Session, record_approval
+from prism_harness import AgentResponse, HarnessError, Participant, Session, record_approval
 from prism_harness import runtime as runtime_module
+from prism_harness.thread_rows import pending_approval_ids
 
 REUSED = "apr_1"
+REPLACED = "Tool call was not run because a later step replaced it"
+SCHEMA: dict[str, Any] = {
+    "name": "answer",
+    "type": "object",
+    "properties": {"ok": {"type": "boolean"}},
+    "required": ["ok"],
+}
 
 GUARDED: dict[str, Any] = {
     "system_prompt": "Careful.",
@@ -183,3 +191,123 @@ def test_a_host_step_reusing_a_decided_id_parks_and_never_runs(
     assert not ran(world, n)
     assert outcomes(world, n) == []
     assert again.finish_reason == "awaiting_approval"
+
+
+def held_world(approved: bool) -> Probe:
+    """Step 1 asked under ``apr_1`` and was decided and settled; a host then
+    recorded step 2 asking again under ``apr_1`` for another call."""
+    world = Probe("guarded")
+    world.root().thread().record(
+        [
+            {"type": "user", "content": "Go"},
+            {
+                "type": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "name": "echo", "arguments": {"n": 1}}],
+                "tool_approval_requests": [{"approval_id": REUSED, "tool_call_id": "c1"}],
+            },
+        ]
+    )
+    record_approval(world.fresh().root(), REUSED, approved, None if approved else "no")
+    resume(world)
+    host_step(world, "c2", 2)
+    return world
+
+
+@pytest.mark.parametrize("approved", [True, False], ids=["approved", "denied"])
+@pytest.mark.parametrize("decision", [True, False], ids=["approve-again", "deny-again"])
+def test_no_decision_under_the_reused_id_answers_the_held_step(
+    approved: bool, decision: bool
+) -> None:
+    world = held_world(approved)
+    assert pending_approval_ids(rows(world.root())) == []
+    with pytest.raises(HarnessError) as caught:
+        record_approval(world.fresh().root(), REUSED, decision)
+    assert caught.value.code == "approval_not_pending"
+
+    waiting = resume(world)
+    assert waiting.finish_reason == "awaiting_approval"
+    assert waiting.pending_approvals == []
+    assert waiting.decided_awaiting_resume is False
+    assert not ran(world, 2)
+    assert outcomes(world, 2) == []
+
+
+def test_a_new_message_replaces_the_held_step_and_its_call_never_runs() -> None:
+    world = held_world(True)
+    world.text("Fresh.")
+    answer = world.fresh().runtime.send(world.root(), "Something else")
+
+    assert answer.finish_reason == "stop"
+    assert not ran(world, 2)
+    assert outcomes(world, 2) == [REPLACED]
+    assert pending_approval_ids(rows(world.root())) == []
+
+
+def test_a_structured_resume_of_a_held_step_stays_paused() -> None:
+    world = held_world(True)
+    waiting = world.fresh().runtime.send_structured(world.root(), "", SCHEMA)
+    assert waiting.finish_reason == "awaiting_approval"
+    assert not ran(world, 2)
+    assert outcomes(world, 2) == []
+
+
+def test_a_fresh_request_beside_a_held_one_is_decided_and_the_held_call_still_waits() -> None:
+    world = Probe("guarded")
+    world.root().thread().record(
+        [
+            {"type": "user", "content": "Go"},
+            {
+                "type": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "name": "echo", "arguments": {"n": 1}}],
+                "tool_approval_requests": [{"approval_id": REUSED, "tool_call_id": "c1"}],
+            },
+        ]
+    )
+    record_approval(world.fresh().root(), REUSED, True)
+    resume(world)
+    world.fresh().root().thread().record(
+        [
+            {
+                "type": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c2", "name": "echo", "arguments": {"n": 2}},
+                    {"id": "c3", "name": "echo", "arguments": {"n": 3}},
+                ],
+                "tool_approval_requests": [
+                    {"approval_id": REUSED, "tool_call_id": "c2"},
+                    {"approval_id": "apr_2", "tool_call_id": "c3"},
+                ],
+            }
+        ]
+    )
+    assert pending_approval_ids(rows(world.root())) == ["apr_2"]
+    record_approval(world.fresh().root(), "apr_2", True)
+    waiting = resume(world)
+
+    assert ran(world, 3)
+    assert not ran(world, 2)
+    assert outcomes(world, 2) == []
+    assert waiting.finish_reason == "awaiting_approval"
+
+
+def test_an_exact_copy_under_the_reused_id_holds_nothing() -> None:
+    """A copy of step 1 (the same call under the same request) is no new
+    step: it asks for nothing, and the session does not wait on it."""
+    world = Probe("guarded")
+    step = {
+        "type": "assistant",
+        "content": "",
+        "tool_calls": [{"id": "c1", "name": "echo", "arguments": {"n": 1}}],
+        "tool_approval_requests": [{"approval_id": REUSED, "tool_call_id": "c1"}],
+    }
+    world.root().thread().record([{"type": "user", "content": "Go"}, step])
+    record_approval(world.fresh().root(), REUSED, True)
+    resume(world)
+    world.fresh().root().thread().record([step])
+
+    done = resume(world)
+    assert done.finish_reason != "awaiting_approval"
+    assert world.ran_with == [("echo", {"n": 1})]
