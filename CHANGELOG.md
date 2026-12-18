@@ -4,7 +4,7 @@
 
 ### Added
 
-- Sequential provider fallback (G-391.6 B): a mode's `fallback` list,
+- Sequential provider fallback: a mode's `fallback` list,
   `step_retries`, `fallback_backoff_ms`, `pricing` and `provider_urls` config,
   `ProviderUnavailable`, `LimitWindows`, `RunContext.with_fallback()`, and the
   `run.fell_back` / `run.fallback_skipped` events. Only availability failures
@@ -12,7 +12,7 @@
   start (`budget_unpriced`); a binding is never sent another binding's own
   content, with or without a chain, while every call keeps its `call_id`
   pairing; the wait between attempts is at most 5000 ms.
-- Tools that outlast their turn (G-391.6 A): `pending_tool()`,
+- Tools that outlast their turn: `pending_tool()`,
   `AgentRuntime.complete_tool()`, `expire_pending_tools()`,
   `pending_tools()`, the `awaiting_tool` run status
   and refusal, the `run.awaiting_tool` event, `run.cancel_requested` /
@@ -52,17 +52,24 @@
   the other language ports.
 - New event `run.pending_tool_settled` (`PendingToolSettled`): one per held
   call once its step is recorded, with `tool_call_id`, `tool_name`, `status`
-  (`done`, `expired` or `cancelled`) and `completed_by` (`host`; the
-  completion takes no actor). It comes after `run.cancel_requested` and
-  before `run.cancelled`, `run.held_tools_cancelled` and a resumed turn's own
-  events, the same place as in the other language ports.
+  (`done`, `expired` or `cancelled`) and `completed_by`. It comes after
+  `run.cancel_requested` and before `run.cancelled`,
+  `run.held_tools_cancelled` and a resumed turn's own events, the same place
+  as in the other language ports.
+- `AgentRuntime.complete_tool()` and `expire_pending_tools()` take a
+  keyword-only `actor` (default `"host"`): who completed or expired the call,
+  as the host authenticated it. It is stamped on the call and announced as
+  `completed_by`. A completion after the deadline, a call a cancel settled
+  and an expiry anything else finds are the host's. An actor that is not a
+  non-empty plain `str` is refused before anything is written (a `str`
+  subclass with `inconsistent_host_value`).
 - `complete_tool()` and `expire_pending_tools()` re-read the run under the
   session lock before they resume it; a run that has moved on is left as it
   is, with nothing written. While that resume runs, a new message on the
   session is refused `run_live`, and the resume answers only its own run's
   step.
 
-- A durable, cross-process cancel (G-285): `session.cancel(run_id)` and
+- A durable, cross-process cancel: `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
   `not-running`, `no-turn`, `unsupported`, `refused`). The flag is written to
   the session's durable store and read before every model step and
