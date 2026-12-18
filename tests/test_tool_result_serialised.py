@@ -520,7 +520,8 @@ def test_a_container_or_text_too_large_to_record_is_refused_before_it_is_copied(
     wide_list: list[Any] = [None] * (MAX_RESULT_VALUES + 1)
     wide_map = dict.fromkeys(map(str, range(MAX_RESULT_VALUES + 1)))
     long_text = _Wide("x" * (MAX_RESULT_TEXT + 1))
-    for value in (wide_list, tuple(wide_list), wide_map, long_text):
+    long_key = {long_text: 1}
+    for value in (wide_list, tuple(wide_list), wide_map, long_text, long_key):
         tracemalloc.start()
         try:
             with pytest.raises(TypeError):
