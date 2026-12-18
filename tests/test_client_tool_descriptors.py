@@ -206,7 +206,12 @@ def reachable(root: object, world: World) -> list[str]:
     def visit(value: object, path: str) -> None:
         if world.is_forbidden(value):
             found.append(f"{path}: tool/handler/registry")
+        if type(value) in SCALARS:
+            return
         if isinstance(value, SCALARS):
+            # A scalar of a host class: its attributes and overrides would
+            # reach the client with it.
+            found.append(f"{path}: {type(value).__name__} (a scalar subclass)")
             return
         if isinstance(value, type):
             walk_class(value, path)
@@ -500,3 +505,53 @@ def test_a_tool_name_and_description_reach_the_client_as_base_str_only(wrap: boo
     assert not hasattr(descriptor.name, "owner")
     assert not hasattr(descriptor.description, "owner")
     assert effects == {}
+
+
+class _Cap(int):
+    owner: object = None
+
+
+def test_a_run_budget_cap_reaches_the_client_as_a_plain_int() -> None:
+    from prism_harness import RunBudget, RunContext
+
+    world = World()
+    cap = _Cap(100)
+    cap.owner = world.gated
+    requests: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        return LlmResponse(text="done", finish_reason="stop")
+
+    AgentRuntime(client=client, modes=MODES, tools=world.registry).send(
+        a_session(),
+        "go",
+        context=RunContext.root("r1", RunBudget(max_steps=4, max_output_tokens_per_call=cap)),
+    )
+
+    assert requests[0].max_output_tokens == 100
+    assert type(requests[0].max_output_tokens) is int
+    assert reachable(requests[0], world) == []
+    assert world.effects == {"gated": 0, "open": 0}
+
+
+class _OtherName(str):
+    def __str__(self) -> str:
+        return "different"
+
+
+class _NamedTool:
+    description = "Named by a subclass whose __str__ says otherwise."
+
+    def __init__(self) -> None:
+        self.name = _OtherName("sub")
+
+    def handle(self, args: dict[str, Any]) -> str:
+        return "ran"
+
+
+def test_a_tool_is_described_under_the_name_it_is_registered_by() -> None:
+    (descriptor,) = _sent_tools(_NamedTool(), wrap=False)
+
+    assert descriptor.name == "sub"
+    assert type(descriptor.name) is str
