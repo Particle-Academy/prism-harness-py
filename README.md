@@ -697,10 +697,29 @@ still running.") and writes nothing: it never answers a step whose run is
 still running. Two resumes at once: the second is refused the same way. Retry
 it once the live turn ends (its response comes back, or its lease lapses). A new message is still taken beside a live run,
 unless it would deny one of that run's calls. A worker that died leaves its
-lease to lapse after the agent's `lock_ttl`. A run whose lease another worker
-took meanwhile writes nothing more of its turn and fails
-`session_lock_lost`; a call it started reads "Tool call was interrupted, it
-may have run". Restart every worker after upgrading, so none runs an older
+lease to lapse after the agent's `lock_ttl`. A run whose lease lapsed (even
+when no other worker took the session since) or was taken by another worker
+writes nothing more of its turn and fails `session_lock_lost` ("session_lock_lost:
+the harness run no longer owns the session lock."); a call it started reads
+"Tool call was interrupted, it may have run".
+
+There is no heartbeat. The lease lasts `lock_ttl` seconds from its last
+renewal, and it is renewed before each model step and each tool call, only
+while it is still the run's own and unexpired: a lapsed lease is never brought
+back. A single model call or tool call longer than `lock_ttl` therefore loses
+the lease. Set `lock_ttl` above your longest single call.
+
+Every durable write a run makes as its own lands only while it still holds its
+lease: its thread rows and run state, its run-tree record, the records a
+subagent start writes for its child (with their confirmation and undo, fenced
+by the lease of the parent run that makes the start), the budget it gives back
+(a child's delegation count, a run tree's or a plan's settle, a start's
+released tree hold), the task the completion tool closes, and its plan writes
+(the plan, the live-plans index). A refused write writes nothing. A budget
+debit is not fenced: a run that has lost its lease can still be charged for a
+step it started, never credited. A person's cancel flag, capabilities and the
+host's own writes outside a run are never fenced. `session.forget()` takes the
+state's lock, so a forget and a state write apply one after the other. Restart every worker after upgrading, so none runs an older
 version beside one that holds the lease. A tool that records a decision on its own session while it runs
 waits at most the agent's `lock_wait` and is refused with a fixed text; no
 lock error text names a session, a thread, a participant or a session name.
