@@ -713,17 +713,22 @@ _SEAL_DEPTH = 512
 
 def _sealed_form(value: dict[str, Any]) -> dict[str, Any]:
     """An item of a refused call as it is stored: its identity keys
-    (:data:`_IDENTITY_KEYS`) as given, the one argument key its type carries
+    (:data:`_IDENTITY_KEYS`) whose value is exact text, the one argument key its type carries
     the call in (:data:`_ARGUMENT_KEY_OF`, by its EXACT type) as the marker
     TEXT, never an object, and nothing else, at any depth. An item of any
     other type keeps its identity keys alone."""
     kind = value.get("type")
-    marked = _ARGUMENT_KEY_OF.get(kind) if isinstance(kind, str) else None
-    return {
-        key: entry if key in _IDENTITY_KEYS else UNUSABLE_ARGUMENTS_RECORD
-        for key, entry in value.items()
-        if key in _IDENTITY_KEYS or key == marked
-    }
+    marked = _ARGUMENT_KEY_OF.get(kind) if type(kind) is str else None
+    out: dict[str, Any] = {}
+    for key, entry in value.items():
+        # An identity key is kept only as exact text, copied as plain text;
+        # any other value (an object, a list, a number) is not kept.
+        if key in _IDENTITY_KEYS:
+            if type(entry) is str:
+                out[key] = str.__str__(entry)
+        elif key == marked:
+            out[key] = UNUSABLE_ARGUMENTS_RECORD
+    return out
 
 
 #: The keys an item of a refused call keeps as given.

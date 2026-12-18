@@ -100,8 +100,8 @@
 - A refused call's provider items are stored sealed at every depth: an
   object anywhere in a row's `additional_content` (inside an item, inside a
   wrapper item, or under any other key) that names the call keeps only its
-  identity keys (`type`, `id`, `call_id`, `name`, `status`, `tool_use_id`)
-  and, on an item whose type is exactly `tool_use`, `server_tool_use` or
+  identity keys (`type`, `id`, `call_id`, `name`, `status`, `tool_use_id`),
+  each only when its value is text, and, on an item whose type is exactly `tool_use`, `server_tool_use` or
   `mcp_tool_use`, its `input`, or on one exactly `function_call`, its
   `arguments`, stored as the marker text `"]"`; every other key is dropped,
   and every call such an object names is refused with it. Beside a refused
