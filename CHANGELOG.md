@@ -97,6 +97,13 @@
 
 ### Changed
 
+- A refused call's provider items are stored sealed at every depth: an
+  object anywhere in a row's `additional_content` (inside an item, inside a
+  wrapper item, or under any other key) that names the call has every
+  argument field inside it (`arguments`, `input`, `partial_json`, `args`,
+  `parameters`) stored as the marker, and every call such an object names is
+  refused with it. Rows whose calls all run are stored exactly as before.
+
 - A mode, or a send's own tool list, that names a tool no source supplies
   now offers the tools that are supplied, as the reference does. It raised
   `HarnessError` coded `tool_not_available` before. Inside an agent

@@ -403,9 +403,15 @@ sealed whatever its `type` says. Every field of it that can carry arguments
 (`arguments`, `input`, `partial_json`, `function.arguments`) becomes the
 marker.
 
-`additional_content` beyond `output_items`, `content_blocks` and `tool_calls`
-is persisted exactly as supplied. Do not put raw provider responses there;
-they can carry the unvalidated text of refused tool calls. Your model client
+An object at any depth of `additional_content` (inside an item, inside a
+wrapper item, or under any other key) that names a malformed call, by any
+text in it outside its argument fields, is sealed the same way: every
+`arguments`, `input`, `partial_json`, `args` and `parameters` field inside it,
+at any depth, becomes the marker, and every call it names is refused with it.
+Nothing else of it changes. Everything else in `additional_content` beyond
+`output_items`, `content_blocks` and `tool_calls` is persisted exactly as
+supplied, free text included. Do not put raw provider responses there;
+text outside an argument field is kept as it came. Your model client
 builds the runtime's rows, so this applies to what it returns in
 `LlmResponse.additional_content`, as well as to what a host records.
 

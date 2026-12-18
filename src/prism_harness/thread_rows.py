@@ -568,6 +568,22 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
         )
         for item, bad in naming
     ]
+    # And every object at any depth of the content, by every text it names
+    # a call by (:func:`_links`): an object naming a refused call is stored
+    # sealed whole (:func:`_sealed_at_depth`), so every call it names is
+    # refused with it, and sealing a sealed row still changes nothing.
+    names += [
+        (
+            {
+                k
+                for text in _links(found)
+                for k, call in enumerate(calls)
+                if text in (call.get("id"), call.get("result_id"))
+            },
+            False,
+        )
+        for found in _objects(list(content.values()))
+    ]
     grown = True
     while grown:
         grown = False
@@ -635,9 +651,108 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
             item[path[0]] = {**item[path[0]], path[1]: form}
         items[at] = item
     sealed = {**row, "tool_calls": stored}
-    if sealed_lists:
-        sealed["additional_content"] = {**content, **sealed_lists}
+    merged = {**content, **sealed_lists} if sealed_lists else content
+    deep = merged
+    if marked:
+        values = {key: _sealed_at_depth(entry, marked) for key, entry in merged.items()}
+        if any(values[key] is not merged[key] for key in merged):
+            deep = values
+    if sealed_lists or deep is not merged:
+        sealed["additional_content"] = deep
     return sealed
+
+
+#: Every key that carries a call's arguments when an item naming a refused
+#: call is sealed at every depth (:func:`_sealed_at_depth`).
+_SEALED_KEYS = frozenset(("arguments", "input", "partial_json", "args", "parameters"))
+
+#: The keys an item's own identity is kept under.
+_OWN_ID_KEYS = ("id", "toolUseId")
+
+
+def _sealed_at_depth(value: Any, marked: Collection[str]) -> Any:
+    """``value`` with every object in it, at any depth, that names a refused
+    call (one of ``marked``) stored in its sealed form (:func:`_sealed_form`).
+    An object names a call when any text in it outside its argument keys,
+    nested objects included but not a nested item of its own, is one of the
+    call's identities. Everything else is kept; a value with nothing to seal
+    is returned as the same object."""
+    if isinstance(value, list):
+        out = [_sealed_at_depth(entry, marked) for entry in value]
+        return value if all(a is b for a, b in zip(out, value, strict=True)) else out
+    if not isinstance(value, dict):
+        return value
+    if any(text in marked for text in _links(value)):
+        form = _sealed_form(value)
+        return value if form == value else form
+    inner = {key: _sealed_at_depth(entry, marked) for key, entry in value.items()}
+    return value if all(inner[key] is value[key] for key in value) else inner
+
+
+def _sealed_form(value: Any) -> Any:
+    """An item as it is stored once sealed: every argument key, at any depth
+    inside it (a nested item included), carries the marker; nothing else of
+    it changes."""
+    if isinstance(value, list):
+        return [_sealed_form(entry) for entry in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        key: UNUSABLE_ARGUMENTS_RECORD if key in _SEALED_KEYS else _sealed_form(entry)
+        for key, entry in value.items()
+    }
+
+
+def _is_own_item(value: Mapping[str, Any]) -> bool:
+    """Whether an object is an item of its own: an identity and an argument
+    key (at its top level or under ``function``)."""
+    function = value.get("function")
+    return any(key in value for key in _OWN_ID_KEYS) and (
+        any(key in value for key in _SEALED_KEYS)
+        or (isinstance(function, dict) and any(key in function for key in _SEALED_KEYS))
+    )
+
+
+def _links(item: Mapping[str, Any]) -> list[str]:
+    """Every text an item could name a call by: any text in it outside its
+    argument keys (and ``function.arguments``), at any depth, but not inside
+    a nested item of its own."""
+    out: list[str] = []
+    for key, value in item.items():
+        if key in _SEALED_KEYS:
+            continue
+        if key == "function" and isinstance(value, dict):
+            for inner, entry in value.items():
+                if inner != "arguments":
+                    _texts(entry, out)
+            continue
+        _texts(value, out)
+    return out
+
+
+def _objects(value: Any) -> list[dict[str, Any]]:
+    """Every object at any depth of ``value``, nested items included."""
+    out: list[dict[str, Any]] = []
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            out.append(current)
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return out
+
+
+def _texts(value: Any, out: list[str]) -> None:
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, list):
+        for entry in value:
+            _texts(entry, out)
+    elif isinstance(value, dict) and not _is_own_item(value):
+        for entry in value.values():
+            _texts(entry, out)
 
 
 #: The provider-native lists of a row's additional content.

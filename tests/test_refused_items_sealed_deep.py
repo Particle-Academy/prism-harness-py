@@ -89,7 +89,7 @@ SHAPES: dict[str, Callable[[str], dict[str, Any]]] = {
         "output_items": [_fc(a, metadata={"input": a, "note": "kept"})]
     },
     "other-argument-names-on-the-item": lambda a: {
-        "output_items": [_fc(a, args=a, parameters={"deep": {"partial_json": a}})]
+        "output_items": [_fc(a, args=a, parameters=a, state={"deep": {"partial_json": a}})]
     },
     "call-item-under-a-key-that-is-not-a-list": lambda a: {
         "provider_state": {"last": _fc(a), "cursor": "kept"}
