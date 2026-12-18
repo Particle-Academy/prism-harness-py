@@ -919,3 +919,174 @@ def test_a_call_run_by_a_refused_turn_is_recorded_and_never_runs_again() -> None
         if result.get("tool_call_id") == "b1"
     ]
     assert stored == ["booked Oslo"]
+
+
+# --- same-id calls whose provider items are stored in another order ----------
+
+
+def _sent_by_call(messages: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """For each wire id a request sends a call under: the call's arguments,
+    the replayed provider content sent under that id, and the result sent
+    for it."""
+    sent: dict[str, dict[str, Any]] = {}
+    for row in messages:
+        if row["type"] == "assistant":
+            for call in row.get("tool_calls") or []:
+                sent.setdefault(call["id"], {})["call"] = call["arguments"]
+            extra = row.get("additional_content") or {}
+            for block in extra.get("content_blocks") or []:
+                if block.get("type") == "tool_use":
+                    sent.setdefault(block["id"], {}).setdefault("blocks", []).append(block["input"])
+            for item in extra.get("output_items") or []:
+                if item.get("type") == "function_call":
+                    entry = sent.setdefault(item["id"], {})
+                    entry.setdefault("items", []).append(
+                        (item.get("call_id"), json.loads(item["arguments"]))
+                    )
+        if row["type"] == "tool_result":
+            for result in row.get("tool_results") or []:
+                entry = sent.setdefault(result["tool_call_id"], {})
+                entry.setdefault("results", []).append((result["args"], result["result"]))
+    return sent
+
+
+SWAPPED_BLOCKS = [
+    {"type": "tool_use", "id": "c1", "name": "weather", "input": {"city": "Rome"}},
+    {"type": "tool_use", "id": "c1", "name": "weather", "input": {"city": "Oslo"}},
+    {"type": "tool_use", "id": "c1", "name": "weather", "input": {"city": "Paris"}},
+]
+
+
+@pytest.mark.parametrize("writer", ["host", "model"])
+def test_same_id_calls_with_provider_blocks_in_another_order_are_each_sent_with_their_own(
+    writer: str,
+) -> None:
+    """Three calls share c1; the stored tool_use blocks hold them in another
+    order. Each call's wire id carries its own block, and its own result
+    with its own arguments, whatever position each was stored at."""
+    calls = [("c1", "weather", "Paris"), ("c1", "weather", "Rome"), ("c1", "weather", "Oslo")]
+    if writer == "host":
+        rig = Rig([])
+        row = assistant(calls)
+        row["additional_content"] = {"content_blocks": copy.deepcopy(SWAPPED_BLOCKS)}
+        rig.session.thread().record(
+            [{"type": "user", "content": "Three cities?"}, row, results(calls)]
+        )
+        rig.agent.send(rig.session, "next")
+        messages = rig.messages(0)
+    else:
+        rig = Rig(
+            [
+                LlmResponse(
+                    text="",
+                    finish_reason="tool_calls",
+                    tool_calls=[LlmToolCall(i, n, {"city": c}) for i, n, c in calls],
+                    additional_content={"content_blocks": copy.deepcopy(SWAPPED_BLOCKS)},
+                )
+            ]
+        )
+        rig.agent.send(rig.session, "Three cities?")
+        messages = rig.messages(1)
+
+    sent = _sent_by_call(messages)
+    assert sorted(sent) == ["c1", "c1_1", "c1_2"]
+    for wire_id, entry in sent.items():
+        own = entry["call"]
+        assert entry["blocks"] == [own], wire_id
+        assert [args for args, _ in entry["results"]] == [own], wire_id
+        assert entry["results"][0][1].endswith(own["city"]), wire_id
+
+
+def test_same_id_responses_calls_with_items_in_another_order_are_each_sent_with_their_own() -> None:
+    rig = Rig([])
+    rig.session.using_provider("openai")
+    row = assistant([("fc_1", "weather", "Paris"), ("fc_1", "weather", "Rome")])
+    for call in row["tool_calls"]:
+        call["result_id"] = "call_1"
+    row["additional_content"] = {
+        "output_items": [
+            {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "weather",
+                "arguments": '{"city":"Rome"}',
+            },
+            {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "weather",
+                "arguments": '{"city":"Paris"}',
+            },
+        ]
+    }
+    answered = results([("fc_1", "weather", "Paris"), ("fc_1", "weather", "Rome")])
+    for result in answered["tool_results"]:
+        result["tool_call_result_id"] = "call_1"
+    rig.session.thread().record([{"type": "user", "content": "Two cities?"}, row, answered])
+
+    rig.agent.send(rig.session, "next")
+
+    sent = _sent_by_call(rig.messages(0))
+    assert sorted(sent) == ["fc_1", "fc_1_1"]
+    calls = {
+        call["id"]: call["result_id"]
+        for m in rig.messages(0)
+        if m["type"] == "assistant"
+        for call in m.get("tool_calls") or []
+    }
+    for wire_id, entry in sent.items():
+        own = entry["call"]
+        assert entry["items"] == [(calls[wire_id], own)], wire_id
+        assert [args for args, _ in entry["results"]] == [own], wire_id
+
+
+@pytest.mark.parametrize("kind", ["content_blocks", "output_items"])
+def test_a_stored_row_whose_same_id_items_are_in_another_order_binds_each_by_its_arguments(
+    kind: str,
+) -> None:
+    """The stored row itself holds the provider items in another order than
+    its calls (a store another writer edited): each item is still sent under
+    the wire id of the call it carries, tied by id and arguments, never by
+    position."""
+    rig = Rig([])
+    calls = [("c1", "weather", "Paris"), ("c1", "weather", "Rome"), ("c1", "weather", "Oslo")]
+    row = assistant(calls)
+    if kind == "output_items":
+        rig.session.using_provider("openai")
+        for call in row["tool_calls"]:
+            call["result_id"] = "c1"
+    rig.session.thread().record([{"type": "user", "content": "Three cities?"}, row, results(calls)])
+    swapped: list[dict[str, Any]] = [
+        {"type": "tool_use", "id": "c1", "name": "weather", "input": {"city": city}}
+        if kind == "content_blocks"
+        else {
+            "type": "function_call",
+            "id": "c1",
+            "call_id": "c1",
+            "name": "weather",
+            "arguments": json.dumps({"city": city}),
+        }
+        for city in ("Rome", "Oslo", "Paris")
+    ]
+    thread = rig.session.thread()
+    document = thread._store.get(thread._key)
+    for entry in document["messages"]:
+        if entry["message"].get("type") == "assistant":
+            entry["message"]["additional_content"] = {kind: swapped}
+    thread._store.put(thread._key, document)
+
+    rig.agent.send(rig.session, "next")
+
+    sent = _sent_by_call(rig.messages(0))
+    assert sorted(sent) == ["c1", "c1_1", "c1_2"]
+    for wire_id, entry in sent.items():
+        own = entry["call"]
+        replayed = (
+            entry["blocks"]
+            if kind == "content_blocks"
+            else [arguments for _, arguments in entry["items"]]
+        )
+        assert replayed == [own], wire_id
+        assert [args for args, _ in entry["results"]] == [own], wire_id
