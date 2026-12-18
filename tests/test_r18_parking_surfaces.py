@@ -72,9 +72,10 @@ def test_a_newer_step_parked_after_the_end_steps_is_returned_parked_elsewhere(
     assert fired == [1]
     assert response.pending_approvals == []
     assert response.stopped_because == response.finish_reason
-    # A request that reuses an issued approval id is void (it asks for
-    # nothing), so with it nothing waits: "replaced".
-    assert response.finish_reason == ("replaced" if same_id else "parked_elsewhere")
+    # A request that reuses an issued approval id for another call is never
+    # answered by that id's decision, and its step still waits: the newer
+    # step is parked either way.
+    assert response.finish_reason == "parked_elsewhere"
     assert world.ran_with == []
 
 

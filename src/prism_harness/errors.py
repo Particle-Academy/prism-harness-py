@@ -35,6 +35,9 @@ class ErrorCode(str, Enum):
     #: A value a host passes that strict JSON cannot store (an object, a set,
     #: bytes, a cycle, NaN or Infinity): refused, with nothing written.
     UNSERIALISABLE_VALUE = "unserialisable_value"
+    #: A call's argument text is not JSON (it does not parse, or carries NaN
+    #: or Infinity), so no approval can be bound to it.
+    MALFORMED_TOOL_CALL_ARGUMENTS = "malformed_tool_call_arguments"
     #: A store that reports itself volatile was configured for durable state.
     UNSAFE_STATE_CONFIGURATION = "unsafe_state_configuration"
     #: A store slot names a driver nothing is registered under.
@@ -172,6 +175,15 @@ class HarnessError(Exception):
             ErrorCode.INCONSISTENT_HOST_VALUE,
             f"The {kind} passed to the harness does not match its own serialised form, "
             "so it was refused.",
+        )
+
+    @classmethod
+    def malformed_tool_call_arguments(cls) -> HarnessError:
+        """Argument text that is not JSON: no approval binds it. Names no
+        value."""
+        return cls(
+            ErrorCode.MALFORMED_TOOL_CALL_ARGUMENTS,
+            "The tool call's arguments are not valid JSON, so no approval can be bound to them.",
         )
 
     @classmethod

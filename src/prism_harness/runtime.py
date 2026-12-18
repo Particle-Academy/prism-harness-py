@@ -81,6 +81,8 @@ from prism_harness.thread_rows import (
     decided_unresolved_ids,
     ended_by_start_row,
     first_decisions,
+    held_approval_ids,
+    held_calls,
     last_tool_step,
     new_results,
     owned_rows,
@@ -2035,7 +2037,7 @@ class AgentRuntime:
                     tool_calls=called,
                     finish_reason="awaiting_approval",
                     pending_approvals=listed,
-                    decided_awaiting_resume=listed == [],
+                    decided_awaiting_resume=listed == [] and not held_approval_ids(now),
                 )
                 # A structured turn that parks answers in the structured shape,
                 # with no document yet, as a spent one does.
@@ -2549,12 +2551,17 @@ class AgentRuntime:
         # it may have run, and it never runs again. A call that needs nobody
         # is not this method's to run.
         busy = started_calls(rows, at)
+        # A call whose request reuses an earlier step's approval id for
+        # another call is gated with NO decision (no approval id here, so no
+        # decision recorded under that id is read for it): answered as any
+        # undecided gated call is, never run.
+        held = held_calls(rows, at) if requested_step(rows) == at else {}
         pending = [
             (row, requested.get(index), index)
             for index, row in enumerate(assistant["tool_calls"])
             if index not in answered
             and index not in busy
-            and (index in requested or mode.needs_approval(row["name"]))
+            and (index in requested or index in held or mode.needs_approval(row["name"]))
         ]
 
         if not pending:
@@ -2942,7 +2949,11 @@ def _awaiting(rows: Sequence[Mapping[str, Any]]) -> bool:
     on: one still undecided, or one decided whose call has no result yet
     (G-387 round 10). Either refuses a runner start while it is answerable,
     so a delegation never voids a decision a person recorded."""
-    return bool(pending_approval_ids(rows)) or bool(decided_unresolved_ids(rows))
+    return (
+        bool(pending_approval_ids(rows))
+        or bool(decided_unresolved_ids(rows))
+        or bool(held_approval_ids(rows))
+    )
 
 
 def _text_of(error: BaseException) -> str:
