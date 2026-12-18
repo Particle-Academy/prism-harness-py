@@ -37,18 +37,33 @@ class HookedDurable(Durable):
 
 
 class HookedEphemeral(MemorySessionStore):
-    """Runs ``on_state_put`` once, INSIDE the next write of a ``:ephemeral`` key."""
+    """Runs ``on_state_put`` once, INSIDE the next write of a ``:ephemeral`` key:
+    for a conditioned write, just before its lease check (a check and its write
+    are one step, so a takeover can land only before it)."""
 
     def __init__(self) -> None:
         super().__init__()
         self.on_state_put: Any = None
 
-    def put(self, key: str, payload: dict[str, Any], ttl_seconds: float | None = None) -> None:
+    def _fire(self, key: str) -> None:
         hook = self.on_state_put if key.endswith(":ephemeral") else None
         if hook is not None:
             self.on_state_put = None
             hook()
+
+    def put(self, key: str, payload: dict[str, Any], ttl_seconds: float | None = None) -> None:
+        self._fire(key)
         super().put(key, payload, ttl_seconds)
+
+    def put_if_lease(
+        self,
+        key: str,
+        payload: dict[str, Any],
+        lease: Any,
+        ttl_seconds: float | None = None,
+    ) -> bool:
+        self._fire(key)
+        return super().put_if_lease(key, payload, lease, ttl_seconds)
 
 
 def rig(durable: MemorySessionStore, ephemeral: MemorySessionStore) -> Rig:
