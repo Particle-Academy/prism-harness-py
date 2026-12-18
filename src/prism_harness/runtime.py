@@ -527,7 +527,7 @@ class AgentRuntime:
 
         Who may cancel is the application's decision: authorize before calling.
         """
-        return session.cancel(run_id, self._events)
+        return session.cancel(run_id, self._events, self)
 
     def lock_ttl(self, session: Session) -> int:
         """How long a held session lock lasts for this session's agent."""
@@ -864,6 +864,7 @@ class AgentRuntime:
             self._pending_now(),
             entry.get("lock_ttl", _RESOLUTION_LOCK_SECONDS),
             entry.get("lock_wait", _RESOLUTION_WAIT_SECONDS),
+            self._announce_cancelled,
         )
         # A cancelled run never resumes (G-285): refused before it begins,
         # with no run, no event and no provider call.
@@ -3084,8 +3085,9 @@ class AgentRuntime:
         if refusal is not None:
             return tool_result_entry(call, refusal)
         # A run cancelled by now (a tool earlier in the step, or this tool's
-        # own handler) starts no job and keeps no record (round 3, F1).
-        if run.ledger.cancelled:
+        # own handler; by the host, or by a person's durable cancel from any
+        # process) starts no job and keeps no record (round 3, F1).
+        if _stopped(run):
             return tool_result_entry(call, RUN_CANCELLED)
         deadline = pending.deadline_seconds
         assert isinstance(deadline, int)
@@ -3122,7 +3124,7 @@ class AgentRuntime:
                 return tool_result_entry(call, NOT_HERE)
             # Again right before the job starts: a cancel between the write
             # and here starts nothing, and the entry is dropped.
-            if run.ledger.cancelled:
+            if _stopped(run):
                 secret.clear()
                 _quietly(forget)
                 return tool_result_entry(call, RUN_CANCELLED)
@@ -3220,7 +3222,16 @@ class AgentRuntime:
         session.tasks().hold_claimed(
             run_id, call_ids[0] if call_ids else None, max(deadlines), workers
         )
-        session.await_tool(run_id, called)
+        if not session.await_tool(run_id, called):
+            # A cancel reached the run while its step ran (G-285): it never
+            # parks. Its held calls settle as cancelled first (each started,
+            # so each may have run), then the run ends cancelled as any
+            # cancelled run does.
+            session.lock(
+                functools.partial(_cancel_held_of, run_id=run_id),
+                *self._locks(session),
+            )
+            raise HarnessError.run_cancelled()
         self._plans.after_turn(session)
         self._settle_child(session, run_id)
         self._trees.finished(session, run_id)
@@ -3317,11 +3328,22 @@ class AgentRuntime:
         text = output if isinstance(output, str) else json.dumps(output)
         now = self._pending_now()
 
+        closed: list[str] = []
+
         def change(live: Session) -> tuple[CompleteOutcome, dict[str, Any] | None]:
             record = live.pending_tool_record()
             index = call_for(record, capability) if record is not None else None
             if record is None or index is None:
                 return CompleteOutcome.UNKNOWN, None
+            # A cancel reached its run (its own, or its run tree's): every
+            # call settles as cancelled, never as this output (G-285).
+            settled_cancelled = _settle_if_cancelled(live, record, closed)
+            if settled_cancelled is not None:
+                return (
+                    CompleteOutcome.ALREADY_DONE
+                    if call_for(settled_cancelled, capability) is not None
+                    else CompleteOutcome.UNKNOWN
+                ), None
             calls = calls_of(record)
             call = calls[index]
             status = call.get("status")
@@ -3341,6 +3363,7 @@ class AgentRuntime:
         outcome, settled = session.lock(
             change, *self._locks(session, self._completion_wait(session))
         )
+        self._announce_cancelled(session, closed)
         if settled is not None:
             self._resume(session, settled)
         return outcome
@@ -3350,58 +3373,70 @@ class AgentRuntime:
         deadline error, and resume the turn once none is left. How many it
         settled."""
         now = self._pending_now()
+        closed: list[str] = []
 
         def change(live: Session) -> tuple[int, dict[str, Any] | None]:
             record = live.pending_tool_record()
-            if record is None or not record.get("held"):
+            if record is None:
+                return 0, None
+            # A cancel reached its run: nothing expires as such, every call
+            # settles as cancelled (G-285).
+            if _settle_if_cancelled(live, record, closed) is not None or not record.get("held"):
                 return 0, None
             count = _expire_overdue(record, now)
             return count, _settle_or_keep(live, record)
 
         count, settled = session.lock(change, *self._locks(session, self._completion_wait(session)))
+        self._announce_cancelled(session, closed)
         if settled is not None:
             self._resume(session, settled)
         return count
 
-    def cancel_awaiting_tool(self, session: Session, run_id: str) -> bool:
-        """Cancel the held tools of run ``run_id`` (G-391.6 F3). Decided and
-        done under the session lock, re-reading the state inside it: a
-        completion or a new turn that landed first wins, and this returns
-        False with nothing written and no event. A busy lock raises, as every
-        other lock failure here does, with nothing written.
+    def settle_cancelled_tools(self, session: Session, run_id: str) -> None:
+        """Settle the held tools of a run WAITING on them (``awaiting_tool``)
+        that a cancel reached (G-391.6 A, G-285), under the session lock:
+        every pending call settles "Tool call was interrupted, it may have
+        run", the held step is recorded, held tasks return to their worker,
+        and the run ends ``cancelled``, announced with ``run.cancelled`` by
+        whichever caller's write ended it. It never resumes; only the hashes
+        stay, so a late completion reads ``already_done``. A run that is not
+        waiting, or not cancelled, is left alone. While another request holds
+        the session lock it raises ``session_locked`` having written nothing.
 
-        - A run waiting on its tools (``awaiting_tool``): every pending call
-          is settled "Tool call was interrupted, it may have run", the held
-          step recorded, held tasks returned to their worker, and the run
-          ends ``cancelled``; ``run.cancel_requested`` (``awaiting_tool``)
-          then ``run.cancelled``.
-        - A run that already ENDED (``failed`` or ``completed``) while its
-          step was held: its HELD TOOLS are cancelled, not the run, which
-          keeps its status. The calls are settled and, only once that
-          returned, the ``held_cancelled`` mark is written to the session's
-          own held-cancel key (bounded to the last 20 runs), all in the lock;
-          then ``run.cancel_requested`` (``ended_holding``) and
-          ``run.held_tools_cancelled``. Never ``run.cancelled``. A settle
-          that raises leaves no mark and emits nothing.
+        Internal: called by :meth:`Session.cancel`."""
+        closed: list[str] = []
 
-        Cancelling an ended run's held tools takes the session lock: while
-        another request holds it, it raises ``HarnessError`` (code
-        ``session_locked``) having written nothing; call it again.
+        def change(live: Session) -> None:
+            if live.run_status(run_id) != "awaiting_tool" or not live.cancel_requested_for(run_id):
+                return
+            record = live.pending_tool_record()
+            if record is not None and record.get("run_id") == run_id:
+                _settle_if_cancelled(live, record, closed)
+            elif live.close_cancelled_awaiting(run_id):
+                closed.append(run_id)
 
-        It NEVER resumes. Only the hashes stay, so a later completion is
-        ``already_done``; a second cancel returns False. This port has no
-        general run cancel yet (G-285)."""
+        session.lock(change, *self._locks(session, self._completion_wait(session)))
+        self._announce_cancelled(session, closed)
+
+    def cancel_held_tools(self, session: Session, run_id: str) -> bool:
+        """Cancel the held tools of run ``run_id``, which had already ENDED
+        (``failed`` or ``completed``, as stored) while its step was held
+        (G-391.6 F3 ruling). Decided and done under the session lock,
+        re-reading the state inside it: a completion or a new turn that
+        landed first wins, and this returns False with nothing written and
+        no event. Its HELD TOOLS are cancelled, not the run, which keeps its
+        status: the calls are settled and, only once that returned, the
+        ``held_cancelled`` mark is written to the session's own held-cancel
+        key (bounded to the last 20 runs), all in the lock; then
+        ``run.cancel_requested`` (``ended_holding``) and
+        ``run.held_tools_cancelled``. Never ``run.cancelled``. A settle that
+        raises leaves no mark and emits nothing. While another request holds
+        the session lock it raises ``session_locked`` having written nothing.
+
+        Internal: called by :meth:`Session.cancel`."""
         identity: dict[str, str | None] = {}
 
-        def ids(live: Session) -> tuple[str | None, str | None]:
-            run = live.run() or {}
-            parent, root = run.get("parent_run_id"), run.get("root_run_id")
-            return (
-                parent if isinstance(parent, str) else None,
-                root if isinstance(root, str) else None,
-            )
-
-        def change(live: Session) -> tuple[str, list[str]] | None:
+        def change(live: Session) -> list[str] | None:
             first = live.pending_tool_record()
             if first is None or first.get("run_id") != run_id or not first.get("held"):
                 return None
@@ -3409,79 +3444,26 @@ class AgentRuntime:
             # completion, a new turn) is what this decides on.
             live._cached_state = None
             record = live.pending_tool_record()
-            if record != first:
+            if record != first or record is None:
                 return None
-            current = live.run()
-            if current is None or current.get("id") != run_id:
+            # The status AS STORED, never the cancel reading of run().
+            if live.run_status(run_id) not in ("failed", "completed"):
                 return None
-            status = current.get("status")
-            if status == "awaiting_tool":
-                state = "awaiting_tool"
-            elif status in ("failed", "completed"):
-                state = "ended_holding"
-            else:
+            if live.cancel_requested_for(run_id):
                 return None
-            parent_id, root_id = ids(live)
+            parent_id, root_id = live._stored_run_tags(run_id)
             identity.update(parent=parent_id, root=root_id)
-            assert record is not None
-            still: list[str] = []
-            for call in calls_of(record):
-                if call.get("status") in ("pending", "starting"):
-                    call["status"], call["output"] = "cancelled", CANCELLED_TEXT
-                    if isinstance(call.get("tool_call_id"), str):
-                        still.append(call["tool_call_id"])
-            _record_held(live, record)
-            # Only the hashes stay (R2), so a late completion reads
-            # already_done; the next request drops the record.
-            live.put_pending_tool_record(
-                {
-                    "run_id": run_id,
-                    "held": [],
-                    "cancelled": True,
-                    "calls": [
-                        {"id": call.get("id"), "hash": call.get("hash"), "status": "cancelled"}
-                        for call in calls_of(record)
-                    ],
-                }
-            )
-            if state == "awaiting_tool":
-                live.cancel_awaiting_run(run_id)
-            else:
-                # Only once the settle has returned: a settle that raised
-                # leaves no mark, and no event is emitted.
-                live.mark_held_cancelled(run_id)
-            return state, still
+            still = _cancel_calls(live, record)
+            # Only once the settle has returned: a settle that raised
+            # leaves no mark, and no event is emitted.
+            live.mark_held_cancelled(run_id)
+            return still
 
-        settled = session.lock(change, *self._locks(session, self._completion_wait(session)))
-        if settled is None:
+        still = session.lock(change, *self._locks(session, self._completion_wait(session)))
+        if still is None:
             return False
-        state, still = settled
         parent_id, root_id = identity.get("parent"), identity.get("root")
-        if state == "ended_holding":
-            # Never run.cancelled: this run's end was already announced.
-            self._emit(
-                RunCancelRequested(
-                    run_id=run_id,
-                    session_key=session.key(),
-                    parent_run_id=parent_id,
-                    root_run_id=root_id,
-                    harness_agent=session.agent,
-                    state=state,
-                    at=_now(),
-                )
-            )
-            self._emit(
-                HeldToolsCancelled(
-                    session_key=session.key(),
-                    run_id=run_id,
-                    parent_run_id=parent_id,
-                    root_run_id=root_id,
-                    harness_agent=session.agent,
-                    tool_call_ids=tuple(still),
-                    at=_now(),
-                )
-            )
-            return True
+        # Never run.cancelled: this run's end was already announced.
         self._emit(
             RunCancelRequested(
                 run_id=run_id,
@@ -3489,21 +3471,39 @@ class AgentRuntime:
                 parent_run_id=parent_id,
                 root_run_id=root_id,
                 harness_agent=session.agent,
-                state=state,
+                state="ended_holding",
                 at=_now(),
             )
         )
         self._emit(
-            RunCancelled(
-                run_id=run_id,
+            HeldToolsCancelled(
                 session_key=session.key(),
+                run_id=run_id,
                 parent_run_id=parent_id,
                 root_run_id=root_id,
                 harness_agent=session.agent,
+                tool_call_ids=tuple(still),
                 at=_now(),
             )
         )
         return True
+
+    def _announce_cancelled(self, session: Session, closed: Sequence[str]) -> None:
+        """``run.cancelled`` for each waiting run whose end this caller's
+        write moved to ``cancelled`` (:meth:`Session.close_cancelled_awaiting`):
+        exactly one caller ever does, for each run."""
+        for run_id in closed:
+            parent_id, root_id = session._stored_run_tags(run_id)
+            self._emit(
+                RunCancelled(
+                    run_id=run_id,
+                    session_key=session.key(),
+                    parent_run_id=parent_id,
+                    root_run_id=root_id,
+                    harness_agent=session.agent,
+                    at=_now(),
+                )
+            )
 
     def pending_tools(self, session: Session) -> list[dict[str, Any]]:
         """The calls this session's turn is waiting on. Never a capability
@@ -3521,12 +3521,13 @@ class AgentRuntime:
         facts = _resume_facts_of(settled.get("resume"), settled.get("tool_names"), session.agent)
         if settled.get("asks") or settled.get("child") or facts is None:
             return
-        session._cached_state = None
-        current = session.run()
+        # The status AS STORED, never the cancel reading of run(); and a run
+        # a cancel reached never resumes.
+        run_id = settled.get("run_id")
         if (
-            current is None
-            or current.get("id") != settled.get("run_id")
-            or current.get("status") != "awaiting_tool"
+            not isinstance(run_id, str)
+            or session.run_status(run_id) != "awaiting_tool"
+            or session.cancel_requested_for(run_id)
         ):
             return
         try:
@@ -3792,18 +3793,32 @@ def _forget_pending(session: Session, nonce: str, ttl: float, wait: float) -> No
     session.lock(change, ttl, wait)
 
 
-def _settle_at_entry(session: Session, now: int, ttl: float, wait: float) -> None:
+def _settle_at_entry(
+    session: Session,
+    now: int,
+    ttl: float,
+    wait: float,
+    announce: Callable[[Session, Sequence[str]], None] | None = None,
+) -> None:
     """Before a new message, a resume or a decision (G-391.6 A), under the
-    session lock: a record whose run never held its step is dropped; calls
-    past their deadline expire; any still pending refuses the request
+    session lock: a run a cancel reached has its calls settled as cancelled
+    and, if it was waiting, its end written (``announce`` is handed the run
+    whose end this wrote); a record whose run never held its step is dropped;
+    calls past their deadline expire; any still pending refuses the request
     (``awaiting_tool``); once none is, the held step is recorded WITHOUT a
     resume, and the request proceeds."""
     if session.pending_tool_record() is None:
         return
+    closed: list[str] = []
 
     def change(live: Session) -> None:
         record = live.pending_tool_record()
         if record is None:
+            return
+        if _settle_if_cancelled(live, record, closed) is not None:
+            # Settled as cancelled: the request proceeds, and the record of
+            # hashes goes with it.
+            live.put_pending_tool_record(None)
             return
         if not record.get("held"):
             live.put_pending_tool_record(None)
@@ -3814,7 +3829,79 @@ def _settle_at_entry(session: Session, now: int, ttl: float, wait: float) -> Non
             raise HarnessError.awaiting_tool()
         _record_held(live, record)
 
-    session.lock(change, ttl, wait)
+    try:
+        session.lock(change, ttl, wait)
+    finally:
+        if closed:
+            if announce is None:
+                source = session._offer_source
+                announce = source._announce_cancelled if isinstance(source, AgentRuntime) else None
+            if announce is not None:
+                announce(session, closed)
+
+
+def _cancel_calls(live: Session, record: Mapping[str, Any]) -> list[str]:
+    """Under the session lock: settle every call of ``record`` still pending
+    (or starting) as cancelled, "Tool call was interrupted, it may have run"
+    (each started, so each may have run), record the held step, return its
+    tasks to their worker, and keep only the hashes, so a late completion
+    reads ``already_done``. The provider ids of the calls it cancelled."""
+    calls = [dict(call) for call in calls_of(dict(record))]
+    still: list[str] = []
+    for call in calls:
+        if call.get("status") in ("pending", "starting"):
+            call["status"], call["output"] = "cancelled", CANCELLED_TEXT
+            if isinstance(call.get("tool_call_id"), str):
+                still.append(call["tool_call_id"])
+    _record_held(live, {**record, "calls": calls})
+    live.put_pending_tool_record(
+        {
+            "run_id": record.get("run_id"),
+            "held": [],
+            "cancelled": True,
+            "calls": [
+                {"id": call.get("id"), "hash": call.get("hash"), "status": "cancelled"}
+                for call in calls
+            ],
+        }
+    )
+    return still
+
+
+def _settle_if_cancelled(
+    live: Session, record: dict[str, Any], closed: list[str]
+) -> dict[str, Any] | None:
+    """Under the session lock: when a cancel reached the run ``record``
+    holds a step for (its own flag, or its run tree's), or settled its calls
+    already, nothing of it settles as a success. Its calls settle as
+    cancelled and, if it waits on them, its end is written ``cancelled``
+    (``closed`` gets its id when this caller's write ended it). Returns the
+    record as kept, or None when no cancel reached the run."""
+    run_id = record.get("run_id")
+    if not isinstance(run_id, str):
+        return None
+    settled = record.get("cancelled") is True and not record.get("held")
+    if not settled and not live.cancel_requested_for(run_id):
+        return None
+    if record.get("held"):
+        _cancel_calls(live, record)
+    if live.close_cancelled_awaiting(run_id):
+        closed.append(run_id)
+    return live.pending_tool_record() or record
+
+
+def _cancel_held_of(live: Session, run_id: str) -> None:
+    """Settle the held calls of run ``run_id`` as cancelled (a cancel that
+    reached it while its step ran)."""
+    record = live.pending_tool_record()
+    if record is not None and record.get("run_id") == run_id and record.get("held"):
+        _cancel_calls(live, record)
+
+
+def _stopped(run: RunContext) -> bool:
+    """Whether the run may not start anything more: a host's own stop, or a
+    person's durable cancel, read now from every process (G-285)."""
+    return run.ledger.cancel_requested() or run.ledger.cancelled
 
 
 def _dicts_of(value: object) -> list[dict[str, Any]]:

@@ -525,28 +525,46 @@ runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
   against the same step cap. A turn sent under your own `RunContext` is
   settled but never resumed automatically: resume it with your context. A
   run with no steps left is settled and not resumed.
-- `expire_pending_tools(session)` settles calls past their deadline;
-  `cancel_awaiting_tool(session, run_id)` ends them "Tool call was
-  interrupted, it may have run" (each had started), emits
-  `run.cancel_requested` (state `awaiting_tool`) and `run.cancelled`, and the
-  run reads `cancelled`, with no resume. A run that ended (`failed` or
-  `completed`) while its step was held still blocks the session; cancel it the
-  same way. Then it is the HELD TOOLS that are cancelled, not the run: it keeps
-  the status it ended with and gains `held_cancelled: True`, and
-  `run.cancel_requested` (state `ended_holding`) is followed by
-  `run.held_tools_cancelled {tool_call_ids}`, never `run.cancelled`. The calls
-  are settled under the session lock and, only once that returned, the mark is
-  written to its own durable key (`<session>:held-cancel:<run_id>`, indexed
-  under `<session>:held-cancel` and bounded to the last 20 runs), never the
-  run row; the two events follow. A settle that raises
-  leaves no mark and emits nothing, and a run id begun again never inherits
-  an earlier run's mark: the mark is bound to the run it was written for, and
-  is cleared when a run with that id begins (a runner start: once confirmed). The cancel decides on what it
-  re-reads inside that lock: if a completion or a new turn landed first it
-  returns False, writes nothing and emits nothing. Cancelling an ended run's
-  held tools takes the session lock: while another request holds it, it raises
-  `HarnessError` (code `session_locked`) having written nothing; call it
-  again. A second cancel returns False. `pending_tools(session)` lists them, never with a hash.
+- `expire_pending_tools(session)` settles calls past their deadline.
+- A waiting run is cancelled with the one durable cancel,
+  `runtime.cancel(session, run_id)` (or `session.cancel(run_id)` from any
+  process): its flag is written, its pending calls end "Tool call was
+  interrupted, it may have run" (each had started), its held step is
+  recorded, and it ends `cancelled` with `run.cancel_requested` (state
+  `awaiting_tool`) then `run.cancelled`, never resuming. While another request
+  holds the session lock, or when no runtime serves the session, the flag
+  stands and whoever reaches the run next (a completion, an expiry, a new
+  request) settles it as cancelled first: once a cancel reached a run, its
+  calls never settle as the job's output, and a late completion reads
+  `already_done`. A cancel that lands while the run's step is still running
+  ends it `cancelled` once it holds its calls, never parked. A run cancelled
+  through its run tree is settled the same way when something reaches it.
+  `run.cancelled` is announced once per run, by whichever caller's write
+  ended it. Whether a waiting run has ended is read from its stored status,
+  never from the cancel reading `session.run()` applies.
+- A run that ended (`failed` or `completed`) while its step was held still
+  blocks the session; cancel it the same way. Then it is the HELD TOOLS that
+  are cancelled, not the run: it keeps the status it ended with and gains
+  `held_cancelled: True`, the outcome is `ok`, and `run.cancel_requested`
+  (state `ended_holding`) is followed by `run.held_tools_cancelled
+  {tool_call_ids}`, never `run.cancelled`. The calls are settled under the
+  session lock and, only once that returned, the mark is written to its own
+  durable key (`<session>:held-cancel:<run_id>`, indexed under
+  `<session>:held-cancel` and bounded to the last 20 runs), never the run
+  row; the two events follow. A settle that raises leaves no mark and emits
+  nothing, and a run id begun again never inherits an earlier run's mark: the
+  mark is bound to the run it was written for, and is cleared when a run with
+  that id begins (a runner start: once confirmed). The cancel decides on what
+  it re-reads inside that lock: if a completion or a new turn landed first it
+  returns `not-running`, writes nothing and emits nothing. While another
+  request holds the session lock it raises `HarnessError` (code
+  `session_locked`) having written nothing; call it again. A second cancel
+  returns `not-running`.
+- Every write such a run makes (its pending-call record, its held step, its
+  status, its held-cancel mark) is fenced by the session's lease: once another
+  worker has taken the session, it writes none of them
+  (`session_lock_lost`). `pending_tools(session)` lists the calls, never with
+  a hash.
 - While a call is pending, a new message, a decision and clearing the thread
   are refused (`awaiting_tool`). Deadlines are 1 second to 1 day (default one
   hour).

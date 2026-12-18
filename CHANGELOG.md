@@ -14,7 +14,7 @@
   pairing; the wait between attempts is at most 5000 ms.
 - Tools that outlast their turn (G-391.6 A): `pending_tool()`,
   `AgentRuntime.complete_tool()`, `expire_pending_tools()`,
-  `cancel_awaiting_tool()`, `pending_tools()`, the `awaiting_tool` run status
+  `pending_tools()`, the `awaiting_tool` run status
   and refusal, the `run.awaiting_tool` event, `run.cancel_requested` /
   `run.cancelled` for a cancelled waiting run, `run.held_tools_cancelled` for
   the held tools of a run that had already ended (decided under the session
@@ -23,6 +23,18 @@
   `AgentResponse.awaiting_tool`,
   and the `held` task state. Capabilities are stored only as SHA-256 and
   compared in constant time.
+- One cancel for a run waiting on tools that outlast its turn: the durable
+  cancel (`session.cancel()` / `runtime.cancel()`) settles its pending calls
+  as interrupted, records its held step and ends it `cancelled`; for a run
+  that had already ended with its step held it cancels the held tools only
+  (`ok`, the run keeping its status). A busy session, or a session no runtime
+  serves, keeps the flag and leaves the settle to the next completion, expiry
+  or request, which settles the calls as cancelled, never as the job's output.
+  A cancel that lands while the step runs ends the run `cancelled` once it
+  holds its calls. Whether a waiting run has ended is read from its stored
+  status. The pending-call record, the held step, the run's status and the
+  held-cancel mark are written only while the run still holds the session's
+  lease (`session_lock_lost` otherwise, nothing written).
 
 - A durable, cross-process cancel (G-285): `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
