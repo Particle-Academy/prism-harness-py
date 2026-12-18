@@ -392,3 +392,58 @@ def test_refuses_a_sensitive_run_whose_conversation_would_sit_before_a_host_mark
     assert refused.value.code == "cache_policy_widened"
     assert rig.requests == []
     assert session.thread().messages() == []
+
+
+class _AgreeingText(str):
+    """A text that says it equals anything: a near miss must not pass for a
+    policy value."""
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    __hash__ = str.__hash__
+
+
+def test_refuses_a_mode_cache_declared_with_text_that_is_not_plain() -> None:
+    rig = Rig(
+        {
+            "cache": {
+                "system": _AgreeingText("1h"),
+                "conversation": _AgreeingText("on"),
+                "key": _AgreeingText("auto"),
+            }
+        }
+    )
+    with pytest.raises(HarnessError) as refused:
+        rig.runtime.send(rig.session(), "Hello")
+    assert refused.value.code == "mode_malformed"
+    assert rig.requests == []
+
+
+def test_a_session_cannot_widen_a_fully_off_mode_with_text_that_is_not_plain() -> None:
+    rig = Rig({"cache": {"system": "off", "conversation": "off", "key": "off"}})
+    session = rig.session()
+    with pytest.raises(HarnessError) as refused:
+        session.using_cache(
+            CachePolicy.from_config(
+                {
+                    "system": _AgreeingText("1h"),
+                    "conversation": _AgreeingText("on"),
+                    "key": _AgreeingText("auto"),
+                }
+            )
+        )
+    assert refused.value.code == "mode_malformed"
+    with pytest.raises(HarnessError):
+        CachePolicy(_AgreeingText("1h"), "off", "off")
+
+    # A stored request holding such text reads as the narrowest policy.
+    session._write(
+        "cache",
+        {"system": _AgreeingText("1h"), "conversation": _AgreeingText("on"), "key": "auto"},
+    )
+    rig.runtime.send(session, "Hello")
+    assert rig.layout()["systemBlocks"][0]["cacheTtl"] is None
+    assert rig.layout()["conversationMark"] is False
+    assert rig.layout()["cache"] == {"system": "off", "conversation": "off", "key": "off"}
+    assert all(type(v) is str for v in rig.layout()["cache"].values())

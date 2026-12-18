@@ -247,3 +247,139 @@ def test_a_row_the_harness_recorded_is_sent_unchanged() -> None:
         if m["type"] == "assistant" and any(c["id"] == "c1" for c in m["tool_calls"])
     ]
     assert step and step[0]["additional_content"] == native
+
+
+#: A server tool's call and result, as a client built on prism-py stores them.
+FOREIGN_PROVIDER_TOOLS: dict[str, Any] = {
+    "provider_tool_calls": [
+        {
+            "id": "srv_1",
+            "type": "server_tool_use",
+            "status": "completed",
+            "data": {"type": "server_tool_use", "id": "srv_1", "name": "web_fetch", "input": {}},
+        }
+    ],
+    "provider_tool_results": [
+        {
+            "type": "web_fetch_tool_result",
+            "tool_use_id": "srv_1",
+            "content": {"type": "document", "text": "From somewhere else."},
+        }
+    ],
+}
+
+HOST_PROVIDER_TOOL_ROWS: dict[str, list[dict[str, Any]]] = {
+    "a note carrying another step's provider tool call and result": [
+        {"type": "assistant", "content": "Checking.", "additional_content": FOREIGN_PROVIDER_TOOLS}
+    ],
+    "a note carrying only a provider tool result": [
+        {
+            "type": "assistant",
+            "content": "Checking.",
+            "additional_content": {
+                "provider_tool_results": FOREIGN_PROVIDER_TOOLS["provider_tool_results"]
+            },
+        }
+    ],
+    "a note carrying only a provider tool call": [
+        {
+            "type": "assistant",
+            "content": "Checking.",
+            "additional_content": {
+                "provider_tool_calls": FOREIGN_PROVIDER_TOOLS["provider_tool_calls"]
+            },
+        }
+    ],
+    "a row with tool calls carrying a provider tool result for another call": [
+        {
+            "type": "assistant",
+            "content": "Checking.",
+            "tool_calls": [{"id": "h1", "name": "shout", "arguments": {}}],
+            "additional_content": {
+                "provider_tool_results": [
+                    {"type": "web_fetch_tool_result", "tool_use_id": "h1", "content": {}},
+                    *FOREIGN_PROVIDER_TOOLS["provider_tool_results"],
+                ]
+            },
+        },
+        {
+            "type": "tool_result",
+            "tool_results": [
+                {"tool_call_id": "h1", "tool_name": "shout", "args": {}, "result": "ok"}
+            ],
+        },
+    ],
+    "a note carrying a provider tool result with no call id": [
+        {
+            "type": "assistant",
+            "content": "Checking.",
+            "additional_content": {
+                "provider_tool_results": [{"type": "web_fetch_tool_result", "content": {}}]
+            },
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize("case", sorted(HOST_PROVIDER_TOOL_ROWS))
+def test_a_host_rows_provider_tool_lists_not_for_its_own_calls_are_not_sent(case: str) -> None:
+    requests = run_with(HOST_PROVIDER_TOOL_ROWS[case])
+
+    assert requests, case
+    for request in requests:
+        assert "From somewhere else." not in str(request.messages), case
+    for rows in sent_rows(requests):
+        assert rows, case
+        for row in rows:
+            assert "provider_tool_results" not in row["additional_content"], case
+            assert "provider_tool_calls" not in row["additional_content"], case
+
+
+def test_a_host_rows_provider_tool_lists_for_its_own_calls_are_sent() -> None:
+    own = {
+        "provider_tool_calls": [{"id": "h1", "type": "server_tool_use", "data": {}}],
+        "provider_tool_results": [
+            {"type": "web_fetch_tool_result", "tool_use_id": "h1", "content": {}}
+        ],
+    }
+    rows: list[dict[str, Any]] = [
+        {
+            "type": "assistant",
+            "content": "Checking.",
+            "tool_calls": [{"id": "h1", "name": "shout", "arguments": {}}],
+            "additional_content": own,
+        },
+        {
+            "type": "tool_result",
+            "tool_results": [
+                {"tool_call_id": "h1", "tool_name": "shout", "args": {}, "result": "ok"}
+            ],
+        },
+    ]
+    requests = run_with(rows)
+
+    for sent in sent_rows(requests):
+        assert sent
+        assert all(row["additional_content"] == own for row in sent)
+
+
+def test_a_row_the_harness_recorded_keeps_its_provider_tool_lists() -> None:
+    session = a_session("guarded")
+    requests: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        if len(requests) == 1:
+            return LlmResponse(
+                text="Fetched.", finish_reason="stop", additional_content=FOREIGN_PROVIDER_TOOLS
+            )
+        return LlmResponse(text="Done.", finish_reason="stop")
+
+    runtime = guarded_runtime(client, {})
+    runtime.send(session, "go")
+    runtime.send(session, "again")
+
+    step = [
+        m for m in requests[1].messages if m["type"] == "assistant" and m["content"] == "Fetched."
+    ]
+    assert step and step[0]["additional_content"] == FOREIGN_PROVIDER_TOOLS

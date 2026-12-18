@@ -614,3 +614,103 @@ def test_caps_the_refused_name_at_128_characters_and_escapes_its_control_charact
 
     # Exact, never a substring: the whole 10 KB name would contain the cap.
     assert str(refused.value) == UNDECLARED.format(name=shown)
+
+
+class _Text(str):
+    pass
+
+
+class _AgreeingText(str):
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    __hash__ = str.__hash__
+
+
+class _Number(int):
+    pass
+
+
+class _Real(float):
+    pass
+
+
+@pytest.mark.parametrize(
+    "declared",
+    [
+        [{"type": _Text("web_fetch_20250910"), "name": "web_fetch"}],
+        [{"type": "web_fetch_20250910", "name": _Text("web_fetch")}],
+        [{"type": "web_fetch_20250910", "name": "web_fetch", "options": {_Text("k"): 1}}],
+        [HostProviderTool(_Text("web_fetch_20250910"), "web_fetch", {})],
+    ],
+    ids=["a type", "a name", "an option key", "an object's type"],
+)
+def test_refuses_a_declaration_whose_names_are_not_plain_text(declared: Any) -> None:
+    rig = Rig({"provider_tools": declared})
+
+    with pytest.raises(HarnessError) as refused:
+        rig.runtime.send(rig.session(), "hello")
+
+    assert refused.value.code == "mode_malformed"
+    assert str(refused.value) == MALFORMED_MODE
+    assert rig.requests == []
+
+
+def test_sends_option_values_only_as_plain_copies() -> None:
+    options = {
+        "text": _AgreeingText("v"),
+        "count": _Number(3),
+        "ratio": _Real(0.5),
+        "flag": True,
+        "nested": {"list": [_Text("a"), _Number(1)]},
+    }
+    rig = Rig(
+        {
+            "provider_tools": [
+                {"type": "web_fetch_20250910", "name": "web_fetch", "options": options}
+            ]
+        }
+    )
+    rig.runtime.send(rig.session(), "hello")
+
+    sent = rig.requests[0].provider_tools[0]["options"]
+    assert sent == {
+        "text": "v",
+        "count": 3,
+        "ratio": 0.5,
+        "flag": True,
+        "nested": {"list": ["a", 1]},
+    }
+    assert type(sent["text"]) is str
+    assert type(sent["count"]) is int
+    assert type(sent["ratio"]) is float
+    assert type(sent["flag"]) is bool
+    assert type(sent["nested"]["list"][0]) is str
+    assert type(sent["nested"]["list"][1]) is int
+
+
+def test_refuses_a_run_naming_its_tools_with_text_that_is_not_plain() -> None:
+    rig = Rig({"provider_tools": [WEB_FETCH, WEB_SEARCH]})
+    session = rig.session()
+
+    with pytest.raises(HarnessError) as refused:
+        session.using_provider_tools([_Text("web_fetch")])
+    assert str(refused.value) == MALFORMED_OVERRIDE
+    assert session.provider_tools() is None
+
+    # A stored override holding such a name reads as the narrowest one.
+    session._write("provider_tools", [_Text("web_fetch")])
+    assert session.provider_tools() == []
+    rig.runtime.send(session, "hello")
+    assert rig.requests[0].provider_tools == []
+
+
+def test_a_run_naming_a_tool_with_text_that_is_not_plain_is_refused_in_the_narrowing_itself() -> (
+    None
+):
+    mode = Rig({"provider_tools": [WEB_FETCH, WEB_SEARCH]}).modes.resolve("chat")
+    from prism_harness.provider_tools import provider_tools_for_run
+
+    with pytest.raises(HarnessError) as refused:
+        provider_tools_for_run(mode, [_AgreeingText("zzz")])
+    assert str(refused.value) == MALFORMED_OVERRIDE
