@@ -12,6 +12,7 @@ Entered at the real seams: ``record_approval`` and ``AgentRuntime.decide``.
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from collections.abc import Callable
@@ -100,12 +101,17 @@ class World:
         )
 
     def stored(self) -> dict[str, bytes]:
-        """Every file the session's stores hold, byte for byte."""
+        """Every file the session's stores hold, byte for byte, but the
+        session lock's own fence record, which every locked call leaves (a
+        decision refused ``approval_not_pending`` leaves it the same)."""
         found: dict[str, bytes] = {}
         for root, _dirs, files in os.walk(self.directory):
             for name in files:
                 path = Path(root) / name
-                found[str(path.relative_to(self.directory))] = path.read_bytes()
+                content = path.read_bytes()
+                if json.loads(content).get("key", "").endswith(":lease"):
+                    continue
+                found[str(path.relative_to(self.directory))] = content
         return found
 
     def decisions(self) -> list[dict[str, Any]]:
