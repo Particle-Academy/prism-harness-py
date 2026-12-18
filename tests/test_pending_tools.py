@@ -26,6 +26,7 @@ import pytest
 
 from prism_harness import (
     AgentRuntime,
+    CancelOutcome,
     FileSessionStore,
     HarnessError,
     HarnessEvent,
@@ -169,7 +170,10 @@ class World:
                 "memory": lambda: self.memory,
                 "files": lambda: FileSessionStore(self.directory),
             },
-            stores={"ephemeral": "memory", "durable": "files"},
+            # Both halves on the files driver, whose lock every process
+            # sharing the directory sees: a cancel is supported (it is
+            # refused ``unsupported`` over a process-local lock).
+            stores={"ephemeral": "files", "durable": "files"},
         )
         self.harness = harness
         self.session = harness.for_(Participant("User", 1)).session("support")
@@ -931,7 +935,7 @@ def test_f3_cancelling_a_run_awaiting_tools_settles_every_call_and_never_resumes
     task = tasks.find("t-1")
     assert task is not None and task.state is TaskState.HELD
 
-    assert runtime.cancel_awaiting_tool(world.session, held.run_id) is True
+    assert runtime.cancel(world.session, held.run_id) is CancelOutcome.OK
 
     # R2 as amended: every held call started, so it may have run.
     assert world.results_for("c1") == ["Tool call was interrupted, it may have run"]
@@ -959,8 +963,8 @@ def test_f3_cancelling_a_run_awaiting_tools_settles_every_call_and_never_resumes
         )
     assert "late" not in json.dumps(world.session.thread().rows())
     # Not twice, and never another run.
-    assert runtime.cancel_awaiting_tool(world.session, held.run_id) is False
-    assert runtime.cancel_awaiting_tool(world.session, "some-other-run") is False
+    assert runtime.cancel(world.session, held.run_id) is CancelOutcome.NOT_RUNNING
+    assert runtime.cancel(world.session, "some-other-run") is CancelOutcome.REFUSED
 
 
 def test_f8_the_conversation_is_not_cleared_while_a_call_is_pending() -> None:
@@ -1205,7 +1209,7 @@ def test_a_run_that_fails_after_its_step_was_held_can_be_cancelled(
         runtime.send(world.session, "next")
     assert refused.value.code == "awaiting_tool"
 
-    assert runtime.cancel_awaiting_tool(world.session, held_run) is True
+    assert runtime.cancel(world.session, held_run) is CancelOutcome.OK
 
     assert world.results_for("c1") == ["Tool call was interrupted, it may have run"]
     assert runtime.complete_tool(world.session, writer.capabilities[0], "late") is (
@@ -1216,7 +1220,7 @@ def test_a_run_that_fails_after_its_step_was_held_can_be_cancelled(
     assert after is not None and after["status"] == "failed"
     assert after["held_cancelled"] is True
     assert _cancel_sequence(world) == ["requested:ended_holding", "held-cancelled:c1"]
-    assert runtime.cancel_awaiting_tool(world.session, held_run) is False
+    assert runtime.cancel(world.session, held_run) is CancelOutcome.NOT_RUNNING
     assert len(client.sent) == 1
     assert world.resumes(held_run) == []
     assert world.session.pending_tools() == []
@@ -1334,7 +1338,7 @@ def test_cancelling_a_run_awaiting_its_tools_emits_the_pair() -> None:
     runtime = world.runtime(Script(calls(("c1", DOC)), done()), writer)
     held = runtime.send(world.session, "go")
 
-    assert runtime.cancel_awaiting_tool(world.session, held.run_id) is True
+    assert runtime.cancel(world.session, held.run_id) is CancelOutcome.OK
 
     assert _cancel_pair(world) == [
         ("run.cancel_requested", "awaiting_tool"),
@@ -1349,7 +1353,7 @@ def test_a_run_that_completed_while_its_step_was_held_keeps_completed() -> None:
     held = runtime.send(world.session, "go")
     world.session.complete_run(held.run_id, "stop")  # simulated: it ended while held
 
-    assert runtime.cancel_awaiting_tool(world.session, held.run_id) is True
+    assert runtime.cancel(world.session, held.run_id) is CancelOutcome.OK
 
     assert _cancel_sequence(world) == ["requested:ended_holding", "held-cancelled:c1,c2"]
     run = world.session.run()
@@ -1357,7 +1361,7 @@ def test_a_run_that_completed_while_its_step_was_held_keeps_completed() -> None:
     assert run["held_cancelled"] is True
     assert world.results_for("c1") == ["Tool call was interrupted, it may have run"]
     assert world.session.pending_tools() == []
-    assert runtime.cancel_awaiting_tool(world.session, held.run_id) is False
+    assert runtime.cancel(world.session, held.run_id) is CancelOutcome.NOT_RUNNING
     for capability in writer.capabilities:
         assert runtime.complete_tool(world.session, capability, "late") is (
             CompleteOutcome.ALREADY_DONE
@@ -1378,17 +1382,30 @@ def _cancel_sequence(world: World) -> list[str]:
     return out
 
 
-@pytest.mark.parametrize("status", ["reaped", "cancelled", "running"])
-def test_only_named_ended_statuses_are_cancelled_as_ended_holding(status: str) -> None:
+@pytest.mark.parametrize(
+    ("status", "outcome", "pair"),
+    [
+        ("reaped", "not-running", []),
+        ("cancelled", "not-running", []),
+        # A run stored ``running`` is cancelled as a running run (the one
+        # durable cancel): its flag is set and it stops at its next check.
+        # Its held tools are not cancelled as ``ended_holding``.
+        ("running", "ok", [("run.cancel_requested", "running")]),
+    ],
+)
+def test_only_named_ended_statuses_are_cancelled_as_ended_holding(
+    status: str, outcome: str, pair: list[tuple[str, object]]
+) -> None:
     world = World()
     writer = Writer()
     runtime = world.runtime(Script(calls(("c1", DOC)), done()), writer)
     held = runtime.send(world.session, "go")
     world.session._finish_run(held.run_id, status, {})
 
-    assert runtime.cancel_awaiting_tool(world.session, held.run_id) is False
+    assert runtime.cancel(world.session, held.run_id).value == outcome
 
-    assert _cancel_pair(world) == []
+    assert _cancel_pair(world) == pair
+    assert not any(isinstance(event, HeldToolsCancelled) for event in world.seen)
     assert [view["status"] for view in world.session.pending_tools()] == ["pending"]
 
 
@@ -1462,7 +1479,7 @@ def test_r4_a_new_run_begun_while_the_cancel_reads_is_never_overwritten(
         world.session.begin_run("run-Y", "chat", "anthropic", "claude-a")
 
     _interleave_after_first_read(monkeypatch, another_process)
-    assert runtime.cancel_awaiting_tool(world.session, held_run) is False
+    assert runtime.cancel(world.session, held_run) is CancelOutcome.NOT_RUNNING
     monkeypatch.undo()
 
     run = world.session.run()
@@ -1489,7 +1506,7 @@ def test_r4_a_completion_that_lands_first_wins_and_the_cancel_does_nothing(
         _settle_or_keep(world.session, record)
 
     _interleave_after_first_read(monkeypatch, a_completion)
-    assert runtime.cancel_awaiting_tool(world.session, held_run) is False
+    assert runtime.cancel(world.session, held_run) is CancelOutcome.NOT_RUNNING
     monkeypatch.undo()
 
     assert world.results_for("c1") == ["the doc"]
@@ -1504,7 +1521,7 @@ def test_r4_the_held_cancel_mark_lives_in_its_own_key(monkeypatch: pytest.Monkey
     world = World()
     runtime, _writer, held_run = _ended_holding(world, monkeypatch)
 
-    assert runtime.cancel_awaiting_tool(world.session, held_run) is True
+    assert runtime.cancel(world.session, held_run) is CancelOutcome.OK
 
     raw = world.session.state().get("run")
     assert isinstance(raw, dict) and "held_cancelled" not in raw
@@ -1531,7 +1548,7 @@ def test_r4_events_are_requested_then_settled_then_held_tools_cancelled(
             order.append("held:" + str(world.results_for("c1")))
 
     world.events.listen(watch)
-    assert runtime.cancel_awaiting_tool(world.session, held_run) is True
+    assert runtime.cancel(world.session, held_run) is CancelOutcome.OK
 
     assert order == [
         "requested:['Tool call was interrupted, it may have run']",
@@ -1559,7 +1576,7 @@ def test_r4_a_busy_session_lock_raises_and_writes_nothing(
     try:
         assert acquired.wait(timeout=20)
         with pytest.raises(HarnessError) as refused:
-            runtime.cancel_awaiting_tool(world.session, held_run)
+            runtime.cancel(world.session, held_run)
         assert refused.value.code == "session_locked"
     finally:
         release.set()
@@ -1572,7 +1589,7 @@ def test_r4_a_busy_session_lock_raises_and_writes_nothing(
     assert _held_cancel_runs(world) == {}
 
     # Nothing was written, so calling it again succeeds.
-    assert runtime.cancel_awaiting_tool(world.session, held_run) is True
+    assert runtime.cancel(world.session, held_run) is CancelOutcome.OK
     assert _held_cancel_runs(world) == {held_run: True}
     assert world.results_for("c1") == ["Tool call was interrupted, it may have run"]
 
@@ -1586,7 +1603,7 @@ def test_r5_held_cancel_marks_are_bounded_to_the_last_twenty_runs(
     cancelled: list[str] = []
     for _ in range(23):
         runtime, _writer, held_run = _ended_holding(world, monkeypatch)
-        assert runtime.cancel_awaiting_tool(world.session, held_run) is True
+        assert runtime.cancel(world.session, held_run) is CancelOutcome.OK
         cancelled.append(held_run)
 
     assert list(_held_cancel_runs(world)) == cancelled[3:]
@@ -1616,7 +1633,7 @@ def test_r5_a_failed_settle_writes_no_mark_and_emits_nothing(
 
     monkeypatch.setattr(runtime_module, "_record_in_run", fails_once)
     with pytest.raises(OSError):
-        runtime.cancel_awaiting_tool(world.session, held_run)
+        runtime.cancel(world.session, held_run)
 
     assert failed[0]
     assert _held_cancel_runs(world) == {}
@@ -1652,7 +1669,7 @@ def test_r5_a_run_that_failed_after_classification_is_cancelled_as_ended_holding
         world.session.fail_run(run_id, "the worker died")
 
     _interleave_after_first_read(monkeypatch, it_failed)
-    assert runtime.cancel_awaiting_tool(world.session, run_id) is True
+    assert runtime.cancel(world.session, run_id) is CancelOutcome.OK
     monkeypatch.undo()
 
     kinds = [HarnessEvents.to_dict(event) for event in world.seen[before:]]
@@ -1669,7 +1686,7 @@ def test_r5_a_reused_run_id_never_inherits_a_held_cancel_mark(
 ) -> None:
     world = World()
     runtime, _writer, held_run = _ended_holding(world, monkeypatch)
-    assert runtime.cancel_awaiting_tool(world.session, held_run) is True
+    assert runtime.cancel(world.session, held_run) is CancelOutcome.OK
     world.session.put_pending_tool_record(None)
 
     world.session.lock(
@@ -1690,7 +1707,7 @@ def _marked_ended_run(world: World, monkeypatch: pytest.MonkeyPatch) -> str:
     """A run whose held tools were cancelled after it ended, its cancelled
     record dropped so the session is free for another run."""
     runtime, _writer, held_run = _ended_holding(world, monkeypatch)
-    assert runtime.cancel_awaiting_tool(world.session, held_run) is True
+    assert runtime.cancel(world.session, held_run) is CancelOutcome.OK
     world.session.put_pending_tool_record(None)
     return held_run
 
