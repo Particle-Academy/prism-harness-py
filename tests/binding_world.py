@@ -101,6 +101,9 @@ class World:
         self.harness = PrismHarness(
             drivers={"files": lambda: FileSessionStore(directory)},
             stores={"ephemeral": "files", "durable": "files"},
+            # The runtime serving its sessions: a step a host parks records
+            # what it supplies (G-493).
+            runtime=self.runtime,
         )
         self.runner = SubagentRunner(self.harness, self.runtime)
         self.context = RunContext.root(PARENT_RUN, RunBudget(8))

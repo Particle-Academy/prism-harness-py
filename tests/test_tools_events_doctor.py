@@ -64,13 +64,14 @@ def test_star_resolves_everything_it_can_produce() -> None:
     assert sorted(registry.resolve(["*"])) == ["a", "b"]
 
 
-def test_refuses_a_name_it_cannot_produce_rather_than_dropping_it() -> None:
-    # A mode that lists a tool it cannot get is a misconfiguration, and dropping
-    # it quietly would leave a run wondering why the model never called it.
+def test_drops_a_name_it_cannot_produce_and_refuses_it_only_when_strict() -> None:
+    # As the reference resolves: a name no source supplies is left out, never
+    # granted; ``strict=True`` refuses it instead.
     registry = ToolRegistry().register(FakeTool("search"))
 
+    assert registry.resolve(["ghost"]) == {}
     with pytest.raises(HarnessError) as caught:
-        registry.resolve(["ghost"])
+        registry.resolve(["ghost"], strict=True)
 
     assert caught.value.code == "tool_not_available"
 

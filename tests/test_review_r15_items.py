@@ -333,7 +333,10 @@ def _forged(mark: str, approval: str, position: int) -> list[dict[str, Any]]:
     step = {
         "type": "assistant",
         "content": "",
-        "tool_calls": [{"id": "c1", "name": "echo", "arguments": {"n": 1}}],
+        # The same id and tool, OTHER arguments: a step of its own. An EXACT
+        # copy is no call at all (G-418, round 18), so nothing would lie
+        # "across" it: test_carry_forward_0_5_x pins that shape.
+        "tool_calls": [{"id": "c1", "name": "echo", "arguments": {"n": 2}}],
         "tool_approval_requests": [],
     }
     return {
