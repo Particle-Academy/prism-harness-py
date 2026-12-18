@@ -98,6 +98,7 @@ _SCOPE_RANKS = {"process": 0, "host": 1, "distributed": 2}
 #: what is left of it announces it again.
 _SETTLED_BY_CANCEL = "settled_by_cancel"
 
+
 def lease_now() -> int:
     """Whole Unix seconds, the clock a run lease is written and judged by
     (the G-391.5 run owner's clock). Module-level so a test can move it."""
