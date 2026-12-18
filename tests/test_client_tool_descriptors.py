@@ -15,6 +15,8 @@ import tempfile
 import types
 from typing import Any
 
+import pytest
+
 from prism_harness import (
     AgentRuntime,
     FileSessionStore,
@@ -437,3 +439,64 @@ def test_an_ungated_tool_still_runs_exactly_once_through_the_harness() -> None:
     assert world.effects["open"] == 1
     assert response.tool_calls == ["open"]
     assert response.text == "done"
+
+
+class _Text(str):
+    """A ``str`` subclass carrying a way back to its tool, whose ``__str__``
+    hands itself back: copied with base ``str`` methods, it leaves both
+    behind."""
+
+    owner: object = None
+
+    def __str__(self) -> str:
+        return self
+
+
+def _text(value: str, owner: object) -> _Text:
+    text = _Text(value)
+    text.owner = owner
+    return text
+
+
+class _SubclassTool:
+    def __init__(self, effects: dict[str, int]) -> None:
+        self._effects = effects
+        self.name = _text("sub", self)
+        self.description = _text("Described by a subclass.", self)
+
+    def handle(self, args: dict[str, Any]) -> str:
+        self._effects["sub"] = self._effects.get("sub", 0) + 1
+        return "sub ran"
+
+
+def _sent_tools(tool: object, wrap: bool) -> tuple[Any, ...]:
+    registry = ToolRegistry().register(tool)  # type: ignore[arg-type]
+    authorizer = (
+        ToolAuthorizer(enabled=True, offer=lambda *_: True, call=lambda *_: True) if wrap else None
+    )
+    seen: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        seen.append(request)
+        return LlmResponse(text="done", finish_reason="stop")
+
+    modes = ModeRegistry({"default": "m", "modes": {"m": {"tools": ["sub"], "max_steps": 2}}})
+    runtime = AgentRuntime(client=client, modes=modes, tools=registry, authorizer=authorizer)
+    session = a_session()
+    session.using_mode("m")
+    runtime.send(session, "hi")
+    return seen[0].tools
+
+
+@pytest.mark.parametrize("wrap", [False, True], ids=["plain", "authorizer-wrapped"])
+def test_a_tool_name_and_description_reach_the_client_as_base_str_only(wrap: bool) -> None:
+    effects: dict[str, int] = {}
+    (descriptor,) = _sent_tools(_SubclassTool(effects), wrap=wrap)
+
+    assert type(descriptor.name) is str
+    assert descriptor.name == "sub"
+    assert type(descriptor.description) is str
+    assert descriptor.description == "Described by a subclass."
+    assert not hasattr(descriptor.name, "owner")
+    assert not hasattr(descriptor.description, "owner")
+    assert effects == {}
