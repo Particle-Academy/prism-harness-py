@@ -414,7 +414,7 @@ class Session:
         the runner's address for a child, whatever was or was not saved with it
         (an earlier release saved less), else its DURABLE child records. Never
         a run context or a run slot: a host resuming a parked child supplies
-        none, and is still resuming a child (G-479, the reference's
+        none, and is still resuming a child (the reference's
         ``Session::isLinkedChild()``).
 
         Internal: read by the runtime."""
@@ -1055,7 +1055,7 @@ class Session:
         }
         if provisional:
             member[_PROVISIONAL] = run_id
-        # The run this one continues (G-500): the run the slot held, when that
+        # The run this one continues: the run the slot held, when that
         # run had stopped. Read when an approval's run has no record left. A
         # run parked on approvals stays ``running`` in this port, so the
         # thread's paused step says it stopped.
@@ -1252,7 +1252,7 @@ class Session:
 
             newest = sorted(runs.items(), key=order, reverse=True)
             # One run that ended failed while resolving approvals the thread is
-            # still parked on is never dropped either (G-500), the NEWEST, ONE
+            # still parked on is never dropped either, the NEWEST, ONE
             # per parked run however many there are: its failed mark is what
             # keeps those approvals from running on a later resume, and a
             # flood of failed resolvers (forged or not) keeps the record
@@ -1309,7 +1309,7 @@ class Session:
         try:
             self._finish_run(run_id, "failed", {"failure": failure})
         finally:
-            # Kept DURABLY by run id beside its run tree (G-500): an approval
+            # Kept DURABLY by run id beside its run tree: an approval
             # decided into this run never runs on a later resume, whatever the
             # thread kept of the failed run's own answers.
             self._update_run_record(run_id, {"ended": "failed"})
@@ -1317,7 +1317,7 @@ class Session:
 
     def approvals_ended_failed(self, asked_run_id: str) -> bool:
         """Whether the approvals asked in run ``asked_run_id`` were decided
-        into a run that has since ended failed (G-500): the asking run itself,
+        into a run that has since ended failed: the asking run itself,
         or a run that took up resolving them (:meth:`remember_resolving`).
         Read from the durable run record, or from the run slot while it still
         holds that run.
@@ -1338,10 +1338,14 @@ class Session:
         return False
 
     def approvals_unaccounted(
-        self, asked_run_id: str, run_id: str, step_mark: str | None = None
+        self,
+        asked_run_id: str,
+        run_id: str,
+        step_mark: str | None = None,
+        stamped: bool = False,
     ) -> bool:
         """Whether the approvals asked in run ``asked_run_id`` cannot be
-        accounted for by run ``run_id``, about to run one (G-500), so it must
+        accounted for by run ``run_id``, about to run one, so it must
         not: the asking run has no record left and is not the run ``run_id``
         continues, or another run already took them up (and, the step still
         being open, did not finish them).
@@ -1355,6 +1359,10 @@ class Session:
             not isinstance(asked, dict) or asked.get("park_mark") != step_mark
         ):
             return True
+        # One this build parked (``stamped``) but left unmarked is never
+        # legacy.
+        if stamped and step_mark is None:
+            return True
         if not isinstance(asked, dict):
             current = runs.get(run_id)
             return not isinstance(current, dict) or current.get("continues") != asked_run_id
@@ -1364,7 +1372,7 @@ class Session:
     def remember_resolving(self, run_id: str, asked_run_id: str) -> None:
         """Record DURABLY, before it runs any of them, that run ``run_id`` is
         resolving the approvals asked in run ``asked_run_id``, and on the
-        asking run that ``run_id`` took them up (G-500): if it then ends
+        asking run that ``run_id`` took them up: if it then ends
         failed, those approvals end with it, and no other run takes them up.
 
         Internal: written by the runtime before an approved call runs."""
