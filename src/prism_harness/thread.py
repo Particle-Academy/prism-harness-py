@@ -21,6 +21,8 @@ from prism_harness.thread_rows import (
     UNSUPPLIED_AT_PARK,
     as_ran,
     bound_step,
+    decisions_as_history,
+    is_decision_row,
     is_only_a_copy,
     is_tool_step,
     paired_requests,
@@ -161,8 +163,10 @@ class ThreadMessage:
     run_id: str | None
     recorded_at: str
     #: Whether the harness itself wrote the row, through its private in-run
-    #: write (or as the denial a superseding write made it write): the only
-    #: rows whose harness marks count. Never set by a caller.
+    #: write (or as the denial a superseding write made it write, or as the
+    #: decision row ``record_approval`` and ``AgentRuntime.decide`` write):
+    #: the only rows whose harness marks count, and the only rows whose
+    #: approvals let a call run. Never set by a caller.
     written_by_harness: bool = False
 
 
@@ -319,15 +323,30 @@ class Thread:
         """
         return self._append(messages, run_id, None)
 
-    def _record_fenced(
+    def _record_decisions(
         self, messages: Sequence[dict[str, Any]], run_id: str | None
     ) -> list[ThreadMessage]:
         """:meth:`record`, fenced by the lease this context holds on the
         thread's session (the session lock's, or a live turn's run lease),
         when it holds one: the check that the lease is still ours and the
         write are one step, and a lapsed holder writes nothing
-        (``session_lock_lost``). A decision is recorded this way."""
-        return self._append(messages, run_id, None, None, _LEASES.get().get(self._key))
+        (``session_lock_lost``).
+
+        The harness's OWN decision write: each
+        row of decisions and nothing else (:func:`~prism_harness.thread_rows.is_decision_row`)
+        is stored as written by the harness. Only such a row's approvals let
+        a call run; an approval in any other row is read as history
+        (:func:`~prism_harness.thread_rows.decisions_as_history`).
+
+        Internal, and scoped to exactly this one record call, as
+        :func:`_record_in_run` is: travels as an argument of this write,
+        never as ambient state a host write made during it could share.
+        Called only by the harness's decision write
+        (:func:`~prism_harness.runtime.record_approval`,
+        :meth:`~prism_harness.runtime.AgentRuntime.decide`)."""
+        return self._append(
+            messages, run_id, None, None, _LEASES.get().get(self._key), decided=True
+        )
 
     def _append(
         self,
@@ -336,9 +355,15 @@ class Thread:
         inside: str | None,
         guard: Guard | None = None,
         fence: Fence | None = None,
+        decided: bool = False,
     ) -> list[ThreadMessage]:
         if not messages and guard is None:
             return []
+
+        def harness(row: Mapping[str, Any]) -> bool:
+            # The runtime's in-run write, or the harness's own decision row.
+            return inside is not None or (decided and is_decision_row(row))
+
         # Every row copied ONCE to the plain data a store keeps, here at the
         # entry: every check below, and the write, use only that copy (a
         # value that is not plain data is refused, with nothing written).
@@ -378,8 +403,8 @@ class Thread:
                 read = without_copied_calls(
                     [
                         *readable,
-                        *(_flagged(done, inside is not None) for done in batch_in),
-                        _flagged(shaped, inside is not None),
+                        *(_flagged(done, harness(done)) for done in batch_in),
+                        _flagged(shaped, harness(shaped)),
                     ]
                 )[-1]
                 batch_in.append(_with_offer(shaped, read, offered))
@@ -388,14 +413,19 @@ class Thread:
             # Every identifier as it is STORED, right before the write.
             for row in batch_in:
                 stored_ids_exact(row)
-            as_read = [_flagged(row, inside is not None) for row in _indexed(batch_in, positions)]
+            as_read = [
+                _flagged(row, harness(given))
+                for row, given in zip(_indexed(batch_in, positions), batch_in, strict=True)
+            ]
             original = {id(read): given for read, given in zip(as_read, batch_in, strict=True)}
             # Each row with whether the HARNESS wrote it: the runtime's own
             # rows, and the denials a superseding write makes the harness
             # write whoever triggered it (G-387 round 16): the only rows
             # whose marks count. A caller's own rows never.
             batch = [
-                (original[id(row)], inside is not None) if id(row) in original else (row, True)
+                (original[id(row)], harness(original[id(row)]))
+                if id(row) in original
+                else (row, True)
                 for row in superseding_denials(
                     [(row, _owner_run(entry)) for row, entry in zip(readable, listed, strict=True)],
                     as_read,
@@ -422,9 +452,9 @@ class Thread:
                     "run_id": run_id,
                     "recorded_at": recorded_at,
                     # The harness's own write, and only that.
-                    **({WRITTEN_BY_HARNESS: True} if harness else {}),
+                    **({WRITTEN_BY_HARNESS: True} if by_harness else {}),
                 }
-                for index, (message, harness) in enumerate(batch)
+                for index, (message, by_harness) in enumerate(batch)
             ]
             document = {**stored, "messages": [*existing, *appended]}
             _put_fenced(self._store, self._key, document)
@@ -508,10 +538,18 @@ def _readable(listed: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     the harness did not write, its own keys (:data:`_STEP_MARKS` and each
     request's binding,
     :data:`~prism_harness.thread_rows.CALL_BINDING`) read as absent: a request
-    with no binding binds its own step's call by position."""
+    with no binding binds its own step's call by position. On every row the
+    harness did not write, each approval reads as a denial giving
+    :data:`~prism_harness.thread_rows.HISTORY_APPROVAL_RESULT`
+    (:func:`~prism_harness.thread_rows.decisions_as_history`): only a
+    decision the harness recorded lets a call run."""
     rows = _indexed([entry["message"] for entry in listed], [_position(e) for e in listed])
     flagged = [
-        _flagged(row, entry.get(WRITTEN_BY_HARNESS) is True)
+        _flagged(row, True)
+        if entry.get(WRITTEN_BY_HARNESS) is True
+        # Only a decision the harness recorded authorizes a call: an approval
+        # in any row it did not write is kept as history, read as a denial.
+        else decisions_as_history(_flagged(row, False))
         for row, entry in zip(rows, listed, strict=True)
     ]
     # A host's exact copy of a call is no call, for every reader (G-418).

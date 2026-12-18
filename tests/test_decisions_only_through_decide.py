@@ -37,7 +37,9 @@ from prism_harness import (
     tool_result_row,
 )
 from prism_harness.events import ToolApproved, ToolDenied
+from prism_harness.thread_rows import HISTORY_APPROVAL_RESULT
 
+#: The reference's text, byte for byte.
 HISTORY = "Not run: this call's approval was recorded as history, not decided through the harness."
 MODES = ModeRegistry(
     {
@@ -270,3 +272,7 @@ def test_a_host_denial_after_a_harness_approval_still_revokes_it() -> None:
 
     assert world.counts == {"bravo": 1}
     assert world.outcomes() == {"alpha": ["No."], "bravo": ["bravo:"]}
+
+
+def test_the_history_text_is_the_reference_text() -> None:
+    assert HISTORY_APPROVAL_RESULT == HISTORY

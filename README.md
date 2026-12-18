@@ -537,6 +537,14 @@ pending call with no decision is refused with "No approval response provided".
 A call that has a result never runs again. Who may approve is your application's
 decision: authorize before calling `record_approval()`.
 
+Only a decision recorded through `record_approval()` or `runtime.decide()` lets
+a call run. An approval inside a row you record yourself with
+`session.thread().record()` (a tool result row's `tool_approval_responses`, a
+row's single `tool_approval_response` field, or a `tool_approval_response` row)
+is kept as history: on resume the call it answers is not run, and reads "Not
+run: this call's approval was recorded as history, not decided through the
+harness.". A denial in such a row still denies.
+
 Only a resume (an empty prompt) acts on decisions. A step is SUPERSEDED by a
 new message, by a later assistant step with tool calls, or by an assistant or
 user row recorded outside the runs that own it (the run that recorded it and

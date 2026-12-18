@@ -95,6 +95,11 @@
 
 ### Changed
 
+- **Behaviour change:** only a decision recorded through `record_approval` or
+  `AgentRuntime.decide` lets a call run. An approval inside a row the host
+  records is kept as history and the call is answered not run, with "Not run:
+  this call's approval was recorded as history, not decided through the
+  harness."; a denial in such a row still denies.
 - A mode, or a send's own tool list, that names a tool no source supplies
   now offers the tools that are supplied, as the reference does. It raised
   `HarnessError` coded `tool_not_available` before. Inside an agent

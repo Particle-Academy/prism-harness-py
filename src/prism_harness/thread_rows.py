@@ -28,6 +28,7 @@ __all__ = [
     "ANSWERS_STEP",
     "CALL_BINDING",
     "ENDED_BY_START",
+    "HISTORY_APPROVAL_RESULT",
     "INTERRUPTED_RESULT",
     "REPEATED_CALL_ID",
     "STARTED",
@@ -1842,6 +1843,61 @@ INTERRUPTED_RESULT = "Tool call was interrupted, it may have run"
 #: The one outcome of a call the harness never started: its started row
 #: could not be written, so it did not run (G-387 round 17).
 NOT_STARTED_RESULT = "Not run: the call could not be started."
+
+#: What a call reads when the approval it was given was written into the
+#: thread other than through the harness's own decision write
+#: (:func:`~prism_harness.runtime.record_approval`,
+#: :meth:`~prism_harness.runtime.AgentRuntime.decide`): kept as history, it
+#: authorizes nothing. The PHP reference's text, the same in every language.
+HISTORY_APPROVAL_RESULT = (
+    "Not run: this call's approval was recorded as history, not decided through the harness."
+)
+
+
+def decisions_as_history(row: dict[str, Any]) -> dict[str, Any]:
+    """``row`` (a row the harness did NOT write) with every approval it
+    carries read as a denial giving :data:`HISTORY_APPROVAL_RESULT`, in every
+    shape a decision is stored in: a ``tool_approval_responses`` list, a
+    single ``tool_approval_response`` field, and a ``tool_approval_response``
+    row's own fields. Only a decision the harness recorded authorizes a call;
+    a denial stays as it is (it can only stop a call). Unchanged rows are the
+    same object."""
+    out = row
+    listed = row.get("tool_approval_responses")
+    if isinstance(listed, list) and any(_approves(item) for item in listed):
+        out = {
+            **out,
+            "tool_approval_responses": [
+                _as_history(item) if _approves(item) else item for item in listed
+            ],
+        }
+    single = row.get("tool_approval_response")
+    if isinstance(single, dict) and _approves(single):
+        out = {**out, "tool_approval_response": _as_history(single)}
+    if row.get("type") == "tool_approval_response" and _approves(row):
+        out = _as_history(out)
+    return out
+
+
+def _approves(value: object) -> bool:
+    return isinstance(value, dict) and value.get("approved") is True
+
+
+def _as_history(decision: dict[str, Any]) -> dict[str, Any]:
+    return {**decision, "approved": False, "reason": HISTORY_APPROVAL_RESULT}
+
+
+def is_decision_row(row: Mapping[str, Any]) -> bool:
+    """Whether ``row`` is a row of decisions and nothing else, the shape the
+    harness's own decision write records: a tool result row with no results
+    and at least one decision."""
+    return (
+        row.get("type") == "tool_result"
+        and isinstance(row.get("tool_results"), list)
+        and not row["tool_results"]
+        and bool(_dicts(row.get("tool_approval_responses")))
+    )
+
 
 #: The read-only flag :meth:`~prism_harness.thread.Thread.rows` puts on a
 #: tool result row the harness itself wrote (under its private in-run

@@ -3167,7 +3167,7 @@ def _record_decision(
 
         # Fenced by the lock's lease (the PHP review's decision shape): a
         # holder whose lease lapsed after its pending check writes nothing.
-        live.thread()._record_fenced(
+        live.thread()._record_decisions(
             [
                 tool_result_row(
                     [],
