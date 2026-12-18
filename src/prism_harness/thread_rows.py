@@ -23,6 +23,7 @@ from typing import Any, ParamSpec, TypeVar
 
 from prism_harness.tool_arguments import arguments_as_json, usable_arguments
 from prism_harness.tool_policy import args_digest
+from prism_harness.wire_ids import with_wire_ids
 
 __all__ = [
     "ANSWERS_STEP",
@@ -41,6 +42,7 @@ __all__ = [
     "last_tool_step",
     "placed_rows",
     "placed_view",
+    "request_view",
     "requested_step",
     "thread_view",
     "tool_result_entry",
@@ -234,6 +236,36 @@ def placed_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return _placed(rows, open_tail=False)
 
 
+def request_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """What a request SENDS: :func:`placed_view`, then every call under a
+    wire id no earlier row of the request used, each result with its own
+    call's wire ids (:mod:`prism_harness.wire_ids`). Raises
+    :class:`~prism_harness.errors.HarnessError` ``duplicate_tool_call_id``,
+    before anything is sent, when a result cannot be paired with exactly one
+    call. The rows as stored, and every reader, keep the original ids.
+
+    A user row is sent in the reference's form: with its additional content
+    and attributes, empty (``[]``, as the reference writes an empty list),
+    when it was stored without them, as a turn with no attachments is. A
+    running turn's request and the replay of the same rows send the same
+    row; the stored row never changes."""
+    return [_user_row_as_sent(row) for row in with_wire_ids(placed_view(rows))]
+
+
+def _user_row_as_sent(row: dict[str, Any]) -> dict[str, Any]:
+    if row.get("type") != "user" or (
+        "additional_content" in row and "additional_attributes" in row
+    ):
+        return row
+    return {
+        "type": row["type"],
+        "content": row.get("content", ""),
+        "additional_content": [],
+        "additional_attributes": [],
+        **row,
+    }
+
+
 #: Set while :func:`placed_rows` / :func:`placed_view` build what a reader
 #: and a request are shown: a call with unusable arguments is shown as
 #: stored (:func:`as_stored_call`). Every other reader keeps reading
@@ -318,6 +350,9 @@ def _assigned(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     out: list[Mapping[str, Any]] = []
     step: list[dict[str, Any]] | None = None
     matched: dict[int, dict[str, Any]] = {}
+    # By out index, each kept result's tool name AS STORED, and its step.
+    names: dict[int, list[str]] = {}
+    steps: dict[int, list[dict[str, Any]]] = {}
     for row in placed:
         if row.get("type") == "assistant" and is_tool_step(row):
             normalised = _normalise(row, [])
@@ -332,11 +367,15 @@ def _assigned(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
         normalised = _normalise(row, [])
         entries = normalised["tool_results"] if normalised is not None else []
         kept: list[Any] = []
+        stored_names: list[str] = []
         assigned = _assign_row(step, entries, matched)
         for stored, entry, at in zip(_dicts(raw), entries, assigned, strict=True):
             if at is None or at in matched:
                 continue
             matched[at] = entry
+            stored_names.append(
+                stored["tool_name"] if isinstance(stored.get("tool_name"), str) else ""
+            )
             call = step[at]
             # Sent as its call's: the call's ids AND its tool name (G-387
             # round 18, A11), so a result the id-only last resort paired is
@@ -349,7 +388,126 @@ def _assigned(placed: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
                     "tool_call_result_id": _nullable_text(call.get("result_id")),
                 }
             )
+        names[len(out)] = stored_names
+        steps[len(out)] = step
         out.append({**row, "tool_results": kept})
+    return _runs_in_call_order(out, names, steps)
+
+
+#: The rows one fold merges into one result row: results and decisions, with
+#: a 0.1.0 approval request row (no row of its own once read) between them.
+_RUN_MEMBERS = ("tool_result", "tool_approval_response")
+_RUN_TRANSPARENT = ("tool_approval_request",)
+
+
+def _runs_in_call_order(
+    out: list[Mapping[str, Any]],
+    names: Mapping[int, list[str]],
+    steps: Mapping[int, list[dict[str, Any]]],
+) -> list[Mapping[str, Any]]:
+    """Each run of result rows the fold merges (:func:`_folded`) with its
+    step's results in call order (:func:`_call_order`), by the tool names the
+    results were STORED with. A reordered run carries all its results on its
+    first result row, which the fold keeps first. A run holding a result row
+    the assignment did not cut (a 0.1.0 row) keeps its row order."""
+    at = 0
+    while at < len(out):
+        if out[at].get("type") not in _RUN_MEMBERS:
+            at += 1
+            continue
+        members: list[int] = []
+        plain = True
+        end = at
+        while end < len(out):
+            kind = out[end].get("type")
+            if kind in _RUN_TRANSPARENT:
+                end += 1
+                continue
+            if kind not in _RUN_MEMBERS:
+                break
+            if end in names:
+                members.append(end)
+            elif kind == "tool_result":
+                plain = False
+            end += 1
+        if plain and members:
+            entries = [entry for m in members for entry in out[m]["tool_results"]]
+            stored = [name for m in members for name in names[m]]
+            order = _call_order(steps[members[0]], entries, stored)
+            if order is not None:
+                out[members[0]] = {
+                    **out[members[0]],
+                    "tool_results": [entries[k] for k in order],
+                }
+                for m in members[1:]:
+                    out[m] = {**out[m], "tool_results": []}
+        at = end
+    return out
+
+
+def _call_order(
+    calls: Sequence[Mapping[str, Any]],
+    results: Sequence[Mapping[str, Any]],
+    stored: Sequence[str],
+) -> list[int] | None:
+    """The order to send one step's ``results`` in, by index, or None to keep
+    their row order (reorder rule v2, the same in every language).
+
+    Only a step whose call ids repeat is reordered. A result whose id has one
+    call in the step goes to that call. Where the id repeats, the results
+    with that id and the tool name they were STORED with (``stored``; ``""``
+    for none) fill the step's calls with that id and name in row order. A
+    result is unplaceable when its id repeats and it has no name, when no
+    call has its id, or when its (id, name) group has more results than
+    calls; then the whole step keeps its row order. The sort is stable, and
+    arguments never decide it. The wire pairing then pairs in order and
+    refuses any contradiction (:mod:`prism_harness.wire_ids`)."""
+    ids = [_text(call.get("id")) for call in calls]
+    if len(set(ids)) == len(ids):
+        return None
+    filled: dict[tuple[str, str | None], int] = {}
+    places: list[int] = []
+    for result, name in zip(results, stored, strict=True):
+        wanted = _text(result.get("tool_call_id"))
+        with_id = [i for i, id_ in enumerate(ids) if id_ == wanted]
+        if not with_id or (len(with_id) > 1 and name == ""):
+            return None
+        group = (
+            with_id
+            if len(with_id) == 1
+            else [i for i in with_id if _text(calls[i].get("name")) == name]
+        )
+        key = (wanted, None if len(with_id) == 1 else name)
+        taken = filled.get(key, 0)
+        if taken >= len(group):
+            return None
+        filled[key] = taken + 1
+        places.append(group[taken])
+    order = sorted(range(len(places)), key=lambda k: (places[k], k))
+    return None if order == list(range(len(places))) else order
+
+
+def results_in_call_order(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The reorder alone (:func:`_call_order`) over rows as given, each tool
+    result row against the latest step with calls before it, by the tool
+    names the rows carry: what the shared wire-id vectors pin, before the
+    wire ids. The rows given are never modified."""
+    step: list[dict[str, Any]] | None = None
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        listed = row.get("tool_calls")
+        if row.get("type") == "assistant" and isinstance(listed, list) and listed:
+            step = _dicts(listed)
+        results = row.get("tool_results")
+        if row.get("type") != "tool_result" or step is None or not isinstance(results, list):
+            out.append(dict(row))
+            continue
+        entries = _dicts(results)
+        stored = [e["tool_name"] if isinstance(e.get("tool_name"), str) else "" for e in entries]
+        order = _call_order(step, entries, stored) if len(entries) == len(results) else None
+        out.append(
+            dict(row) if order is None else {**row, "tool_results": [entries[k] for k in order]}
+        )
     return out
 
 

@@ -1,0 +1,301 @@
+"""Wire ids: every tool call a request sends under an id no earlier row of the
+request used (harness-thread-rows 0.10.0; the shared vectors in prism-parity
+``tools/harness-wire-ids``), so a provider that requires unique tool call ids
+accepts every request of the session.
+
+One USED set per request, filled oldest row first with every id the request
+emits: call ids, result ids, Responses item ids and call ids. The first
+occurrence of an id is sent as stored. A later call whose id is in USED is
+sent under the first candidate not in USED, for n = 1, 2, 3, ...: ``<id>_<n>``
+when the id is entirely in ``[A-Za-z0-9_-]`` and the candidate is at most 64
+characters; otherwise ``<p>_<h>`` (see :func:`_candidate`). A call whose
+result id equals its id keeps the two equal; a Responses item id and call id
+are each renamed by the same rule, so the item id keeps its ``fc_`` prefix.
+
+Each result is sent with its call's wire ids. Results that share an id answer
+that id's calls of the turn IN ORDER, never re-paired by what they carry; one
+whose own tool name or arguments are not its in-order call's is refused (a
+result with absent or empty arguments makes no claim through them). A result
+pairs only with the calls of the latest turn: a run of assistant rows with
+tool calls that only a tool-result row ends. A result naming no call of its
+turn is sent under its own id unless an earlier row used it. An ambiguous
+pairing (a turn's id with fewer or more results than calls, a result naming
+an earlier turn's call, a contradiction) is refused with
+``duplicate_tool_call_id`` before anything is sent.
+
+Provider content replayed from storage follows its call: a ``tool_use``
+block, and a Responses ``function_call`` item (its id and call_id), is sent
+under the wire ids of the call it carries; an approval request names its
+call's wire id.
+
+Only the request changes. The rows given are never modified (a row that
+changes is a new object), the rows as stored keep the original ids, and an
+approval stays bound to the stored call. A wire id depends only on earlier
+rows, so request k is sent again unchanged inside request k+1.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from prism_harness.errors import HarnessError
+
+__all__ = ["with_wire_ids"]
+
+#: The wire alphabet, and the cap on a wire id the harness mints.
+_ALPHABET = re.compile(r"[A-Za-z0-9_-]+")
+_OUTSIDE = re.compile(r"[^A-Za-z0-9_-]")
+_CAP = 64
+
+
+@dataclass
+class _TurnCall:
+    id: str
+    result_id: str | None
+    wire: str
+    wire_result: str | None
+    #: The call's tool name, or None when it has none.
+    name: str | None
+    #: The call's arguments in canonical JSON, or None when they are not a
+    #: map (or are recorded as unusable).
+    arguments_key: str | None
+
+
+def with_wire_ids(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """``rows`` (the request view, oldest first) with every call, result,
+    approval request and replayed provider item under its wire id. Raises
+    :class:`HarnessError` ``duplicate_tool_call_id`` when a result cannot be
+    paired with exactly one call."""
+    used: set[str] = set()
+
+    def claim(id_: str) -> str:
+        if id_ not in used:
+            used.add(id_)
+            return id_
+        n = 1
+        while True:
+            candidate = _candidate(id_, n)
+            if candidate not in used:
+                used.add(candidate)
+                return candidate
+            n += 1
+
+    turn: list[_TurnCall] = []
+    taken: dict[str, int] = {}
+    # Whether a tool-result row has ended the current turn.
+    ended = True
+
+    def close_turn() -> None:
+        for id_, count in taken.items():
+            calls = sum(1 for call in turn if call.id == id_)
+            if 0 < count < calls:
+                raise HarnessError.duplicate_tool_call_id()
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if row.get("type") == "assistant":
+            listed = row.get("tool_calls")
+            calls = listed if isinstance(listed, list) else []
+            if not any(isinstance(c, dict) and isinstance(c.get("id"), str) for c in calls):
+                out.append(dict(row))
+                continue
+            if ended:
+                close_turn()
+                turn, taken, ended = [], {}, False
+
+            own: list[_TurnCall] = []
+            sent_calls: list[Any] = []
+            for call in calls:
+                if not isinstance(call, dict) or not isinstance(call.get("id"), str):
+                    sent_calls.append(call)
+                    continue
+                wire = claim(call["id"])
+                result_id = call["result_id"] if isinstance(call.get("result_id"), str) else None
+                wire_result = (
+                    None
+                    if result_id is None
+                    else wire
+                    if result_id == call["id"]
+                    else claim(result_id)
+                )
+                own.append(
+                    _TurnCall(
+                        id=call["id"],
+                        result_id=result_id,
+                        wire=wire,
+                        wire_result=wire_result,
+                        name=call["name"] if isinstance(call.get("name"), str) else None,
+                        arguments_key=None
+                        if call.get("arguments_malformed") is True
+                        else _canonical_key(call.get("arguments")),
+                    )
+                )
+                if wire == call["id"] and wire_result == result_id:
+                    sent_calls.append(call)
+                else:
+                    renamed = {**call, "id": wire}
+                    if result_id is not None:
+                        renamed["result_id"] = wire_result
+                    sent_calls.append(renamed)
+            turn.extend(own)
+
+            if not any(c.wire != c.id or c.wire_result != c.result_id for c in own):
+                out.append(dict(row))
+                continue
+            changed: dict[str, Any] = {**row, "tool_calls": sent_calls}
+            requests = row.get("tool_approval_requests")
+            if isinstance(requests, list):
+                changed["tool_approval_requests"] = [
+                    _request_as_sent(request, own) for request in requests
+                ]
+            extra = row.get("additional_content")
+            if isinstance(extra, dict):
+                changed["additional_content"] = _with_replayed_ids(extra, own)
+            out.append(changed)
+            continue
+
+        listed = row.get("tool_results")
+        if row.get("type") == "tool_result" and isinstance(listed, list):
+            ended = True
+            any_changed = False
+            results: list[Any] = []
+            for result in listed:
+                if not isinstance(result, dict) or not isinstance(result.get("tool_call_id"), str):
+                    results.append(result)
+                    continue
+                id_ = result["tool_call_id"]
+                same = [call for call in turn if call.id == id_]
+                if not same:
+                    # A result naming no call of its turn: its own id, unless
+                    # an earlier row used it (a late result: ambiguous).
+                    if id_ in used:
+                        raise HarnessError.duplicate_tool_call_id()
+                    used.add(id_)
+                    own_result = result.get("tool_call_result_id")
+                    if isinstance(own_result, str) and own_result != id_:
+                        used.add(own_result)
+                    results.append(result)
+                    continue
+                index = taken.get(id_, 0)
+                if index >= len(same):
+                    raise HarnessError.duplicate_tool_call_id()
+                taken[id_] = index + 1
+                paired = same[index]
+                # Same-id results answer that id's calls in order and are
+                # never re-paired by what they carry: one whose own tool name
+                # or arguments are not its in-order call's is ambiguous.
+                if len(same) > 1 and _contradicts(paired, result):
+                    raise HarnessError.duplicate_tool_call_id()
+                result_id = result.get("tool_call_result_id")
+                wire_result = (
+                    paired.wire_result
+                    if isinstance(result_id, str) and result_id == paired.result_id
+                    else result_id
+                )
+                if paired.wire == id_ and wire_result == result_id:
+                    results.append(result)
+                    continue
+                any_changed = True
+                results.append(
+                    {**result, "tool_call_id": paired.wire, "tool_call_result_id": wire_result}
+                )
+            out.append({**row, "tool_results": results} if any_changed else dict(row))
+            continue
+
+        out.append(dict(row))
+    close_turn()
+    return out
+
+
+def _contradicts(call: _TurnCall, result: Mapping[str, Any]) -> bool:
+    """Whether a result names a different tool, or carries different
+    arguments, than the call it is paired with. A result whose arguments are
+    absent or empty (a 0.3.0 row, which reads as ``{}``, included) makes no
+    claim through them."""
+    name = result.get("tool_name")
+    if call.name is not None and isinstance(name, str) and name != call.name:
+        return True
+    args = result.get("args")
+    if not isinstance(args, dict) or not args:
+        return False
+    return call.arguments_key is not None and _canonical_key(args) != call.arguments_key
+
+
+def _canonical_key(value: object) -> str | None:
+    """A map in canonical JSON (keys sorted at every depth), or None for
+    anything else."""
+    if not isinstance(value, dict):
+        return None
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _candidate(id_: str, n: int) -> str:
+    """The n-th candidate for a repeated id: ``<id>_<n>`` when the id is
+    entirely in ``[A-Za-z0-9_-]`` and that is at most 64 characters;
+    otherwise ``<p>_<h>``, where ``<h>`` is the first 16 lowercase hex
+    characters of SHA-256 over the UTF-8 bytes of the id, U+000A and decimal
+    n, and ``<p>`` is the id with every character outside the alphabet
+    removed, cut to its first 47 characters, or ``id`` when nothing is
+    left."""
+    plain = f"{id_}_{n}"
+    if _ALPHABET.fullmatch(id_) and len(plain) <= _CAP:
+        return plain
+    digest = hashlib.sha256(f"{id_}\n{n}".encode()).hexdigest()[:16]
+    prefix = _OUTSIDE.sub("", id_)[:47]
+    return f"{prefix or 'id'}_{digest}"
+
+
+def _request_as_sent(request: Any, calls: Sequence[_TurnCall]) -> Any:
+    if not isinstance(request, dict) or not isinstance(request.get("tool_call_id"), str):
+        return request
+    call = next((c for c in calls if c.id == request["tool_call_id"]), None)
+    if call is None or call.wire == call.id:
+        return request
+    return {**request, "tool_call_id": call.wire}
+
+
+def _with_replayed_ids(additional: Mapping[str, Any], calls: Sequence[_TurnCall]) -> dict[str, Any]:
+    """Provider content replayed with a row, each tool call it carries named
+    by that call's wire ids: the n-th ``tool_use`` block with an id answers
+    the n-th call with that id; a ``function_call`` item likewise, by its id,
+    with its call_id renamed as its call's result id."""
+
+    def rename(items: list[Any], kind: str) -> list[Any]:
+        seen: dict[str, int] = {}
+        out: list[Any] = []
+        for item in items:
+            if (
+                not isinstance(item, dict)
+                or item.get("type") != kind
+                or not isinstance(item.get("id"), str)
+            ):
+                out.append(item)
+                continue
+            index = seen.get(item["id"], 0)
+            seen[item["id"]] = index + 1
+            same = [c for c in calls if c.id == item["id"]]
+            if index >= len(same):
+                out.append(item)
+                continue
+            call = same[index]
+            renamed = {**item, "id": call.wire}
+            if (
+                kind == "function_call"
+                and isinstance(item.get("call_id"), str)
+                and item["call_id"] == call.result_id
+            ):
+                renamed["call_id"] = call.wire_result
+            out.append(renamed)
+        return out
+
+    renamed = dict(additional)
+    if isinstance(additional.get("content_blocks"), list):
+        renamed["content_blocks"] = rename(additional["content_blocks"], "tool_use")
+    if isinstance(additional.get("output_items"), list):
+        renamed["output_items"] = rename(additional["output_items"], "function_call")
+    return renamed

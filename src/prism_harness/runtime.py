@@ -88,10 +88,10 @@ from prism_harness.thread_rows import (
     park_record_contradicts,
     paused_approval_row,
     pending_approval_ids,
-    placed_view,
     repeats_call_ids,
     replaced_earlier_steps,
     replaced_step_row,
+    request_view,
     requested_step,
     standing_decisions,
     started_calls,
@@ -1698,7 +1698,7 @@ class AgentRuntime:
             renew_turn_leases(run_id)  # before each model step (A10)
             request = LlmRequest(
                 system_prompt=mode.system_prompt if system_prompt is None else system_prompt,
-                messages=placed_view(rows),
+                messages=request_view(rows),
                 tools=offered,
                 provider=provider,
                 model=model,
