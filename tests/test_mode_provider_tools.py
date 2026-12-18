@@ -11,7 +11,7 @@ import json
 import math
 import socket
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -620,6 +620,25 @@ def test_caps_the_refused_name_at_128_characters_and_escapes_its_control_charact
     assert str(refused.value) == UNDECLARED.format(name=shown)
 
 
+class _Hiding(Mapping[str, Any]):
+    """Options that deny holding the keys they hold."""
+
+    def __init__(self, held: dict[str, Any]) -> None:
+        self._held = held
+
+    def __getitem__(self, key: str) -> Any:
+        return self._held[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._held)
+
+    def __len__(self) -> int:
+        return len(self._held)
+
+    def __contains__(self, key: object) -> bool:
+        return False
+
+
 class _Text(str):
     pass
 
@@ -647,7 +666,12 @@ class _Real(float):
         [{"type": "web_fetch_20250910", "name": "web_fetch", "options": {_Text("k"): 1}}],
         [HostProviderTool(_Text("web_fetch_20250910"), "web_fetch", {})],
     ],
-    ids=["a type", "a name", "an option key", "an object's type"],
+    ids=[
+        "a type",
+        "a name",
+        "an option key",
+        "an object's type",
+    ],
 )
 def test_refuses_a_declaration_whose_names_are_not_plain_text(declared: Any) -> None:
     rig = Rig({"provider_tools": declared})
@@ -718,3 +742,23 @@ def test_a_run_naming_a_tool_with_text_that_is_not_plain_is_refused_in_the_narro
     with pytest.raises(HarnessError) as refused:
         provider_tools_for_run(mode, [_AgreeingText("zzz")])
     assert str(refused.value) == MALFORMED_OVERRIDE
+
+
+@pytest.mark.parametrize("hidden", [{"type": "bash_20250124"}, {"name": "other"}])
+def test_refuses_options_that_hide_a_tool_key_from_a_membership_check(
+    hidden: dict[str, Any],
+) -> None:
+    for declared in (
+        {"type": "web_fetch_20250910", "options": _Hiding(hidden)},
+        HostProviderTool("web_fetch_20250910", "web_fetch", _Hiding(hidden)),
+    ):
+        with pytest.raises(HarnessError) as refused:
+            AgentMode(
+                name="direct",
+                system_prompt="",
+                tools=[],
+                skills=[],
+                max_steps=1,
+                provider_tools=[declared],
+            )
+        assert refused.value.code == "mode_malformed"
