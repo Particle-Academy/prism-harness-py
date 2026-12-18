@@ -11,9 +11,11 @@ prism-parity's ``harness-thread-rows`` corpus pins it.
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import math
 import operator
+import re
 import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
@@ -2225,6 +2227,73 @@ def paused_approval_row(rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] 
     if index is None or not _dicts(rows[index].get("tool_approval_requests")):
         return None
     return rows[index]
+
+
+#: The skills read in the run that parked a step, on the step's row: one
+#: ``{"skill", "declaration"}`` object per skill, sorted by skill, the
+#: declaration being :func:`declaration_digest` of the tools the skill
+#: declared when it was read; absent when the run read none. Only a skill the
+#: resuming runtime declares for a tool it holds back, with the same
+#: declaration now, releases that tool. The reference's
+#: ``Thread::SKILLS_READ``.
+SKILLS_READ = "harness_skills_read"
+
+_DECLARATION = re.compile(r"[0-9a-f]{64}")
+
+
+def declaration_digest(tools: Sequence[str]) -> str:
+    """The digest of a skill's declaration, the same in every port: the
+    distinct tool names, sorted by their UTF-8 bytes, as a compact JSON
+    array with neither slashes nor non-ASCII characters escaped; SHA-256 of
+    those bytes, 64 lowercase hex characters."""
+    names = sorted(dict.fromkeys(tools), key=lambda name: name.encode("utf-8", "surrogatepass"))
+    try:
+        data = json.dumps(names, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except UnicodeEncodeError:
+        # A name no UTF-8 can carry: the reference's encoding fails too, and
+        # hashes the empty string.
+        data = b""
+    return hashlib.sha256(data).hexdigest()
+
+
+def skill_reads(value: object) -> list[dict[str, str]]:
+    """The skill reads a step may carry, from ``value``: well-formed entries
+    only (an exact ``str`` skill that is not empty, a 64-character lowercase
+    hex declaration), one per skill, sorted by skill. A skill named twice
+    with different declarations is dropped; anything that is not a list of
+    such objects reads as no read."""
+    by: dict[str, str] = {}
+    conflicted: set[str] = set()
+    for read in value if type(value) is list else []:
+        skill = read.get("skill") if type(read) is dict else None
+        declaration = read.get("declaration") if type(read) is dict else None
+        if (
+            type(skill) is not str
+            or skill == ""
+            or type(declaration) is not str
+            or _DECLARATION.fullmatch(declaration) is None
+        ):
+            continue
+        if skill in by and by[skill] != declaration:
+            conflicted.add(skill)
+        by[skill] = declaration
+    return [
+        {"skill": skill, "declaration": by[skill]}
+        for skill in sorted(by, key=lambda name: name.encode("utf-8", "surrogatepass"))
+        if skill not in conflicted
+    ]
+
+
+@_reading
+def paused_skills_read(rows: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    """The skills read in the run that parked the step the transcript tail
+    waits on, as recorded on it (:data:`SKILLS_READ`): by skill, the digest
+    of its declaration then. Empty when it read none or no step is paused.
+    A row the harness did not write carries no such key for any reader."""
+    row = paused_approval_row(rows)
+    if row is None:
+        return {}
+    return {entry["skill"]: entry["declaration"] for entry in skill_reads(row.get(SKILLS_READ))}
 
 
 def carried_agent_spend(value: object) -> tuple[float, int]:

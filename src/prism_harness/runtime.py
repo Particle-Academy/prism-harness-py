@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import hmac
 import json
 import logging
 import math
@@ -83,6 +84,7 @@ from prism_harness.thread_rows import (
     NOT_STARTED_RESULT,
     NOT_THE_APPROVED_CALL,
     REPEATED_CALL_ID,
+    SKILLS_READ,
     START_DENIED,
     SUPERSEDED,
     SUPERSEDED_RESULT,
@@ -99,6 +101,7 @@ from prism_harness.thread_rows import (
     call_results,
     carried_agent_spend,
     decided_unresolved_ids,
+    declaration_digest,
     ended_by_start_row,
     first_decisions,
     last_tool_step,
@@ -107,6 +110,7 @@ from prism_harness.thread_rows import (
     paired_requests,
     park_record_contradicts,
     paused_approval_row,
+    paused_skills_read,
     pending_approval_ids,
     placed_view,
     repeats_call_ids,
@@ -127,7 +131,7 @@ from prism_harness.thread_rows import (
     unusable_stored_calls,
 )
 from prism_harness.tool_arguments import usable_arguments
-from prism_harness.tool_offer import ToolOffer
+from prism_harness.tool_offer import ToolOffer, held_names
 from prism_harness.tool_policy import ToolPolicy, args_digest, tool_declaration
 from prism_harness.tools import HarnessTool, ToolAuthorizer, ToolRegistry
 
@@ -1262,7 +1266,9 @@ class AgentRuntime:
                     run_id,
                     provider,
                     model,
-                    self._settle(offer, mode, offered, scope is not None),
+                    # Acting on no decision, it reads no step under the lock,
+                    # so it releases nothing.
+                    self._settle(offer, mode, offered, {}),
                     called,
                     schema,
                     system_prompt,
@@ -1301,9 +1307,12 @@ class AgentRuntime:
                 # (G-387 round 15): a call that resume is running has its
                 # started row and is answered-in-progress, never denied.
                 self._record_new_message(session, run_id, turn)
+            # The reads of the step this run resumes that release a held tool
+            # here, found by the resolver in the rows it reads UNDER the
+            # session lock, from the very step it answers; none otherwise.
+            released: dict[str, str] = {}
             if started is None:
-                # A skill read by an approved call is no outer run's (G-391.4):
-                # a resume offers its stored set, activations included.
+                # A skill read by an approved call is no outer run's (G-391.4).
                 with skill_reads_to(None):
                     offered = self._resolve_approvals(
                         session,
@@ -1316,6 +1325,7 @@ class AgentRuntime:
                         unsupplied_in,
                         _judged_step(stored) if prompt == "" else None,
                         run,
+                        released,
                     )
 
             ended: list[ToolCallInput] = []
@@ -1351,7 +1361,7 @@ class AgentRuntime:
                 run_id,
                 provider,
                 model,
-                self._settle(offer, mode, offered, scope is not None),
+                self._settle(offer, mode, offered, released),
                 called,
                 schema,
                 system_prompt,
@@ -1813,18 +1823,55 @@ class AgentRuntime:
         }
 
     def _settle(
-        self, offer: ToolOffer, mode: AgentMode, offered: list[HarnessTool], scoped: bool
+        self,
+        offer: ToolOffer,
+        mode: AgentMode,
+        offered: list[HarnessTool],
+        released: Mapping[str, str],
     ) -> list[HarnessTool]:
         """The run's first offer (G-391.4): the resolved offer without the
         tools its mode's skills declare, which a successful ``skill_read`` of
         the skill brings in at the next step. Only names the pipeline already
-        produced can be held back, so only those can ever be activated."""
-        declared = (
-            {skill: self._skills.declared_tools(skill) for skill in mode.skills}
-            if self._skills is not None
-            else {}
-        )
-        return offer.settle(offered, declared, scoped)
+        produced can be held back, so only those can ever be activated.
+
+        ``released``: the reads of the step this run resumes that release
+        here (:meth:`_releasing`, read under the session lock); empty for a
+        run that resumes nothing."""
+        return offer.settle(offered, self._declared(mode), released)
+
+    def _declared(self, mode: AgentMode) -> dict[str, list[str]]:
+        """By ``mode``'s own skill: the tools it declares now."""
+        if self._skills is None:
+            return {}
+        return {skill: self._skills.declared_tools(skill) for skill in mode.skills}
+
+    def _releasing(self, mode: AgentMode, rows: list[dict[str, Any]]) -> dict[str, str]:
+        """The skills read in the run that parked the step ``rows`` hold
+        paused that release a held tool here: one of ``mode``'s own skills,
+        whose declaration now has the digest recorded at the park. By skill,
+        that digest. A skill this mode does not declare, or declares
+        differently, releases nothing; a row the harness did not write
+        records no read."""
+        declared = self._declared(mode)
+        return {
+            skill: declaration
+            for skill, declaration in paused_skills_read(rows).items()
+            if skill in declared
+            and hmac.compare_digest(declaration_digest(declared[skill]), declaration)
+        }
+
+    def _skill_hook(self, offer: ToolOffer | None) -> Callable[[str], None] | None:
+        """What a successful ``skill_read`` inside the run tells its offer:
+        the skill, with the digest of its declaration as read."""
+        if offer is None:
+            return None
+        skills = self._skills
+
+        def read(skill: str) -> None:
+            declared = skills.declared_tools(skill) if skills is not None else []
+            offer.read(skill, declaration_digest(declared))
+
+        return read
 
     def _loop(
         self,
@@ -1971,12 +2018,21 @@ class AgentRuntime:
                 if isinstance(stored, dict) and stored.get("arguments_malformed") is True
             }
             failed_finish = finish_reason in ("error", "unknown")
+            # A call to a tool this run holds back (G-391.4), made before a
+            # skill read released it: answered in this run, in its place in
+            # the step's results, as the reference answers a tool its request
+            # did not offer. Never put to a person, never parked, never run.
+            # The same rule the resume's answer applies (held_names).
+            holding = offer.held() if offer is not None else frozenset()
+            held_calls = {
+                id(call) for call in calls if call.name in holding and call.id not in unusable
+            }
             # The host policy is read per call, never cached for the run, so a
             # replacement applies from the next call (G-326).
             auto_allowed: list[ToolCallInput] = []
             gated: list[ToolCallInput] = []
             for call in [] if failed_finish else calls:
-                if call.id in unusable:
+                if call.id in unusable or id(call) in held_calls:
                     continue
                 if call.name in person_gated:
                     # Asked about on the resumed step with no trusted offer
@@ -2026,6 +2082,12 @@ class AgentRuntime:
             row["tool_calls"] = sealed["tool_calls"]
             if requests:
                 row["harness_tool_names"] = [tool.name for tool in offered]
+                # The skills this run read, and those a resume released, each
+                # with the digest of its declaration as read: what releases a
+                # held tool when this step is resumed. Only when it read one.
+                reads = offer.reads() if offer is not None else []
+                if reads:
+                    row[SKILLS_READ] = reads
                 # The steps this run has used, children included, and what
                 # its allowance leaves (G-387): the facts its resume reads,
                 # from the allowance recorded when it began and what its
@@ -2147,7 +2209,11 @@ class AgentRuntime:
             # asked, a host) that replaced the step gave every call its one
             # outcome already: such a call gets no started row and never
             # runs, so it is never "not run" AND run.
-            batch = [call for call in calls if call not in gated and call.id not in unusable]
+            batch = [
+                call
+                for call in calls
+                if call not in gated and call.id not in unusable and id(call) not in held_calls
+            ]
             if batch:
                 try:
                     allowed = self._start_batch(thread, run_id, step_position, calls, batch)
@@ -2166,6 +2232,10 @@ class AgentRuntime:
 
             for call in calls:
                 if call in gated:
+                    continue
+
+                if id(call) in held_calls:
+                    results.append(tool_result_entry(call, _not_found(call.name)))
                     continue
 
                 if call.id not in unusable and id(call) not in allowed:
@@ -2215,7 +2285,7 @@ class AgentRuntime:
                 called.append(call.name)
                 # While it runs, a skill_read that returns the file is this
                 # run's (G-391.4); a nested run sets its own.
-                with skill_reads_to(offer.read if offer is not None else None):
+                with skill_reads_to(self._skill_hook(offer)):
                     results.append(self._invoke(offered, call))
 
             if results:
@@ -2446,6 +2516,7 @@ class AgentRuntime:
         unsupplied_in: Callable[[list[dict[str, Any]]], Unsupplied] | None = None,
         judged: tuple[int | None, dict[str, Any] | None] | None = None,
         run: RunContext | None = None,
+        released: dict[str, str] | None = None,
     ) -> list[HarnessTool]:
         """Act on the decisions recorded for the last turn that stopped for a person.
 
@@ -2534,6 +2605,13 @@ class AgentRuntime:
             # can only be denied and holds no denial now is refused, with
             # nothing written.
             view = _without_copied_rows(stored)
+            # What this runtime's skills hold back, released only by a read
+            # the step recorded of one of its own skills with the declaration
+            # it has now: read from these locked rows, the step answered here.
+            # The same rule the run's offer applies (held_names): a call to a
+            # held tool is not offered here, whoever parked the step.
+            releasing = self._releasing(mode, view)
+            held = held_names(self._declared(mode), releasing)
             deny_only = _only_deniable(view)
             if deny_only and not _denies(work):
                 raise HarnessError.offer_unverifiable()
@@ -2582,9 +2660,13 @@ class AgentRuntime:
                     # call, so none of the step's gated calls runs (G-392).
                     self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
                     resolved.append((index, tool_result_entry(call, REPEATED_CALL_ID)))
-                elif unsupplied is not None and unsupplied(call.name, call.id, approval_id):
-                    # Listed by the mode, supplied by nothing (G-472 E2): its
-                    # one outcome, whatever was decided; it never runs.
+                elif (
+                    unsupplied is not None and unsupplied(call.name, call.id, approval_id)
+                ) or call.name in held:
+                    # Listed by the mode, supplied by nothing (G-472 E2), or
+                    # held back by one of this runtime's skills that the
+                    # parking run never read with its current declaration:
+                    # its one outcome, whatever was decided; it never runs.
                     self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
                     resolved.append((index, tool_result_entry(call, NOT_OFFERED_RESULT)))
                 elif deny_only and decision is not None and decision["approved"]:
@@ -2695,6 +2777,8 @@ class AgentRuntime:
                 return [answering_step(row, position) if row["tool_results"] else row]
 
             _record_in_run(thread, [], run_id, answer_row)
+            if released is not None:
+                released.update(releasing)
             return bounded
 
         wait = options.get("lock_wait", _RESOLUTION_WAIT_SECONDS)
@@ -3115,6 +3199,13 @@ def _at_position(
 #: lists but nothing supplies (G-387 round 18, G-472 E2; the reference's
 #: text): it could never have run, and it never will.
 NOT_OFFERED_RESULT = "Tool call was not run because its tool is not offered"
+
+
+def _not_found(name: str) -> str:
+    """What a call to a tool its request did not offer reads, in the run that
+    made it: the reference's text (core's ``PrismException::toolNotFound``)."""
+    return f"Tool ({name}) not found"
+
 
 #: The one outcome of an approved call on a step parked with no offer record
 #: the harness can verify, closed by a denial of another of its calls.
