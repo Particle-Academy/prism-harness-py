@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from prism_harness.address import validate_agent
 from prism_harness.attachments import admit_attachments
-from prism_harness.errors import HarnessError
+from prism_harness.errors import ErrorCode, HarnessError
 from prism_harness.events import (
     HarnessEvent,
     HarnessEvents,
@@ -838,6 +838,7 @@ class AgentRuntime:
                 tree=member["tree"],
                 depth=member["depth"],
                 provisional=started is not None,
+                lease_seconds=self.lock_ttl(session),
             )
         except BaseException:
             # Every exception, a BaseException included (G-387 round 10):
@@ -1228,25 +1229,31 @@ class AgentRuntime:
                 # Housekeeping: the start's writes are provisional.
                 self._undo_start(session, member, run_id, started)
             failure = _failure(error)
-            _quietly(lambda: session.fail_run(run_id, failure))
+            # A run that lost its session (the reaper ended it)
+            # writes no end and announces none: its end is already written.
+            # Its code is read guarded: a getter that raises is not lost.
+            lost = harness_code(error) == ErrorCode.SESSION_LOCK_LOST.value
+            if not lost:
+                _quietly(lambda: session.fail_run(run_id, failure))
             _quietly(lambda: self._plans.after_turn(session))
             # The holds released BEFORE RunFailed (G-387 round 12): a
             # listener never observes, or races, a hold about to go, and its
             # own BaseException cannot skip the release.
             _quietly(lambda: self._settle_child(session, run_id))
             _quietly(lambda: self._trees.finished(session, run_id))
-            _quietly(
-                lambda: self._emit(
-                    RunFailed(
-                        run_id=run_id,
-                        session_key=session.key(),
-                        failure=failure,
-                        steps=run.ledger.steps,
-                        at=_now(),
-                        harness_agent=session.agent,
+            if not lost:
+                _quietly(
+                    lambda: self._emit(
+                        RunFailed(
+                            run_id=run_id,
+                            session_key=session.key(),
+                            failure=failure,
+                            steps=run.ledger.steps,
+                            at=_now(),
+                            harness_agent=session.agent,
+                        )
                     )
                 )
-            )
             raise
         except BaseException as error:
             # Not an Exception (G-387 round 10): host code stopping the

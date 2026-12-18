@@ -12,9 +12,13 @@ __all__ = [
     "HarnessEvents",
     "HarnessListener",
     "PlanUpdated",
+    "RunCancelled",
     "RunFailed",
     "RunFinished",
+    "RunIndexOverflowed",
+    "RunReaped",
     "RunStarted",
+    "RunSuspect",
     "ToolApprovalAsked",
     "ToolApproved",
     "ToolAutoAllowed",
@@ -69,6 +73,67 @@ class RunFailed:
     #: The named agent this run spends as (G-321), or None in the legacy
     #: namespace -- where :meth:`HarnessEvents.to_dict` omits it, so a legacy
     #: event keeps its shape. Unrelated to agent-integrations' presence id.
+    harness_agent: str | None = None
+
+
+@dataclass(frozen=True)
+class RunReaped:
+    """The run reaper ended a ``running`` run whose worker is provably dead.
+    Terminal, INSTEAD of ``run.failed``: the record reads status
+    ``failed``, failure ``reaped``. ``reason``: ``process_gone``,
+    ``host_expired`` or ``worker_gone``."""
+
+    type: str = field(default="run.reaped", init=False)
+    run_id: str = ""
+    session_key: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
+    turn_id: str | None = None
+    reason: str = ""
+    harness_agent: str | None = None
+
+
+@dataclass(frozen=True)
+class RunSuspect:
+    """A ``running`` run's lease has ended with NO positive death signal
+    yet: reported, never ended. ``reason``: ``process_alive``,
+    ``process_unknown``, ``host_live`` or ``host_unknown``."""
+
+    type: str = field(default="run.suspect", init=False)
+    run_id: str = ""
+    session_key: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
+    turn_id: str | None = None
+    reason: str = ""
+    harness_agent: str | None = None
+
+
+@dataclass(frozen=True)
+class RunIndexOverflowed:
+    """The run reaper's index was full: ``dropped`` running runs were
+    pushed out of it since the last sweep that said so, and the reaper will
+    never look at them. Emitted once per sweep that finds any, so the cap is
+    never silent. ``max`` is the index's cap (5000). Not a run's event: no run
+    lineage. ``session_key`` is the index's own record key."""
+
+    type: str = field(default="run.index_overflowed", init=False)
+    session_key: str = ""
+    dropped: int = 0
+    max: int = 0
+
+
+@dataclass(frozen=True)
+class RunCancelled:
+    """A run ended cancelled (the durable cancel's shape). The reaper emits it, instead of
+    ``run.reaped``, for a dead run whose cancel had been requested."""
+
+    type: str = field(default="run.cancelled", init=False)
+    run_id: str = ""
+    session_key: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
+    turn_id: str | None = None
     harness_agent: str | None = None
 
 
@@ -175,6 +240,10 @@ HarnessEvent = (
     RunStarted
     | RunFinished
     | RunFailed
+    | RunReaped
+    | RunSuspect
+    | RunIndexOverflowed
+    | RunCancelled
     | ToolAutoAllowed
     | ToolApprovalAsked
     | ToolApproved
