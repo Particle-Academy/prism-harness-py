@@ -229,33 +229,38 @@ def _shared_wide() -> Any:
 
 
 @pytest.mark.parametrize(
-    "value",
+    ("value", "recorded"),
     [
-        _hidden_cycle,
-        lambda: {"k": [_hidden_cycle()]},
-        lambda: _ItemsRaise({"k": 1}),
-        lambda: {"k": _ItemsRaise({"j": 1})},
-        lambda: _IterRaise([1]),
+        (_hidden_cycle, None),
+        (lambda: {"k": [_hidden_cycle()]}, None),
+        (lambda: _IterRaise([1]), None),
+        # Copied from its storage, which its own key and value reads agree
+        # with: what it holds is recorded, and its raising items() never runs.
+        (lambda: _ItemsRaise({"k": 1}), '{"k": 1}'),
+        (lambda: {"k": _ItemsRaise({"j": 1})}, '{"k": {"j": 1}}'),
     ],
     ids=[
         "hidden-cycle",
         "nested-hidden-cycle",
+        "iter-raises",
         "items-raises",
         "nested-items-raises",
-        "iter-raises",
     ],
 )
 @pytest.mark.parametrize("order", ["a-first", "b-first"])
 @pytest.mark.parametrize("gated", [True, False], ids=["approved", "ungated"])
 def test_a_result_that_hides_a_cycle_or_raises_when_read_fails_only_its_own_call(
-    value: Callable[[], Any], gated: bool, order: str
+    value: Callable[[], Any], recorded: str | None, gated: bool, order: str
 ) -> None:
     session, counts = drive(value, gated, order)
 
     assert counts == {"a": 1, "b": 1}
     (answered,) = outcomes(session)
     assert answered["c1"] == "a-result"
-    assert answered["c2"] in (REFUSED, INCONSISTENT)
+    if recorded is None:
+        assert answered["c2"] in (REFUSED, INCONSISTENT)
+    else:
+        assert answered["c2"] == recorded
     assert MARK not in json.dumps([m.message for m in session.thread().messages()])
 
 

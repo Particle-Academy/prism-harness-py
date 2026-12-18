@@ -85,11 +85,13 @@
   `AgentRuntime.decide` now checks `approved` and `reason` as
   `record_approval` does.
 
-- A tool handler's return value that cannot be serialised (a set, a cycle,
+- A tool handler's return value is recorded as copied from its storage with
+  the base types' own methods (a `dict`, `list` or `tuple` subclass by its
+  stored items, a `str`, `int` or `float` subclass as its plain value), never
+  through its own methods. One that cannot be serialised (a set, a cycle,
   bytes, NaN or Infinity, more than 1,000,000 values, or a mapping with a key
-  that is not a string, which JSON would write as another key; read from the
-  value's storage before any of its own methods run), whose own reads raise,
-  or whose own reads disagree with what it serialises to, is recorded
+  that is not a string, which JSON would write as another key), or whose own
+  reads raise or disagree with that copy, is recorded
   as the tool failing, with exactly "The tool's result could not be
   serialised, so it was not recorded." or the `inconsistent_host_value`
   message, and nothing of the value is stored.

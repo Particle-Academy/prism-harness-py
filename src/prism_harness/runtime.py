@@ -2866,14 +2866,12 @@ def _result_text(result: Any) -> str:
     is and anything else as its JSON text. A result JSON cannot hold, or
     whose own reads disagree with its stored form, raises
     :class:`_ResultRefused`, and the call's outcome is exactly that refusal;
-    the value is never kept. The value is first walked through its storage
-    alone (:func:`_string_keyed`), so a cycle or a key JSON would rewrite is
-    refused before any of its own methods run; whatever its own methods do
-    after that (raise, or read otherwise) fails only this call."""
+    the value is never kept. The stored form is made from the value's
+    storage alone (:func:`_storage_copy`), so none of its own methods run
+    until that copy exists; whatever they do after that (raise, never end,
+    or read otherwise) fails only this call."""
     try:
-        if not _string_keyed(result):
-            raise TypeError("a value JSON cannot hold exactly")
-        stored = stored_form(result)
+        stored = stored_form(_storage_copy(result))
         agreeing = agrees(result, stored)
     except Exception:  # noqa: BLE001 - a tool's own value may raise anything when read
         raise _ResultRefused(UNSERIALISABLE_RESULT) from None
@@ -2888,45 +2886,65 @@ def _result_text(result: Any) -> str:
 MAX_RESULT_VALUES = 1_000_000
 
 
-def _string_keyed(value: Any) -> bool:
-    """Whether ``value``, read from its storage alone (never its own
-    methods), is a tree JSON writes exactly: every mapping keyed by strings
-    only (JSON writes a key of any other type -- ``1``, ``None``, ``True``,
-    ``1.5`` -- as a different, string key), no container inside itself (a
-    cycle), and at most :data:`MAX_RESULT_VALUES` values. A value shared by
-    several places is not a cycle."""
-    # Depth-first, with each container on the current path marked: meeting
-    # one again on its own path is a cycle; meeting it on another is sharing.
+def _storage_copy(value: Any) -> Any:
+    """``value`` copied to plain JSON data from its storage alone, with the
+    base types' own methods (never the value's own): a ``dict``, ``list`` or
+    ``tuple`` (a subclass too) by its stored items, a ``str``, ``int`` or
+    ``float`` subclass as its plain value. Raises ``TypeError`` for anything
+    JSON cannot hold exactly: a mapping keyed by anything but strings (JSON
+    would write ``1``, ``None``, ``True`` or ``1.5`` as another, string key),
+    a container inside itself (a cycle; a value shared by several places is
+    not one), more than :data:`MAX_RESULT_VALUES` values, or any other type.
+    NaN and Infinity are refused by the JSON write that follows."""
+    root: list[Any] = []
     on_path: set[int] = set()
-    pending: list[tuple[Any, bool]] = [(value, False)]
+    # (value, the container its copy goes into, the key it goes under)
+    pending: list[tuple[Any, Any, Any]] = [(value, root, None)]
+    leaving: list[tuple[int, int]] = []  # (depth of pending when entered, id)
     counted = 0
     while pending:
-        item, leaving = pending.pop()
-        if leaving:
-            on_path.discard(id(item))
-            continue
+        while leaving and len(pending) <= leaving[-1][0]:
+            on_path.discard(leaving.pop()[1])
+        item, into, key = pending.pop()
         counted += 1
         if counted > MAX_RESULT_VALUES:
-            return False
+            raise TypeError("more values than a result may hold")
         kind = type(item)  # never the value's own __class__, which can raise
-        if issubclass(kind, dict):
-            children: list[Any] = []
-            for key in dict.keys(item):
-                if not issubclass(type(key), str):
-                    return False
-            children = list(dict.values(item))
-        elif issubclass(kind, list):
-            children = list(list.__iter__(item))
-        elif issubclass(kind, tuple):
-            children = list(tuple.__iter__(item))
+        copy: Any
+        children: list[tuple[Any, Any]]
+        if item is None or kind is bool:
+            copy, children = item, []
+        elif issubclass(kind, str):
+            copy, children = str.__str__(item), []
+        elif issubclass(kind, int):
+            copy, children = int.__int__(item), []
+        elif issubclass(kind, float):
+            copy, children = float.__float__(item), []
+        elif issubclass(kind, dict):
+            keys = list(dict.keys(item))
+            if any(not issubclass(type(name), str) for name in keys):
+                raise TypeError("a key JSON would write as another")
+            copy = {}
+            children = [(str.__str__(name), dict.__getitem__(item, name)) for name in keys]
+        elif issubclass(kind, list | tuple):
+            stored = (
+                list(list.__iter__(item)) if issubclass(kind, list) else list(tuple.__iter__(item))
+            )
+            copy = [None] * len(stored)
+            children = list(enumerate(stored))
         else:
-            continue
-        if id(item) in on_path:
-            return False
-        on_path.add(id(item))
-        pending.append((item, True))
-        pending.extend((child, False) for child in reversed(children))
-    return True
+            raise TypeError("a value JSON cannot hold")
+        if into is root:
+            root.append(copy)
+        else:
+            into[key] = copy
+        if children:
+            if id(item) in on_path:
+                raise TypeError("a value inside itself")
+            on_path.add(id(item))
+            leaving.append((len(pending), id(item)))
+            pending.extend((child, copy, at) for at, child in reversed(children))
+    return root[0]
 
 
 class _ResultRefused(Exception):
