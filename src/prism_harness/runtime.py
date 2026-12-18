@@ -84,6 +84,7 @@ from prism_harness.session import (
     CHILD_TURN_LIVE,
     CancelOutcome,
     Session,
+    _ResumeMovedOn,
     outside_any_start,
     renew_turn_leases,
 )
@@ -875,13 +876,24 @@ class AgentRuntime:
             # still waiting on its tools, with no cancel and no held step
             # recorded since, it does nothing and writes nothing.
             if resumes is not None and not session.lock(
-                lambda live: _still_waiting(live, resumes),
+                lambda live: self._resumable(live, resumes),
                 *self._locks(session, self._completion_wait(session)),
             ):
                 raise _ResumeMovedOn
             return self._run_turn(
                 session, prompt, tool_names, context, additional_content, schema, resume, resumes
             )
+
+    def _resumable(self, live: Session, run_id: str) -> bool:
+        """Under the session lock, before a settled step's resume begins its
+        run: the run is still waiting on its tools (:func:`_still_waiting`),
+        and the thread still the one it settled: no gated call left without
+        an outcome and no earlier step left unanswered."""
+        if not _still_waiting(live, run_id):
+            return False
+        stored = live.thread().rows()
+        mode = self._modes.for_agent(live.agent).resolve(live.mode())
+        return self._unresolved(live, mode, stored) is None and not replaced_earlier_steps(stored)
 
     def offers_now(self, session: Session) -> frozenset[str]:
         """The names of the tools ``session``'s offer holds now, as a turn
@@ -1033,6 +1045,7 @@ class AgentRuntime:
                 provisional=started is not None,
                 parent_run_id=run.parent_run_id,
                 root_run_id=run.root_run_id,
+                resumes=resumes,
             )
         except BaseException:
             # Every exception, a BaseException included (G-387 round 10):
@@ -2685,16 +2698,17 @@ class AgentRuntime:
             # ONE read of the thread for everything the answer needs (G-387
             # round 16): the rows, their positions and run ids together.
             stored, entries = thread.snapshot()
-            # The resume of a settled step (``resumes``) answers nothing and
-            # writes nothing unless the thread is still that run's: its step
-            # the last one, and no call left without an outcome.
-            if resumes is not None:
-                if (
-                    not _ends_with_run(stored, entries, resumes)
-                    or self._unresolved(live, mode, stored) is not None
-                    or replaced_earlier_steps(stored)
-                ):
-                    raise _ResumeMovedOn
+            # The resume of a settled step (``resumes``) answers nothing
+            # unless the thread is still that run's: its rows the last ones,
+            # no call left without an outcome, no earlier step left
+            # unanswered. Its run has begun by now, so it ends failed
+            # ``run_live``, with no row written.
+            if resumes is not None and (
+                not _ends_with_run(stored, entries, resumes)
+                or self._unresolved(live, mode, stored) is not None
+                or replaced_earlier_steps(stored)
+            ):
+                raise HarnessError.run_live()
             # The step the resume judged without the lock must be the one
             # held now (the same place, the same row): one any writer
             # recorded since is never answered on a judgement made about
@@ -3792,11 +3806,6 @@ _Unresolved = tuple[
     bool,
     list[int],
 ]
-
-
-class _ResumeMovedOn(Exception):
-    """A settled step's resume found, under the lock, that the session's run
-    is no longer the run that settled, waiting on its tools."""
 
 
 def _still_waiting(live: Session, run_id: str) -> bool:

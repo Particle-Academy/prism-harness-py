@@ -71,13 +71,16 @@
   keeps who its turn ran as under `actor` (never read back) and the named
   agent it spends as under `agent` (renamed from `actor`; still checked
   against the session's agent before a resume).
-- `complete_tool()` and `expire_pending_tools()` re-read the run under the
-  session lock before they resume it; a run that has moved on is left as it
-  is, with nothing written. While that resume runs, a new message on the
-  session is refused `run_live`, and the resume answers only its own run's
-  step. Whose rows those are is read only from the thread's own record of
-  which rows the harness wrote; a row a host records after the step stops
-  the resume.
+- `complete_tool()` and `expire_pending_tools()` re-read the run and its
+  thread under the session lock before they resume it. A resume that finds
+  the session moved on (another run in the slot, a cancel, a new held step,
+  a row the harness did not write for that run, a gated call without an
+  outcome, or an earlier step left unanswered) does not begin its run and
+  writes nothing. One that finds it moved on after its run began answers no
+  call and ends that run failed with `run_live`. While the resume holds the
+  session, a new message is refused `run_live`; while a new message runs
+  beside another turn, the resume is refused `run_live`. Whose rows are whose
+  is read only from the thread's record of which rows the harness wrote.
 
 - A durable, cross-process cancel: `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
