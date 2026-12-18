@@ -104,8 +104,9 @@
   and, on an item whose type is exactly `tool_use`, `server_tool_use` or
   `mcp_tool_use`, its `input`, or on one exactly `function_call`, its
   `arguments`, stored as the marker text `"]"`; every other key is dropped,
-  and every call such an object names is refused with it. Rows whose calls
-  all run are stored exactly as before.
+  and every call such an object names is refused with it. Beside a refused
+  call, content nested deeper than 512 levels is stored in that sealed form
+  as a whole. Rows whose calls all run are stored exactly as before.
 
 - A mode, or a send's own tool list, that names a tool no source supplies
   now offers the tools that are supplied, as the reference does. It raised

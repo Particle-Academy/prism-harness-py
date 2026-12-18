@@ -568,27 +568,34 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
         )
         for item, bad in naming
     ]
-    # And every object at any depth of the content, by every text it names
-    # a call by (:func:`_links`): an object naming a refused call is stored
-    # sealed whole (:func:`_sealed_at_depth`), so every call it names is
-    # refused with it, and sealing a sealed row still changes nothing.
-    names += [
-        (
-            {
-                k
-                for text in _links(found)
-                for k, call in enumerate(calls)
-                if text in (call.get("id"), call.get("result_id"))
-            },
-            False,
-        )
-        for found in _objects(list(content.values()))
-    ]
+    # And every object of the content, under any key and at any depth below
+    # :data:`_SEAL_DEPTH`, by every text it names a call by (:func:`_links`):
+    # an object naming a refused call is stored sealed whole
+    # (:func:`_sealed_at_depth`), so every call it names is refused with it;
+    # one whose walk reaches the depth bound is sealed whenever any call is
+    # refused, so then it refuses every call it names. Sealing a sealed row
+    # still changes nothing.
+    deep_names: list[tuple[set[int], bool]] = []
+    for found, at in _objects(content):
+        texts, deep = _links(found, at)
+        named = {
+            k
+            for text in texts
+            if text != ""
+            for k, call in enumerate(calls)
+            if text in (call.get("id"), call.get("result_id"))
+        }
+        if named:
+            deep_names.append((named, deep))
     grown = True
     while grown:
         grown = False
         for named, bad in names:
             if (bad or named & refused) and not named <= refused:
+                refused |= named
+                grown = True
+        for named, deep in deep_names:
+            if ((deep and refused) or named & refused) and not named <= refused:
                 refused |= named
                 grown = True
 
@@ -652,13 +659,13 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
         items[at] = item
     sealed = {**row, "tool_calls": stored}
     merged = {**content, **sealed_lists} if sealed_lists else content
-    deep = merged
+    whole = merged
     if marked:
-        values = {key: _sealed_at_depth(entry, marked) for key, entry in merged.items()}
+        values = {key: _sealed_at_depth(entry, marked, 1) for key, entry in merged.items()}
         if any(values[key] is not merged[key] for key in merged):
-            deep = values
-    if sealed_lists or deep is not merged:
-        sealed["additional_content"] = deep
+            whole = values
+    if sealed_lists or whole is not merged:
+        sealed["additional_content"] = whole
     return sealed
 
 
@@ -670,40 +677,38 @@ _SEALED_KEYS = frozenset(("arguments", "input", "partial_json", "args", "paramet
 _OWN_ID_KEYS = ("id", "toolUseId")
 
 
-def _sealed_at_depth(value: Any, marked: Collection[str], sealed: bool = False) -> Any:
-    """``value`` with every object in it, at any depth, sealed where it
-    names a refused call (one of ``marked``):
-
-    - an object whose own id fields (:data:`_DIRECT_ID_KEYS`) name one is
-      an item of that call, stored in its sealed form (:func:`_sealed_form`);
-    - any other object that names one (any text in it outside its argument
-      keys, nested objects included but not a nested item of its own, is one
-      of the call's identities) keeps its keys, with every argument key
-      (:data:`_SEALED_KEYS`) as the marker, and so does everything inside it
-      but a nested item of its own, which is judged by itself.
-
-    Everything else is kept; a value with nothing to seal is returned as the
-    same object."""
+def _sealed_at_depth(value: Any, marked: Collection[str], depth: int) -> Any:
+    """``value`` with every object in it, at any depth, that names a refused
+    call (one of ``marked``) stored in its sealed form (:func:`_sealed_form`):
+    an object names a call when any text in it outside its argument keys,
+    nested objects included but not a nested item of its own, is one of the
+    call's identities. An object naming none is walked for one that does (a
+    call item inside a wrapper) and otherwise kept. An object whose walk
+    reaches :data:`_SEAL_DEPTH` is stored in its sealed form too, and a list
+    or object AT that depth is the marker: nothing past the bound is kept
+    (fail closed). A value with nothing to seal is returned as the same
+    object."""
     if isinstance(value, list):
-        out = [_sealed_at_depth(entry, marked, sealed) for entry in value]
+        if depth >= _SEAL_DEPTH:
+            return UNUSABLE_ARGUMENTS_RECORD
+        out = [_sealed_at_depth(entry, marked, depth + 1) for entry in value]
         return value if all(a is b for a, b in zip(out, value, strict=True)) else out
     if not isinstance(value, dict):
         return value
-    if any(isinstance(value.get(key), str) and value[key] in marked for key in _DIRECT_ID_KEYS):
+    if depth >= _SEAL_DEPTH:
+        return UNUSABLE_ARGUMENTS_RECORD
+    texts, deep = _links(value, depth)
+    if deep or any(text in marked for text in texts):
         form = _sealed_form(value)
-        return value if form == value else form
-    if _is_own_item(value) or not sealed:
-        sealed = any(text in marked for text in _links(value))
-    inner: dict[str, Any] = {}
-    for key, entry in value.items():
-        if key in _SEALED_KEYS and sealed:
-            inner[key] = UNUSABLE_ARGUMENTS_RECORD
-        elif key in _SEALED_KEYS:
-            inner[key] = _sealed_at_depth(entry, marked)
-        else:
-            own = isinstance(entry, dict) and _is_own_item(entry)
-            inner[key] = _sealed_at_depth(entry, marked, sealed and not own)
+        return value if form == value and list(form) == list(value) else form
+    inner = {key: _sealed_at_depth(entry, marked, depth + 1) for key, entry in value.items()}
     return value if all(inner[key] is value[key] for key in value) else inner
+
+
+#: The deepest nesting walked when sealing, the same bound as the PHP
+#: reference's JSON encoder: content nested deeper, beside a refused call, is
+#: sealed whole rather than walked.
+_SEAL_DEPTH = 512
 
 
 def _sealed_form(value: dict[str, Any]) -> dict[str, Any]:
@@ -733,9 +738,6 @@ _ARGUMENT_KEY_OF = {
     "function_call": "arguments",
 }
 
-#: The fields by which an item names the call it is.
-_DIRECT_ID_KEYS = ("id", "toolUseId", "call_id", "tool_use_id", "tool_call_id")
-
 
 def _is_own_item(value: Mapping[str, Any]) -> bool:
     """Whether an object is an item of its own: an identity and an argument
@@ -747,46 +749,57 @@ def _is_own_item(value: Mapping[str, Any]) -> bool:
     )
 
 
-def _links(item: Mapping[str, Any]) -> list[str]:
-    """Every text an item could name a call by: any text in it outside its
-    argument keys (and ``function.arguments``), at any depth, but not inside
-    a nested item of its own."""
+def _links(item: Mapping[str, Any], depth: int) -> tuple[list[str], bool]:
+    """Every text an item at ``depth`` could name a call by: any text in it
+    outside its argument keys (and ``function.arguments``), at any depth, but
+    not inside a nested item of its own; and whether the walk reached
+    :data:`_SEAL_DEPTH`, so that what lies past it is unknown."""
     out: list[str] = []
+    deep = [False]
+
+    def walk(value: Any, at: int) -> None:
+        if isinstance(value, str):
+            out.append(value)
+            return
+        if not isinstance(value, (list, dict)):
+            return
+        if at >= _SEAL_DEPTH:
+            deep[0] = True
+            return
+        if isinstance(value, list):
+            for entry in value:
+                walk(entry, at + 1)
+        elif not _is_own_item(value):
+            for entry in value.values():
+                walk(entry, at + 1)
+
     for key, value in item.items():
         if key in _SEALED_KEYS:
             continue
         if key == "function" and isinstance(value, dict):
             for inner, entry in value.items():
                 if inner != "arguments":
-                    _texts(entry, out)
+                    walk(entry, depth + 2)
             continue
-        _texts(value, out)
-    return out
+        walk(value, depth + 1)
+    return out, deep[0]
 
 
-def _objects(value: Any) -> list[dict[str, Any]]:
-    """Every object at any depth of ``value``, nested items included."""
-    out: list[dict[str, Any]] = []
-    stack = [value]
+def _objects(content: Mapping[str, Any]) -> list[tuple[dict[str, Any], int]]:
+    """Every object of the content's values, with its depth (each value at
+    depth 1), nested items included, below :data:`_SEAL_DEPTH`."""
+    out: list[tuple[dict[str, Any], int]] = []
+    stack: list[tuple[Any, int]] = [(value, 1) for value in content.values()]
     while stack:
-        current = stack.pop()
+        current, at = stack.pop()
+        if at >= _SEAL_DEPTH:
+            continue
         if isinstance(current, dict):
-            out.append(current)
-            stack.extend(current.values())
+            out.append((current, at))
+            stack.extend((entry, at + 1) for entry in current.values())
         elif isinstance(current, list):
-            stack.extend(current)
+            stack.extend((entry, at + 1) for entry in current)
     return out
-
-
-def _texts(value: Any, out: list[str]) -> None:
-    if isinstance(value, str):
-        out.append(value)
-    elif isinstance(value, list):
-        for entry in value:
-            _texts(entry, out)
-    elif isinstance(value, dict) and not _is_own_item(value):
-        for entry in value.values():
-            _texts(entry, out)
 
 
 #: The provider-native lists of a row's additional content.
