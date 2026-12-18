@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import math
+import tracemalloc
+from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
 
@@ -301,3 +303,74 @@ def test_a_result_whose_own_iteration_never_ends_fails_only_its_own_call(
     assert answered["c1"] == "a-result"
     assert answered["c2"] in (REFUSED, INCONSISTENT)
     assert MARK not in json.dumps([m.message for m in session.thread().messages()])
+
+
+def _reordered() -> Any:
+    ordered = OrderedDict(a=1, b=2)
+    ordered.move_to_end("a")
+    return {"o": ordered, "top": ordered}
+
+
+def test_an_ordered_mapping_is_recorded_in_its_own_order() -> None:
+    session, counts = drive(_reordered, False, "a-first")
+
+    assert counts == {"a": 1, "b": 1}
+    assert outcomes(session) == [
+        {"c1": "a-result", "c2": '{"o": {"b": 2, "a": 1}, "top": {"b": 2, "a": 1}}'}
+    ]
+
+
+class _ShiftingKey(str):
+    """A key whose hash changes after its first read."""
+
+    reads = 0
+
+    def __hash__(self) -> int:
+        _ShiftingKey.reads += 1
+        return str.__hash__(self) if _ShiftingKey.reads == 1 else 7
+
+    def __eq__(self, other: object) -> bool:
+        return str.__eq__(self, other)
+
+
+class _Fakes(dict):  # type: ignore[type-arg]
+    def __missing__(self, key: Any) -> str:
+        return "FAKE"
+
+    def __getitem__(self, key: Any) -> Any:
+        return "FAKE"
+
+
+def _missing_fake() -> Any:
+    _ShiftingKey.reads = 0
+    fakes = _Fakes()
+    dict.__setitem__(fakes, _ShiftingKey("a"), "REAL")
+    return fakes
+
+
+def test_a_result_is_copied_from_what_its_storage_holds_never_a_lookup() -> None:
+    session, counts = drive(_missing_fake, False, "a-first")
+
+    assert counts == {"a": 1, "b": 1}
+    (answered,) = outcomes(session)
+    assert "FAKE" not in answered["c2"]
+
+    from prism_harness.runtime import _storage_copy
+
+    assert _storage_copy(_missing_fake()) == {"a": "REAL"}
+
+
+def test_copying_a_result_too_large_to_record_holds_little_more_than_the_limit() -> None:
+    from prism_harness.runtime import _storage_copy
+
+    level: Any = [0]
+    for _ in range(3):
+        level = [level] * 200_000
+    tracemalloc.start()
+    try:
+        with pytest.raises(TypeError):
+            _storage_copy(level)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 200 * 1024 * 1024
