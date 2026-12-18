@@ -270,13 +270,6 @@ class World:
 
 
 HELD_CASES = _corpus("skill-held-cases.json")["cases"]
-#: Where this port's report differs from the reference's recording, by field.
-#: A host's step has no offer record the harness can verify: the reference
-#: refuses an APPROVAL of it when the decision is recorded; this port records
-#: the decision and refuses the resume (both run nothing, store no result and
-#: refuse the resume ``offer_probe_required``). Compared field by field below,
-#: and pinned whole as an expected failure so the day it agrees is noticed.
-DECISION_PATH_DIFFERS = {"host-step-held", "host-step-not-held"}
 
 
 def _held_report(case: dict[str, Any]) -> dict[str, Any]:
@@ -303,19 +296,7 @@ def _held_report(case: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param(
-            case,
-            id=case["id"],
-            marks=[pytest.mark.xfail(strict=True, reason="decision path differs")]
-            if case["id"] in DECISION_PATH_DIFFERS
-            else [],
-        )
-        for case in HELD_CASES
-    ],
-)
+@pytest.mark.parametrize("case", HELD_CASES, ids=[case["id"] for case in HELD_CASES])
 def test_the_skill_held_corpus_reports_what_the_reference_recorded(case: dict[str, Any]) -> None:
     report = _held_report(case)
 
@@ -331,14 +312,8 @@ def test_the_skill_held_corpus_agrees_on_what_ran_was_offered_and_was_stored(
     expected = case["expected_by_language"]["php"]
 
     assert report["ran"] == case["ruled_runs"]
-    for field in ("offered", "ran", "results", "resume_refusals"):
+    for field in ("offered", "ran", "results", "decision_refusals", "resume_refusals", "pending"):
         assert report[field] == expected[field], field
-    if case["id"] in DECISION_PATH_DIFFERS:
-        assert report["decision_refusals"] == []
-        assert report["pending"] == 0
-    else:
-        assert report["decision_refusals"] == expected["decision_refusals"]
-        assert report["pending"] == expected["pending"]
 
 
 # ---------------------------------------------- what a resume may release
