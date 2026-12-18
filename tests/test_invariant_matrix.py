@@ -1442,7 +1442,7 @@ def test_the_placement_matrix(phase: str, gating: str, action: str) -> None:
 def _r18_observe(
     requests: list[Any], session: Session, ran: list[tuple[str, Any]]
 ) -> dict[str, Any]:
-    from test_g418_duplicate_item_ids import duplicate_ids
+    from test_duplicate_item_ids import duplicate_ids
     from test_review_r16_items import misplaced
 
     from prism_harness.plans.thread_facts import pending_approval_calls
@@ -1476,7 +1476,7 @@ def say(world: Any, *calls: tuple[str, str, dict[str, Any]]) -> None:
 
 
 def _r18_g418_copy() -> dict[str, Any]:
-    from test_g418_duplicate_item_ids import exact_copy, parked
+    from test_duplicate_item_ids import exact_copy, parked
 
     session, runtime, requests, counts = parked("openai")
     approval = session.thread().rows()[1]["tool_approval_requests"][0]["approval_id"]

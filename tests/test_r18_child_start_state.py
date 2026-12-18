@@ -16,7 +16,7 @@ from __future__ import annotations
 import threading
 from typing import Any
 
-from test_r18_g472 import _sessions
+from test_run_lease_and_unsupplied_tools import _sessions
 
 from prism_harness.session import _MODE_PRIOR, _MODE_PROVISIONAL
 

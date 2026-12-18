@@ -174,7 +174,7 @@ OWN: dict[str, list[dict[str, Any]]] = {
         }
     ],
     # Two ids: a host row carrying ONE id on two calls sends the second call
-    # nowhere (G-418, tests/test_g418_duplicate_item_ids.py).
+    # nowhere (G-418, tests/test_duplicate_item_ids.py).
     "a row whose content holds exactly its own tool calls": [
         {
             "type": "assistant",
