@@ -18,8 +18,11 @@ from typing import Any
 import pytest
 
 from prism_harness import (
+    AgentMode,
     AgentRuntime,
+    ErrorCode,
     FileSessionStore,
+    HarnessError,
     LlmRequest,
     LlmResponse,
     LlmToolCall,
@@ -33,19 +36,18 @@ from prism_harness import (
     record_approval,
 )
 
-MODES = ModeRegistry(
-    {
-        "default": "guarded",
-        "modes": {
-            "guarded": {
-                "system_prompt": "Careful.",
-                "tools": ["gated", "open"],
-                "max_steps": 4,
-                "requires_approval": ["gated"],
-            }
-        },
-    }
-)
+_MODES_CONFIG: dict[str, Any] = {
+    "default": "guarded",
+    "modes": {
+        "guarded": {
+            "system_prompt": "Careful.",
+            "tools": ["gated", "open"],
+            "max_steps": 4,
+            "requires_approval": ["gated"],
+        }
+    },
+}
+MODES = ModeRegistry(_MODES_CONFIG)
 
 SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -581,11 +583,14 @@ class _HostThing:
 
 
 class _HostRows(FileSessionStore):
-    """A host's store whose rows carry host objects when read."""
+    """A host's store whose user rows carry host data when read: a dict
+    subclass holding a tool, and (``with_object``) an instance of a host class."""
 
-    def __init__(self, owner: object) -> None:
+    def __init__(self, owner: object, with_object: bool) -> None:
         super().__init__(tempfile.mkdtemp(prefix="prism-harness-host-rows-"))
         self.owner = owner
+        self.with_object = with_object
+        self.injected = 0
 
     def get(self, key: str) -> dict[str, Any] | None:
         payload = super().get(key)
@@ -594,13 +599,17 @@ class _HostRows(FileSessionStore):
             if isinstance(message, dict) and message.get("type") == "user":
                 extra = _HostDict(note="kept")
                 extra.owner = self.owner  # type: ignore[attr-defined]
-                message["additional_content"] = {"extra": extra, "thing": [_HostThing(self.owner)]}
+                added: dict[str, Any] = {"extra": extra}
+                if self.with_object:
+                    added["thing"] = [_HostThing(self.owner)]
+                message["additional_content"] = added
+                self.injected += 1
         return payload
 
 
-def test_rows_a_host_store_reads_reach_the_client_as_plain_data_only() -> None:
+def _host_rows_run(with_object: bool) -> tuple[World, _HostRows, list[LlmRequest], Any]:
     world = World()
-    store = _HostRows(world.gated)
+    store = _HostRows(world.gated, with_object)
     harness = PrismHarness(
         drivers={"memory": MemorySessionStore, "files": lambda: store},
         stores={"ephemeral": "memory", "durable": "files"},
@@ -613,13 +622,36 @@ def test_rows_a_host_store_reads_reach_the_client_as_plain_data_only() -> None:
         requests.append(request)
         return LlmResponse(text="done", finish_reason="stop")
 
+    runtime = AgentRuntime(client=client, modes=MODES, tools=world.registry)
     try:
-        AgentRuntime(client=client, modes=MODES, tools=world.registry).send(session, "go")
-    except Exception:  # noqa: BLE001, S110 - refusing such a row is also safe
-        pass
+        outcome: Any = runtime.send(session, "go")
+    except HarnessError as error:
+        outcome = error
+    return world, store, requests, outcome
 
-    for request in requests:
-        assert reachable(request, world) == []
+
+def test_a_container_subclass_in_a_row_a_host_store_reads_reaches_the_client_as_plain_data() -> (
+    None
+):
+    world, store, requests, _ = _host_rows_run(with_object=False)
+
+    assert store.injected > 0
+    assert len(requests) == 1
+    (user,) = [row for row in requests[0].messages if row.get("type") == "user"]
+    assert type(user["additional_content"]["extra"]) is dict
+    assert user["additional_content"]["extra"] == {"note": "kept"}
+    assert reachable(requests[0], world) == []
+    assert world.effects == {"gated": 0, "open": 0}
+
+
+def test_a_host_object_in_a_row_a_host_store_reads_is_refused_before_the_client() -> None:
+    world, store, requests, outcome = _host_rows_run(with_object=True)
+
+    assert store.injected > 0
+    assert requests == []
+    error = outcome if isinstance(outcome, HarnessError) else getattr(outcome, "error", None)
+    assert isinstance(error, HarnessError), outcome
+    assert error.code == ErrorCode.INCONSISTENT_HOST_VALUE
     assert world.effects == {"gated": 0, "open": 0}
 
 
@@ -632,12 +664,50 @@ def test_the_walk_reports_a_container_subclass_and_a_host_object() -> None:
     assert any("host object" in item for item in found)
 
 
-@pytest.mark.parametrize("field", ["provider", "model"])
-def test_a_provider_or_model_that_is_not_text_never_reaches_the_client(field: str) -> None:
-    from prism_harness.runtime import _base_str
+class _PromptModes(ModeRegistry):
+    """A host's mode source whose mode carries a system prompt that is not text."""
 
-    with pytest.raises(TypeError):
-        _base_str(None)
-    assert type(_base_str(_OtherName("x"))) is str
-    with pytest.raises(TypeError):
-        _base_str(_HostThing(field))
+    def __init__(self, prompt: object) -> None:
+        super().__init__(_MODES_CONFIG)
+        self.prompt = prompt
+
+    def resolve(self, name: str | None = None) -> AgentMode:
+        return dataclasses.replace(super().resolve(name), system_prompt=self.prompt)  # type: ignore[arg-type]
+
+    def for_agent(self, agent: str | None) -> ModeRegistry:
+        return self
+
+
+@pytest.mark.parametrize("prompt", [None, _HostThing("prompt"), 7])
+def test_a_system_prompt_that_is_not_text_is_refused_before_the_client(prompt: object) -> None:
+    world = World()
+    requests: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        return LlmResponse(text="done", finish_reason="stop")
+
+    runtime = AgentRuntime(client=client, modes=_PromptModes(prompt), tools=world.registry)
+    try:
+        runtime.send(a_session(), "go")
+    except (HarnessError, TypeError):
+        pass
+    assert requests == []
+    assert world.effects == {"gated": 0, "open": 0}
+
+
+def test_a_system_prompt_subclass_reaches_the_client_as_plain_str() -> None:
+    world = World()
+    requests: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        return LlmResponse(text="done", finish_reason="stop")
+
+    prompt = _text("Careful.", world.gated)
+    AgentRuntime(client=client, modes=_PromptModes(prompt), tools=world.registry).send(
+        a_session(), "go"
+    )
+    assert type(requests[0].system_prompt) is str
+    assert requests[0].system_prompt == "Careful."
+    assert reachable(requests[0], world) == []
