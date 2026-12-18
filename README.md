@@ -412,7 +412,9 @@ exactly `tool_use`, `server_tool_use` or `mcp_tool_use`, its `input`, or on
 a type exactly `function_call`, its `arguments`, as the marker text; every
 other key of it is dropped, and every call it names is refused with it.
 Beside a malformed call, an object nested deeper than 512 levels is stored
-in that form as a whole. Everything else in
+in that form as a whole. A `server_tool_use` or `mcp_tool_use` item naming a malformed
+call, or an item whose `type` or `name` is not text, is not stored at all,
+and neither is a result block whose `tool_use_id` answers it. Everything else in
 `additional_content` beyond `output_items`, `content_blocks` and
 `tool_calls` is persisted exactly as supplied, free text included. Do not put raw provider responses there;
 text outside an argument field is kept as it came. Your model client

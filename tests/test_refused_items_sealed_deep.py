@@ -418,8 +418,6 @@ def test_each_identity_key_survives_sealing_in_the_stored_form(key: str, enter: 
     ("kind", "field"),
     [
         ("tool_use", "input"),
-        ("server_tool_use", "input"),
-        ("mcp_tool_use", "input"),
         ("function_call", "arguments"),
     ],
 )
@@ -478,17 +476,17 @@ def test_a_sealing_row_is_stored_as_these_exact_bytes(case: str) -> None:
         ),
         (
             {"type": ["function_call"], "call_id": "call_1", "arguments": RAW},
-            {"call_id": "call_1"},
+            None,
         ),
         ({"call_id": "call_1", "arguments": RAW}, {"call_id": "call_1"}),
     ],
     ids=["case-varied", "tool_use", "function_call", "custom", "non-text-type", "no-type"],
 )
 def test_the_argument_key_is_kept_only_on_its_exact_type(
-    item: dict[str, Any], stored: dict[str, Any]
+    item: dict[str, Any], stored: dict[str, Any] | None
 ) -> None:
     row, directory = _record({"output_items": [item]}, RAW)
-    assert row["additional_content"]["output_items"] == [stored]
+    assert row["additional_content"]["output_items"] == ([] if stored is None else [stored])
     assert [text for text in _stored_strings(directory) if TOKEN in text] == []
 
 
@@ -602,8 +600,10 @@ def test_a_host_items_identity_value_that_is_not_text_is_not_stored(case: str, k
         row, directory = _record({listed: [item]}, RAW)
     except HarnessError:
         return  # refused at the entry, with nothing written
-    stored = row["additional_content"][listed][0]
-    assert key not in stored or type(stored[key]) is str
+    kept = row["additional_content"][listed]
+    # Not stored at all (a server tool use, or a type that is not text), or
+    # stored without the value.
+    assert kept == [] or (key not in kept[0] or type(kept[0][key]) is str)
     assert [text for text in _stored_strings(directory) if TOKEN in text] == []
 
 

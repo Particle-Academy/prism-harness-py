@@ -71,6 +71,10 @@ def test_an_item_naming_a_malformed_call_keeps_no_raw_text(
 ) -> None:
     out = _sealed(MALFORMED, {listed: [item]})
     assert "ZQXRAW" not in json.dumps(out)
+    if "type" in item and not isinstance(item["type"], str):
+        # A type that is not text: the item is not stored at all.
+        assert out["additional_content"][listed] == []
+        return
     sealed = out["additional_content"][listed][0]
     # Its arguments as the marker text, under the one key its EXACT type
     # carries them in; no other argument-carrying key is kept at all.
