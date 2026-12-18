@@ -71,7 +71,24 @@ UNHELD: dict[str, Callable[[], Any]] = {
     "float-key": lambda: {1.5: MARK},
     "nested-int-key": lambda: {"rows": [{"ok": 1}, {2: MARK}]},
     "colliding-keys": lambda: {1: MARK, "1": MARK},
+    "colliding-str-subclass-keys": lambda: _colliding_keys(),
 }
+
+
+class _Twin(str):
+    """Two of these with the same text are different keys of one dict."""
+
+    __hash__ = object.__hash__
+
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+
+def _colliding_keys() -> Any:
+    held: dict[Any, Any] = {}
+    held[_Twin("k")] = MARK
+    held[_Twin("k")] = MARK
+    return held
 
 
 def a_runtime(
@@ -530,3 +547,10 @@ def test_a_container_or_text_too_large_to_record_is_refused_before_it_is_copied(
         finally:
             tracemalloc.stop()
         assert peak < 2 * 1024 * 1024
+
+
+def test_a_mapping_whose_keys_copy_to_the_same_text_is_refused() -> None:
+    from prism_harness.runtime import _storage_copy
+
+    with pytest.raises(TypeError):
+        _storage_copy(_colliding_keys())
