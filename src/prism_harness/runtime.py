@@ -2888,8 +2888,6 @@ def _result_text(result: Any) -> str:
 MAX_RESULT_VALUES = 1_000_000
 #: The characters a result's strings and keys may hold, counted in every place.
 MAX_RESULT_TEXT = 16_000_000
-_STR_HASH: object = str.__hash__
-_STR_EQ: object = str.__eq__
 
 
 def _storage_copy(value: Any) -> Any:
@@ -2901,8 +2899,8 @@ def _storage_copy(value: Any) -> Any:
     would write ``1``, ``None``, ``True`` or ``1.5`` as another, string key),
     a container inside itself (a cycle; a value shared by several places is
     not one), more than :data:`MAX_RESULT_VALUES` values or
-    :data:`MAX_RESULT_TEXT` characters of text, an ``OrderedDict`` whose keys
-    hash or compare with their own code or whose order is not its pairs, or
+    :data:`MAX_RESULT_TEXT` characters of text, an ``OrderedDict`` with a key
+    that is not exactly a ``str`` or whose order is not its pairs, or
     any other type.
     NaN and Infinity are refused by the JSON write that follows."""
     root: list[Any] = []
@@ -2922,8 +2920,10 @@ def _storage_copy(value: Any) -> Any:
         if item is None or kind is bool:
             copy, children = item, []
         elif issubclass(kind, str):
+            text += str.__len__(item)  # measured before any copy is made
+            if text > MAX_RESULT_TEXT:
+                raise TypeError("more text than a result may hold")
             copy, children = str.__str__(item), []
-            text += len(copy)
         elif issubclass(kind, int):
             copy, children = int.__int__(item), []
         elif issubclass(kind, float):
@@ -2931,19 +2931,16 @@ def _storage_copy(value: Any) -> Any:
         elif issubclass(kind, dict):
             # The stored pairs, never a lookup: no key is hashed or compared,
             # and no __missing__ or __getitem__ runs.
+            _within(counted, dict.__len__(item))
             pairs = list(dict.items(item))
             if any(not issubclass(type(name), str) for name, _ in pairs):
                 raise TypeError("a key JSON would write as another")
             if issubclass(kind, OrderedDict):
                 # Its own order, read with OrderedDict's own iteration, which
-                # hashes and compares each key: only a key that does both
-                # with str's own methods is read that way.
-                if any(
-                    getattr(type(name), "__hash__", None) is not _STR_HASH
-                    or getattr(type(name), "__eq__", None) is not _STR_EQ
-                    for name, _ in pairs
-                ):
-                    raise TypeError("a key that runs its own code when read")
+                # hashes and compares each key: only a key of exactly str
+                # (whose hash and comparison no class can replace) is read so.
+                if any(type(name) is not str for name, _ in pairs):
+                    raise TypeError("a key that may run its own code when read")
                 by_key = {id(name): stored for name, stored in pairs}
                 order = list(islice(OrderedDict.__iter__(item), len(pairs) + 1))
                 if len(order) != len(pairs) or len({id(name) for name in order}) != len(pairs):
@@ -2953,6 +2950,7 @@ def _storage_copy(value: Any) -> Any:
             children = [(str.__str__(name), stored) for name, stored in pairs]
             text += sum(len(name) for name, _ in children)
         elif issubclass(kind, list | tuple):
+            _within(counted, list.__len__(item) if issubclass(kind, list) else tuple.__len__(item))
             stored_items = (
                 list(list.__iter__(item)) if issubclass(kind, list) else list(tuple.__iter__(item))
             )
@@ -2976,6 +2974,13 @@ def _storage_copy(value: Any) -> Any:
             leaving.append((len(pending), id(item)))
             pending.extend((child, copy, at) for at, child in reversed(children))
     return root[0]
+
+
+def _within(counted: int, adding: int) -> None:
+    """Refuses a container whose stored length would take the values past
+    :data:`MAX_RESULT_VALUES`, before anything of it is copied."""
+    if counted + adding > MAX_RESULT_VALUES:
+        raise TypeError("more values than a result may hold")
 
 
 class _ResultRefused(Exception):

@@ -87,14 +87,14 @@
 
 - A tool handler's return value is recorded as copied from its storage with
   the base types' own methods (a `dict`, `list` or `tuple` subclass by its
-  stored items, an `OrderedDict` in its own order, a `str`, `int` or `float`
+  stored items, an `OrderedDict` keyed by `str` in its own order, a `str`, `int` or `float`
   subclass as its plain value), never
   through its own methods. One that cannot be serialised (a set, a cycle,
   bytes, NaN or Infinity, more than 1,000,000 values or 16,000,000 characters
   of text counted in every place they appear, a mapping with a key that is not
-  a string, which JSON would write as another key, or an `OrderedDict` whose
-  keys hash or compare with their own methods or whose order does not hold
-  exactly its stored pairs), or whose own
+  a string, which JSON would write as another key, or an `OrderedDict` with a
+  key that is not exactly a `str` or whose order does not hold exactly its
+  stored pairs), or whose own
   reads raise or disagree with that copy, is recorded
   as the tool failing, with exactly "The tool's result could not be
   serialised, so it was not recorded." or the `inconsistent_host_value`
