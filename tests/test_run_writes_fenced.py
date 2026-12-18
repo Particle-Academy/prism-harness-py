@@ -17,6 +17,7 @@ the STORED output: the stale run left it exactly as it was.
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -29,11 +30,15 @@ from test_step_allowance import World
 
 from prism_harness import (
     AgentRuntime,
+    FileSessionStore,
     HarnessError,
     LlmRequest,
     LlmResponse,
     LlmToolCall,
+    MemorySessionStore,
     ModeRegistry,
+    Participant,
+    PrismHarness,
     RunBudget,
     RunContext,
     Session,
@@ -521,3 +526,97 @@ def test_ending_a_run_decides_from_the_run_as_stored_under_the_lock(
 
     assert ended == ("cancelled", False)
     assert open_session().state()["run"]["status"] == "cancelled"
+
+
+# -- a nested run's writes need every enclosing run's lease ---------------------
+
+
+def _nested() -> tuple[Session, Session, Callable[[], Session]]:
+    """A root session and its subagent child's, over shared stores."""
+    directory = tempfile.mkdtemp(prefix="prism-nested-")
+    locks = MemorySessionStore()
+
+    def harness() -> PrismHarness:
+        return PrismHarness(
+            drivers={"memory": lambda: locks, "files": lambda: FileSessionStore(directory)},
+            stores={"ephemeral": "memory", "durable": "files"},
+        )
+
+    def open_root() -> Session:
+        return harness().for_(Participant("User", 1)).session("support")
+
+    child = harness().for_(Participant("User", 1)).session("support::sub::worker")
+    return open_root(), child, open_root
+
+
+def _without_leases(files: dict[str, str]) -> dict[str, str]:
+    return {key: text for key, text in files.items() if not key.endswith(":lease")}
+
+
+def test_a_child_whose_root_lost_its_lease_writes_nothing_on_its_way_out(
+    clock: list[int],
+) -> None:
+    """The root's lease is taken while its subagent child runs. The child
+    stops at its next renewal, and none of its failure-path writes (its
+    delegation settle, its run-tree refund, its rows, its run state) land,
+    though its own lease was never taken."""
+    world = World()
+    seen: list[dict[str, str]] = []
+
+    def take_root() -> None:
+        take_over(world.root())
+        seen.append(_without_leases(stored_files(world.directory)))
+
+    # The root's first step delegates; the child's first step (the next model
+    # call) is where the root's lease is taken, and it asks for a tool.
+    world.on_request = lambda: setattr(world, "on_request", take_root)
+    world.calls(("worker", {"task": "Do it."}))
+    world.calls(("echo", {}))
+    world.text("Done.")
+    world.text("Fine.")
+
+    error = raises_lost(lambda: world.runtime.send(world.root(), "go"))
+
+    assert seen, "the child never ran"
+    assert _code(error) == "session_lock_lost"
+    assert world.ran == []
+    assert _without_leases(stored_files(world.directory)) == seen[0]
+
+
+def test_a_nested_runs_settle_is_refused_once_an_enclosing_run_lost_its_lease(
+    clock: list[int],
+) -> None:
+    root, child, open_root = _nested()
+    key = f"{child.key()}:child"
+    child.claim_child_steps("run-1", 100, 300, True, lambda counted: 3)
+    with root.run_lease(60), child.run_lease(60):
+        take_over(open_root())
+        before = child._durable.get(key)
+        error = raises_lost(lambda: child.settle_child_steps("run-1", 1))
+    assert _code(error) == "session_lock_lost"
+    assert child._durable.get(key) == before
+
+
+def test_a_nested_runs_write_holds_the_enclosing_leases_root_first(clock: list[int]) -> None:
+    root, child, _ = _nested()
+    key = f"{child.key()}:child"
+    child.claim_child_steps("run-1", 100, 300, True, lambda counted: 3)
+    store = root._lock_store
+    real = store.with_lock
+    taken: list[str] = []
+
+    def with_lock(name: str, callback: Callable[[], Any], *args: Any, **kwargs: Any) -> Any:
+        if name.endswith(":lease"):
+            taken.append(name)
+        return real(name, callback, *args, **kwargs)
+
+    with root.run_lease(60), child.run_lease(60):
+        taken.clear()
+        store.with_lock = with_lock  # type: ignore[method-assign]
+        try:
+            child.settle_child_steps("run-1", 1)
+        finally:
+            store.with_lock = real  # type: ignore[method-assign]
+    assert taken == [f"{root.key()}:lease", f"{child.key()}:lease"]
+    stored = child._durable.get(key)
+    assert isinstance(stored, dict) and stored["child_steps"]["steps"] == 1
