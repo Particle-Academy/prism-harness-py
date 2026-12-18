@@ -822,7 +822,10 @@ class AgentRuntime:
             tool_names = stored_form(list(tool_names))
         if isinstance(prompt, str):
             prompt = stored_form(prompt)
-        with outside_any_start(), session.run_lease(self.lock_ttl(session), prompt != ""):
+        with (
+            outside_any_start(),
+            session.run_lease(self.lock_ttl(session), prompt != "", exclusive=resumes is not None),
+        ):
             # The resume of a settled step (``resumes``, the run that went
             # pending) reads the run again under the session lock, now that
             # its lease is held: another turn may have run since the settle
@@ -835,7 +838,7 @@ class AgentRuntime:
             ):
                 raise _ResumeMovedOn
             return self._run_turn(
-                session, prompt, tool_names, context, additional_content, schema, resume
+                session, prompt, tool_names, context, additional_content, schema, resume, resumes
             )
 
     def offers_now(self, session: Session) -> frozenset[str]:
@@ -863,6 +866,7 @@ class AgentRuntime:
         additional_content: Sequence[object],
         schema: dict[str, Any] | None,
         resume: Mapping[str, Any] | None = None,
+        resumes: str | None = None,
     ) -> AgentResponse:
         # Refused before a run exists: a bad attachment is a mistake in the call,
         # and it should not cost a run, events or budget.
@@ -1364,6 +1368,7 @@ class AgentRuntime:
                     unsupplied_in,
                     _judged_step(stored) if prompt == "" else None,
                     run,
+                    resumes,
                 )
 
             ended: list[ToolCallInput] = []
@@ -2592,6 +2597,7 @@ class AgentRuntime:
         unsupplied_in: Callable[[list[dict[str, Any]]], Unsupplied] | None = None,
         judged: tuple[int | None, dict[str, Any] | None] | None = None,
         run: RunContext | None = None,
+        resumes: str | None = None,
     ) -> list[HarnessTool]:
         """Act on the decisions recorded for the last turn that stopped for a person.
 
@@ -2614,7 +2620,11 @@ class AgentRuntime:
         # ``history``: the rows the run already read, when nothing was
         # written since (a resume): no second read (G-387 round 16).
         first = session.thread().rows() if history is None else history
-        if self._unresolved(session, mode, first) is None and not replaced_earlier_steps(first):
+        if (
+            resumes is None
+            and self._unresolved(session, mode, first) is None
+            and not replaced_earlier_steps(first)
+        ):
             return list(offered)
 
         # Then under the session lock, reading again inside it. Two workers
@@ -2633,6 +2643,22 @@ class AgentRuntime:
             # ONE read of the thread for everything the answer needs (G-387
             # round 16): the rows, their positions and run ids together.
             stored, entries = thread.snapshot()
+            # The resume of a settled step (``resumes``) answers nothing and
+            # writes nothing unless the thread is still that run's: its step
+            # the last one, and no call left without an outcome.
+            if resumes is not None:
+                step = last_tool_step(stored)
+                owner = (
+                    entries[step].run_id
+                    if step is not None and entries[step].written_by_harness
+                    else None
+                )
+                if (
+                    owner != resumes
+                    or self._unresolved(live, mode, stored) is not None
+                    or replaced_earlier_steps(stored)
+                ):
+                    raise _ResumeMovedOn
             # The step the resume judged without the lock must be the one
             # held now (the same place, the same row): one any writer
             # recorded since is never answered on a judgement made about

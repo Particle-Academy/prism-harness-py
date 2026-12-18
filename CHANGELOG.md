@@ -58,7 +58,9 @@
   events, the same place as in the other language ports.
 - `complete_tool()` and `expire_pending_tools()` re-read the run under the
   session lock before they resume it; a run that has moved on is left as it
-  is, with nothing written.
+  is, with nothing written. While that resume runs, a new message on the
+  session is refused `run_live`, and the resume answers only its own run's
+  step.
 
 - A durable, cross-process cancel (G-285): `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,

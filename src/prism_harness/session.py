@@ -60,6 +60,7 @@ def _lease_record(lease: _TurnLease) -> dict[str, Any]:
         "run_id": lease.run_id,
         "holder": _holder(),
         "expires_at": lease_now() + lease.ttl_seconds,
+        **({"exclusive": True} if lease.exclusive else {}),
     }
 
 
@@ -114,6 +115,8 @@ class _TurnLease:
     token: str
     ttl_seconds: int
     run_id: str | None = None
+    #: Held by the resume of a settled step: no new message runs beside it.
+    exclusive: bool = False
 
 
 #: The run leases this context's turns hold, by session key. A nested turn on
@@ -1813,7 +1816,9 @@ class Session:
         return self._lock_store.with_lock(f"{self.key()}:cancel-lock", work, 10, 10)
 
     @contextmanager
-    def run_lease(self, ttl_seconds: float, new_message: bool = False) -> Iterator[None]:
+    def run_lease(
+        self, ttl_seconds: float, new_message: bool = False, exclusive: bool = False
+    ) -> Iterator[None]:
         """Hold this session's RUN LEASE for a live turn (G-387 round 18,
         A10): ``<sessionKey>:lease`` = ``{"token", "run_id", "holder",
         "expires_at"}`` in the lock store, the key the G-414 fence and the
@@ -1836,7 +1841,9 @@ class Session:
         if self.key() in held:
             yield
             return
-        lease = _TurnLease(self, secrets.token_hex(16), max(1, int(ttl_seconds)))
+        lease = _TurnLease(
+            self, secrets.token_hex(16), max(1, int(ttl_seconds)), exclusive=exclusive
+        )
         store = self._lock_store
         key = f"{self.key()}:lease"
         beside: list[bool] = []
@@ -1845,7 +1852,11 @@ class Session:
         def take() -> None:
             current = store.get(key)
             if _live_lease(current):
-                if not new_message:
+                # An ``exclusive`` lease (the resume of a settled step) takes
+                # no new message beside it either.
+                if not new_message or (
+                    isinstance(current, dict) and current.get("exclusive") is True
+                ):
                     raise HarnessError.run_live()
                 beside.append(True)
                 return
