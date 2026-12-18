@@ -124,17 +124,23 @@ class RunFallbackSkipped:
 
 @dataclass(frozen=True)
 class RunCancelRequested:
-    """A run was asked to stop, emitted BEFORE :class:`RunCancelled` (the
-    G-285 event, this port's subset). ``state`` here is ``awaiting_tool`` (it
-    waited on tools that outlast its turn) or ``ended_holding`` (it had
-    already ended, failed or completed, while its step was held); either
-    way its pending calls are settled and it never resumes (G-391.6)."""
+    """A person asked a run to stop (G-285), emitted once, by the process that
+    wrote the durable flag, BEFORE :class:`RunCancelled`. ``state`` is
+    ``running`` (the run stops at its next check), ``parked`` (it was
+    waiting on a person and is settled now, with :class:`RunCancelled` right
+    after it), ``awaiting_tool`` (it waited on tools that outlast its turn:
+    its pending calls are settled and it never resumes, G-391.6) or
+    ``ended_holding`` (it had already ended, failed or completed, while its
+    step was held: its held tools are cancelled, closed by
+    :class:`HeldToolsCancelled`, never :class:`RunCancelled`)."""
 
     type: str = field(default="run.cancel_requested", init=False)
     run_id: str = ""
     session_key: str = ""
     parent_run_id: str | None = None
     root_run_id: str | None = None
+    #: The named agent this run spends as (G-321), or None in the legacy
+    #: namespace, where :meth:`HarnessEvents.to_dict` omits it.
     harness_agent: str | None = None
     state: str = "running"
     at: str = ""
@@ -142,14 +148,16 @@ class RunCancelRequested:
 
 @dataclass(frozen=True)
 class RunCancelled:
-    """A run ended because it was cancelled (G-285). Emitted INSTEAD of
-    ``run.finished`` or ``run.failed``, never beside them."""
+    """A run ended because a person cancelled it, or the run tree it began in
+    (G-285). Emitted INSTEAD of ``run.finished`` or ``run.failed``, never
+    beside them."""
 
     type: str = field(default="run.cancelled", init=False)
     run_id: str = ""
     session_key: str = ""
     parent_run_id: str | None = None
     root_run_id: str | None = None
+    #: As on :class:`RunCancelRequested`.
     harness_agent: str | None = None
     at: str = ""
 
@@ -297,6 +305,8 @@ HarnessEvent = (
     RunStarted
     | RunFinished
     | RunFailed
+    | RunCancelRequested
+    | RunCancelled
     | ToolAutoAllowed
     | ToolApprovalAsked
     | ToolApproved
@@ -307,8 +317,6 @@ HarnessEvent = (
     | RunFellBack
     | RunFallbackSkipped
     | RunAwaitingTool
-    | RunCancelRequested
-    | RunCancelled
     | HeldToolsCancelled
 )
 HarnessListener = Callable[[HarnessEvent], None]

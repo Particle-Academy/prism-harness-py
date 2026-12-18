@@ -133,14 +133,27 @@ def test_a_malformed_carried_spend_fails_closed(stored: object) -> None:
         "unmetered_runs": 0,
     }
 
-    # Rewrite the runtime's own stored row the way a hand edit would (G-387
-    # round 16: a row a HOST records carries no spend at all, as read).
-    from prism_harness.thread import _record_in_run
+    # Rewrite the runtime's own stored row the way a hand edit of the store
+    # would (G-387 round 16: a row a HOST records carries no spend at all,
+    # as read). A value strict JSON cannot store (NaN) cannot be written
+    # through the harness at all: its writer refuses it.
+    if isinstance(stored, dict) and "nan" in repr(stored.get("cost_usd")):
+        from prism_harness.thread import _record_in_run
 
-    rows = [entry.message for entry in session.thread().messages()]
-    rows[-1] = {**rows[-1], "harness_agent_spend": stored}
-    session.thread().clear()
-    _record_in_run(session.thread(), rows, "rewritten-run")
+        rows = [entry.message for entry in session.thread().messages()]
+        with pytest.raises(HarnessError) as unstorable:
+            _record_in_run(
+                session.thread(), [{**rows[-1], "harness_agent_spend": stored}], "rewritten-run"
+            )
+        assert unstorable.value.code == "unserialisable_value"
+    thread = session.thread()
+    document = thread._store.get(thread._key)
+    assert document is not None
+    for entry in reversed(document["messages"]):
+        if entry["message"].get("tool_approval_requests"):
+            entry["message"]["harness_agent_spend"] = stored
+            break
+    thread._store.put(thread._key, document)
     record_approval(session, paused.pending_approvals[0].id, True)
 
     with pytest.raises(HarnessError) as refused:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -43,6 +44,9 @@ class FileSessionStore:
     def __init__(self, directory: str | Path) -> None:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
+        # Held around every commit (re-entrant: put_if_lease holds it across
+        # its lease check and the put it makes).
+        self._commit = threading.RLock()
 
     def durability(self) -> Durability:
         return Durability.DURABLE
@@ -99,12 +103,30 @@ class FileSessionStore:
         temporary.write_text(document, encoding="utf-8")
 
         try:
-            # Atomic on both POSIX and Windows. A reader sees the whole old
-            # payload or the whole new one, never half of either.
-            replace_state_file(temporary, target)
+            with self._commit:
+                # Atomic on both POSIX and Windows. A reader sees the whole
+                # old payload or the whole new one, never half of either.
+                replace_state_file(temporary, target)
         except OSError:
             temporary.unlink(missing_ok=True)
             raise
+
+    def put_if_lease(
+        self,
+        key: str,
+        payload: dict[str, Any],
+        lease: Callable[[], bool],
+        ttl_seconds: float | None = None,
+    ) -> bool:
+        """:meth:`put`, only while ``lease()`` holds, checked in the same hold
+        of this store's commit lock as the write: no write of this store lands
+        between the check and the write. False, and nothing written, when the
+        lease is gone. Across processes the caller's key lock still applies."""
+        with self._commit:
+            if not lease():
+                return False
+            self.put(key, payload, ttl_seconds)
+            return True
 
     def forget(self, key: str) -> None:
         self._path_for(key).unlink(missing_ok=True)

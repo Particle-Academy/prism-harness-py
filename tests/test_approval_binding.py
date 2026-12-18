@@ -158,7 +158,10 @@ def test_a_copy_altering_the_args_under_the_kept_request_never_runs(when: str, h
     # The copy's calls: at most one outcome each, never a run.
     assert len(outcomes(world, 2)) <= 1
     assert all(not text.startswith("echo:") for text in outcomes(world, 2))
-    assert len(outcomes(world, 1)) == (1 if held == "altered" else 2)
+    # The parked call keeps ONE outcome (its replaced denial). Beside the
+    # altered call, the copy's exact repeat of the parked call (same id, tool
+    # and arguments) is no call at all, so it has no outcome of its own.
+    assert len(outcomes(world, 1)) == 1
 
 
 def test_a_request_without_a_binding_binds_its_own_call_by_position() -> None:
