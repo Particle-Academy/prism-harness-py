@@ -1,4 +1,4 @@
-"""G-391.6 A: tools that outlast their turn.
+"""Tools that outlast their turn.
 
 Every row enters where a host enters: ``runtime.send`` / ``send_structured``,
 ``decide`` / ``record_approval``, and the completion calls
@@ -823,7 +823,7 @@ def test_a_resume_that_fails_is_reported_by_class_and_the_completion_still_count
     assert "secret-detail" not in caplog.text
 
 
-# -- independent review of G-391.6 (F1, F2, F3, F8, F11) ---------------------------
+# -- independent review of tools that outlast their turn (F1, F2, F3, F8, F11) ---------------------------
 
 
 def test_f1_a_resume_keeps_the_narrowed_offer_and_spends_against_the_original_cap() -> None:

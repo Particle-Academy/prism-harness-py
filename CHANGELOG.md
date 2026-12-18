@@ -75,6 +75,15 @@
   keeps who its turn ran as under `actor` (never read back) and the named
   agent it spends as under `agent` (renamed from `actor`; still checked
   against the session's agent before a resume).
+- `complete_tool()` and `expire_pending_tools()` re-read the run and its
+  thread under the session lock before they resume it. A resume that finds
+  the session moved on (another run in the slot, a cancel, a new held step,
+  a row the harness did not write for that run, a gated call without an
+  outcome, or an earlier step left unanswered) does not begin its run and
+  writes nothing. One that finds it moved on after its run began answers no
+  call and ends that run failed with `run_live`. Whose rows are whose is
+  read only from the thread's record of which rows the harness wrote.
+- A message sent while a run is live is now refused (run_live); use inject to add input to a running turn.
 
 - A durable, cross-process cancel: `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
@@ -119,9 +128,8 @@
   writes anything, renewed before each model step and each tool, and dropped
   when the turn ends. A resume while another run on the session still holds
   an unexpired lease is refused with `HarnessError` coded `run_live`, and
-  writes nothing. A new message is still taken beside a live run, unless it
-  would deny a call of that run's step, in which case it is refused
-  `run_live` too. A lease left by a worker that died lapses at `expires_at`.
+  writes nothing. A new message is refused the same way (see below). A
+  lease left by a worker that died lapses at `expires_at`.
 - `HarnessError` coded `session_lock_lost`: a run whose lease another worker
   took (it lapsed while a call ran) writes nothing more of its turn and fails
   with "session_lock_lost: the harness run no longer owns the session lock.".

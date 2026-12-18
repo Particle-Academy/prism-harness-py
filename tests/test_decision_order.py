@@ -120,7 +120,7 @@ def _race(
     """Two concurrent decisions on one approval id, in a FORCED order: ``first``
     takes the session lock and is held inside it, after its pending check,
     until ``second`` has started and is blocked on that lock. Proves the two are
-    serialised; never relies on which thread the scheduler runs first (G-514:
+    serialised; never relies on which thread the scheduler runs first (the decision-order fix:
     a hosted macOS runner let the approve win, which the old test read as a
     double record)."""
     inside, release = threading.Event(), threading.Event()
@@ -169,7 +169,7 @@ def _race(
         # A deny first: the approve finds nothing pending.
         (False, True, ["recorded", "approval_not_pending"], [False], []),
         # An approve first: the deny still revokes it, as ANY DENY IS FINAL
-        # (G-401) requires, so both are recorded and the call never runs.
+        # requires, so both are recorded and the call never runs.
         (True, False, ["recorded", "recorded"], [True, False], []),
     ],
     ids=["approve-approve", "deny-deny", "deny-then-approve", "approve-then-deny"],

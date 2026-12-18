@@ -42,7 +42,7 @@ class AgentMode:
     #: Whether runs in this mode may keep an agent plan (G-360). Off unless set.
     plans: bool = False
     #: The bindings a run in this mode may fall back to, in order, when its
-    #: provider is unavailable (G-391.6). Empty by default: nothing falls back
+    #: provider is unavailable. Empty by default: nothing falls back
     #: unless the host lists it here.
     fallback: tuple[FallbackBinding, ...] = ()
 
@@ -185,7 +185,7 @@ class ModeRegistry:
                 f"Harness mode [{wanted}] declares a malformed plans flag: expected true or false."
             )
 
-        # G-391.6: refused (ValueError), never ignored, when malformed.
+        # Refused (ValueError), never ignored, when malformed.
         fallback = parse_fallback(mode.get("fallback"), f"Harness mode [{wanted}]")
 
         return AgentMode(

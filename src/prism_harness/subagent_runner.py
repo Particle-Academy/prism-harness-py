@@ -314,7 +314,7 @@ def _framed(error: BaseException) -> tuple[str, str]:
         )
     code = harness_code(error)
     if code == "run_cancelled":
-        # A person cancelled the tree (G-285): the child stopped, and the
+        # A person cancelled the tree: the child stopped, and the
         # parent stops at its own next check on the same ledger.
         return "cancelled", REASONS["cancelled"]
     if code is not None and code in CEILINGS:

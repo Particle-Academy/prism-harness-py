@@ -82,7 +82,7 @@ class RunFailed:
 @dataclass(frozen=True)
 class RunFellBack:
     """A step's call failed on an availability failure, and the step is being
-    tried on the next binding the host listed (G-391.6).
+    tried on the next binding the host listed.
 
     ``reason`` is ``rate_limited``, ``overloaded``, ``server_error``,
     ``connection`` or ``stalled``. A switch loses the provider's prompt
@@ -107,7 +107,7 @@ class RunFellBack:
 
 @dataclass(frozen=True)
 class RunFallbackSkipped:
-    """A listed fallback binding was passed over for a step (G-391.6):
+    """A listed fallback binding was passed over for a step:
     ``non_portable_content`` (the conversation carries a provider file id,
     and nothing is re-uploaded) or ``limit_exhausted`` (a window read for its
     account and provider is empty and not yet reset)."""
@@ -125,12 +125,12 @@ class RunFallbackSkipped:
 
 @dataclass(frozen=True)
 class RunCancelRequested:
-    """A person asked a run to stop (G-285), emitted once, by the process that
+    """A person asked a run to stop, emitted once, by the process that
     wrote the durable flag, BEFORE :class:`RunCancelled`. ``state`` is
     ``running`` (the run stops at its next check), ``parked`` (it was
     waiting on a person and is settled now, with :class:`RunCancelled` right
     after it), ``awaiting_tool`` (it waited on tools that outlast its turn:
-    its pending calls are settled and it never resumes, G-391.6) or
+    its pending calls are settled and it never resumes) or
     ``ended_holding`` (it had already ended, failed or completed, while its
     step was held: its held tools are cancelled, closed by
     :class:`HeldToolsCancelled`, never :class:`RunCancelled`)."""
@@ -140,7 +140,7 @@ class RunCancelRequested:
     session_key: str = ""
     parent_run_id: str | None = None
     root_run_id: str | None = None
-    #: The named agent this run spends as (G-321), or None in the legacy
+    #: The named agent this run spends as, or None in the legacy
     #: namespace, where :meth:`HarnessEvents.to_dict` omits it.
     harness_agent: str | None = None
     state: str = "running"
@@ -150,8 +150,8 @@ class RunCancelRequested:
 @dataclass(frozen=True)
 class RunCancelled:
     """A run ended because a person cancelled it, or the run tree it began in
-    (G-285). Emitted INSTEAD of ``run.finished`` or ``run.failed``, never
-    beside them."""
+    . Emitted INSTEAD of ``run.finished`` or ``run.failed``, never
+        beside them."""
 
     type: str = field(default="run.cancelled", init=False)
     run_id: str = ""
@@ -166,7 +166,7 @@ class RunCancelled:
 @dataclass(frozen=True)
 class HeldToolsCancelled:
     """The pending calls a run held were cancelled after the run had already
-    ended, failed or completed (G-391.6): what was cancelled is the held
+    ended, failed or completed: what was cancelled is the held
     tools, NOT the run, which keeps the status it ended with. Closes the pair
     its :class:`RunCancelRequested` (state ``ended_holding``) opened. Never
     :class:`RunCancelled`, which replaces a run's end, and this run's end was
@@ -224,7 +224,7 @@ class PendingToolSettled:
 
 @dataclass(frozen=True)
 class RunAwaitingTool:
-    """A run parked on tools that outlast its turn (G-391.6 A). The session
+    """A run parked on tools that outlast its turn. The session
     takes no new message until each call completes or reaches its deadline.
     Never a capability, never a hash: call ids and the earliest deadline."""
 

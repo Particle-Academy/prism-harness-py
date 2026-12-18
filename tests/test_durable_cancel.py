@@ -1,4 +1,4 @@
-"""G-285: a durable, cross-process cancel.
+"""A durable, cross-process cancel.
 
 Ports prism-harness's tests/DurableCancelTest.php, case for case, through the
 public API (send, send_structured, decide, record_approval, plan advance,
@@ -246,13 +246,13 @@ class World:
         return run_id
 
     def cancel(self, run_id: str, name: str = "ada", scope: str = "chat") -> str:
-        """Red by assertion on a build without G-285, not by a missing method."""
+        """Red by assertion on a build without the durable cancel, not by a missing method."""
         runtime, session = self.web(name, scope)
-        assert hasattr(session, "cancel"), "Session.cancel() is G-285"
-        assert hasattr(runtime, "cancel"), "AgentRuntime.cancel() is G-285"
+        assert hasattr(session, "cancel"), "Session.cancel() is the durable cancel"
+        assert hasattr(runtime, "cancel"), "AgentRuntime.cancel() is the durable cancel"
         outcome = runtime.cancel(session, run_id)
         enum = getattr(prism_harness, "CancelOutcome", None)
-        assert enum is not None, "prism_harness.CancelOutcome is G-285"
+        assert enum is not None, "prism_harness.CancelOutcome is the durable cancel"
         assert isinstance(outcome, enum)
         return str(outcome.value)
 
@@ -323,7 +323,7 @@ def worlds(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., World]]:
 
 
 def approval_status(session: Session, approval_id: str) -> str:
-    assert hasattr(session, "approval_status"), "Session.approval_status() is G-285"
+    assert hasattr(session, "approval_status"), "Session.approval_status() is the durable cancel"
     status = session.approval_status(approval_id)
     assert isinstance(status, str)
     return status
@@ -575,7 +575,7 @@ def test_answers_no_turn_not_running_and_unsupported_without_changing_anything(
         MemorySessionStore(),
         FileSessionStore(world.directory),
     )
-    assert hasattr(local, "cancel"), "Session.cancel() is G-285"
+    assert hasattr(local, "cancel"), "Session.cancel() is the durable cancel"
     assert local.cancel(second).value == "unsupported"
     assert world.status() == "completed"
     assert world.names() == ["run.finished", "run.finished"]
@@ -767,7 +767,7 @@ def test_keeps_the_running_calls_own_result_beside_the_refusal_when_a_cancel_rac
 def test_keeps_cancelled_when_an_earlier_build_writes_a_terminal_state_after_cancel(
     worlds: Callable[..., World],
 ) -> None:
-    # Mixed deploy (G-285, decision D): an earlier build does not read the
+    # Mixed deploy (decision D): an earlier build does not read the
     # cancel flag, so its process can still end the run its own way after a
     # cancel. The cancel was recorded first, durably, so every read of this
     # build keeps it cancelled. A new run with no cancel recorded for it reads
@@ -1041,12 +1041,12 @@ def test_cancels_a_subagent_child_parked_on_an_approval_when_its_run_tree_is_can
     assert world.status(scope=CHILD) == "cancelled"
 
 
-# G-502 (open): a run-tree cancel does not yet announce run.cancelled for a
+# Open: a run-tree cancel does not yet announce run.cancelled for a
 # member run parked in ANOTHER session that nothing touches afterwards. Its
 # status reads cancelled (above); the event is the gap. Kept here, skipped, so
-# the gap stays visible until G-502 lands and this is unskipped.
+# the gap stays visible until that lands and this is unskipped.
 @pytest.mark.skip(
-    reason="G-502: a run-tree cancel does not yet emit run.cancelled for member runs"
+    reason="a run-tree cancel does not yet emit run.cancelled for member runs"
     " in other sessions that nothing touches; their status reads cancelled"
 )
 def test_announces_run_cancelled_once_for_a_child_parked_when_its_run_tree_is_cancelled(
