@@ -907,17 +907,29 @@ def _proposed() -> dict[str, Any]:
     return machine.propose(draft, "digest", PlanIds(), 1_900_000_000, None, limits)
 
 
-@pytest.mark.parametrize("hook", ["after_turn", "decided"])
+@pytest.mark.parametrize("hook", ["after_turn", "decided", "context"])
 def test_a_plan_hook_that_reconciles_after_the_lease_is_lost_is_refused(
     clock: list[int], hook: str
 ) -> None:
     first, open_session = _sessions()
     plans = _plans(first)
+    # A mode that runs with plans, as the runtime that owns them attaches.
+    plans._attach(
+        ModeRegistry(
+            {"default": "work", "modes": {"work": {"system_prompt": "W.", "plans": True}}}
+        ),
+        None,
+    )
     plans.write(first, _proposed(), None)
     key = f"{first.key()}:plan"
     with first.run_lease(60):
         take_over(open_session())
         before = first.plan_store().get(key)
-        error = raises_lost(lambda: getattr(plans, hook)(first))
+        call = (
+            (lambda: plans.context(first, "new message", "work"))
+            if hook == "context"
+            else (lambda: getattr(plans, hook)(first))
+        )
+        error = raises_lost(call)
     assert _code(error) == "session_lock_lost"
     assert first.plan_store().get(key) == before
