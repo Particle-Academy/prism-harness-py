@@ -1,17 +1,19 @@
 """A refused call's provider items are stored sealed at every depth.
 
 An item naming a call whose arguments cannot be used is stored with its
-identity keys only ("type", "id", "call_id", "name", "status") and its
-argument fields ("arguments", "input", "partial_json", "args",
-"parameters", and a Chat Completions "function"'s "arguments") as the core
-marker; every other key of it is dropped. That holds for an item at any
-depth: nested inside a wrapper item, or kept under a key that is not a
-list. A wrapper that only holds such an item keeps everything else. A row
-whose calls all run is stored exactly as written.
+identity keys only ("type", "id", "call_id", "name", "status",
+"tool_use_id"), and its "input" (an Anthropic tool use) or "arguments" (a
+Responses function call) as the core marker TEXT; every other key of it, at
+any depth, is dropped. That holds for an item at any depth: nested inside a
+wrapper item, or kept under a key that is not a list. A wrapper that only
+holds such an item keeps everything else. The refused call itself is stored
+as the marker with its name, so core pairs the sealed item to it and never
+sends its real argument text. A row whose calls all run is stored exactly
+as written.
 
 Entered where the real callers enter: the runtime storing a model's step
 (``AgentRuntime.send``) and a host's ``thread().record``; every stored byte
-is scanned, and every later request.
+is scanned, and every later request, as core puts it on the wire.
 
 The expected stored forms are written out by hand: an oracle on output, not
 a copy of the rule.
@@ -136,9 +138,7 @@ REFUSED: dict[str, dict[str, Any]] = {
         ]
     },
     "argument-field-under-another-key": {"output_items": [_BASE]},
-    "other-argument-names-on-the-item": {
-        "output_items": [{**_BASE, "args": SEALED, "parameters": SEALED}]
-    },
+    "other-argument-names-on-the-item": {"output_items": [_BASE]},
     "call-item-under-a-key-that-is-not-a-list": {
         "provider_state": {"last": _BASE, "cursor": "kept"}
     },
@@ -303,13 +303,13 @@ REPLAYED: dict[str, tuple[str, str, dict[str, Any], dict[str, Any]]] = {
         "tool_calls",
         "openai",
         _CHAT,
-        {"id": "fc_1", "type": "function", "function": {"name": "clock", "arguments": SEALED}},
+        {"id": "fc_1", "type": "function"},
     ),
     "mistral": (
         "tool_calls",
         "mistral",
         _CHAT,
-        {"id": "fc_1", "type": "function", "function": {"name": "clock", "arguments": SEALED}},
+        {"id": "fc_1", "type": "function"},
     ),
 }
 
@@ -356,6 +356,11 @@ def test_a_sealed_row_is_sent_through_core_under_its_own_id(shape: str) -> None:
     runtime.send(session, "What time is it?")
     step = next(e.message for e in session.thread().messages() if e.message.get("tool_calls"))
     assert step["additional_content"][listed] == [expected]
+    # The refused call itself: the marker, with its name, so core pairs the
+    # sealed item to it rather than sending it again beside it.
+    assert step["tool_calls"][0]["arguments"] == SEALED
+    assert step["tool_calls"][0]["arguments_malformed"] is True
+    assert step["tool_calls"][0]["name"] == "clock"
     messages = [message_from_dict(m) for m in sent[1].messages]
     plain = [m for m in messages if not isinstance(m, SystemMessage)]
     if listed == "content_blocks":
@@ -377,3 +382,49 @@ def test_a_sealed_row_is_sent_through_core_under_its_own_id(shape: str) -> None:
         sent_ids = [call["id"] for message in body for call in message.get("tool_calls") or []]
         assert sent_ids == ["fc_1"]
     assert TOKEN not in json.dumps(body, default=str)
+
+
+#: Every key a refused call's stored item keeps as given.
+KEPT = ["type", "id", "call_id", "name", "status", "tool_use_id"]
+
+
+@pytest.mark.parametrize("key", KEPT)
+@pytest.mark.parametrize("enter", ["runtime", "host"])
+def test_each_identity_key_survives_sealing_in_the_stored_form(key: str, enter: str) -> None:
+    item: dict[str, Any] = {
+        "call_id": "call_1",
+        key: "call_1" if key == "call_id" else f"kept-{key}",
+        "server_name": "dropped",
+        "partial_json": RAW,
+        "args": RAW,
+        "function": {"name": "clock", "arguments": RAW},
+        "cache_control": {"type": "ephemeral"},
+        "extra": {"id": "w", "input": RAW},
+    }
+    expected = {"call_id": "call_1", key: item[key]}
+    content = {"output_items": [item]}
+    if enter == "runtime":
+        stored, later, directory, ran = _run(content, RAW)
+        assert ran == 0
+        assert [text for text in later if TOKEN in text] == []
+    else:
+        stored, directory = _record(content, RAW)
+    assert stored["additional_content"]["output_items"] == [expected]
+    assert [text for text in _stored_strings(directory) if TOKEN in text] == []
+
+
+@pytest.mark.parametrize(
+    ("kind", "field"),
+    [
+        ("tool_use", "input"),
+        ("server_tool_use", "input"),
+        ("mcp_tool_use", "input"),
+        ("function_call", "arguments"),
+    ],
+)
+def test_an_items_arguments_are_stored_as_the_marker_text(kind: str, field: str) -> None:
+    item = {"type": kind, "id": "fc_1", "name": "clock", field: {"q": RAW}, "status": "done"}
+    stored, _ = _record({"content_blocks": [item]}, RAW)
+    assert stored["additional_content"]["content_blocks"] == [
+        {"type": kind, "id": "fc_1", "name": "clock", field: SEALED, "status": "done"}
+    ]

@@ -4,9 +4,9 @@ Any item of a row's ``output_items``, ``content_blocks`` or ``tool_calls``
 that names a malformed call (its ``id`` or ``call_id`` is the call's id or
 result id) is sealed, whatever its type label says: a case-varied, unknown,
 missing or non-string type, or a custom tool call carrying that identity.
-On a tool-call item every argument-carrying field is sealed (``arguments``,
-``input``, ``partial_json``, ``function.arguments``), not only the one its
-type implies. A separate custom tool item, naming no call, is untouched.
+Such an item keeps its identity keys only, with ``arguments`` and
+``input`` as the marker; every other argument-carrying field
+(``partial_json``, ``function.arguments``) is dropped. A separate custom tool item, naming no call, is untouched.
 
 And one call carried in several lists, or twice in one list (a streamed
 block beside the final one), is sealed in every item: an item finding every
@@ -71,11 +71,13 @@ def test_an_item_naming_a_malformed_call_keeps_no_raw_text(
     out = _sealed(MALFORMED, {listed: [item]})
     assert "ZQXRAW" not in json.dumps(out)
     sealed = out["additional_content"][listed][0]
-    for field in ("arguments", "input", "partial_json"):
+    # Its arguments as the marker text; any other argument-carrying key
+    # (``partial_json``, a ``function``) is not kept at all.
+    for field in ("arguments", "input"):
         if field in item:
             assert sealed[field] == UNUSABLE_ARGUMENTS_RECORD, field
-    if "function" in item:
-        assert sealed["function"]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
+    assert "partial_json" not in sealed
+    assert "function" not in sealed
 
 
 def test_a_separate_custom_tool_item_naming_no_call_is_untouched() -> None:
