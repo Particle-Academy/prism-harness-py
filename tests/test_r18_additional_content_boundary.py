@@ -2,10 +2,12 @@
 
 The three provider lists (``output_items``, ``content_blocks``,
 ``tool_calls``) are sealed: no raw argument text of a refused call stays in
-them. Every other key is the host's, stored exactly as supplied, a raw
-provider response or a function-shaped dict nested in a message item
-included: the README tells a client not to put raw provider responses
-there. Both sides are pinned here, at a host's ``thread().record``.
+them. Under every other key, an object at any depth that names a refused
+call keeps its identity keys and sealed arguments only (a raw provider
+response naming it, a function-shaped dict nested in a message item);
+anything else there is the host's, stored exactly as supplied, free text
+quoting the raw text included. Both sides are
+pinned here, at a host's ``thread().record``.
 """
 
 from __future__ import annotations
@@ -68,6 +70,9 @@ def test_the_three_lists_are_sealed_and_every_other_key_is_stored_as_supplied() 
 
     assert stored["output_items"][0]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
     assert stored["content_blocks"][0]["input"] == UNUSABLE_ARGUMENTS_RECORD
-    assert stored["tool_calls"][0]["function"]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
-    for key, value in host_keys.items():
-        assert json.dumps(stored[key]) == json.dumps(value), key
+    assert stored["tool_calls"][0] == {"type": "function", "id": "c1"}
+    # The raw response names the refused call (its nested entry has no id of
+    # its own, so it is part of it): it keeps its identity keys only.
+    assert stored["raw_response"] == {}
+    assert stored["message"] == {"type": "message", "content": [{"type": "function", "id": "c1"}]}
+    assert json.dumps(stored["note"]) == json.dumps(host_keys["note"])
