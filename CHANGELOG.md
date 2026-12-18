@@ -226,6 +226,8 @@
   `offer_probe_required`, with nothing written and nothing run. A resume
   that finds its step already answered (no step paused, every call with
   its outcome) runs nothing and is not refused.
+- Upgrade note: a step parked by 0.5.4 whose run slot no longer holds the
+  parking run will not run its approval after upgrading; decide it again.
 - Behaviour change: a call in a parked step whose tool the mode does not list
   at all, and that needed no approval, is now answered "Tool call was not run
   because its tool is not offered" when the step resumes. It read "Tool call

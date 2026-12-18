@@ -1045,9 +1045,12 @@ class Session:
         in the thread (G-387 round 9); :meth:`run` reads the run it replaced
         meanwhile."""
         self._assert_writable()
+        # The slot as STORED now, never this object's cached copy: another
+        # worker may have begun, failed or finished a run since it was read.
+        slot = self._stored_run_slot()
         # A run id a stored harness step names is never begun again, but for
         # the parked run continued under its own id.
-        if self._names_run(run_id) and not self._continues_own_parked_run(run_id):
+        if self._names_run(run_id) and not self._continues_own_parked_run(run_id, slot):
             raise HarnessError.run_id_taken()
         member: dict[str, Any] = {
             "tree": dict(tree) if isinstance(tree, dict) else tree,
@@ -1059,7 +1062,6 @@ class Session:
         # run had stopped. Read when an approval's run has no record left. A
         # run parked on approvals stays ``running`` in this port, so the
         # thread's paused step says it stopped.
-        slot = self.state().get("run")
         held = slot.get("id") if isinstance(slot, dict) else None
         continues = (
             held
@@ -1138,11 +1140,22 @@ class Session:
             for entry in self.thread().messages()
         )
 
-    def _continues_own_parked_run(self, run_id: str) -> bool:
-        """Whether beginning ``run_id`` continues the run the slot holds under
-        its own id: that run stopped (or is the thread's parked run) and did
-        not fail."""
-        slot = self.state().get("run")
+    def _stored_run_slot(self) -> object:
+        """The run slot as STORED now, read under the run state's write lock,
+        never from this object's cached state: a Session held across other
+        workers' runs judges what they wrote, not what it read before."""
+        key = self._ephemeral_key()
+
+        def read() -> object:
+            stored = self._ephemeral.get(key)
+            return deepcopy(stored.get("run")) if isinstance(stored, dict) else None
+
+        return self._lock_store.with_lock(f"{key}:write", read, 10, 5)
+
+    def _continues_own_parked_run(self, run_id: str, slot: object) -> bool:
+        """Whether beginning ``run_id`` continues the run the slot (as stored)
+        holds under its own id: that run stopped (or is the thread's parked
+        run) and did not fail."""
         if not isinstance(slot, dict) or slot.get("id") != run_id:
             return False
         status = slot.get("status")
@@ -1166,7 +1179,7 @@ class Session:
         if parked is None:
             return
         mark, offer = parked
-        slot = self.state().get("run")
+        slot = self._stored_run_slot()
         if (
             not isinstance(slot, dict)
             or slot.get("id") != run_id
@@ -1272,9 +1285,20 @@ class Session:
             for held, entry in newest:
                 if len(kept) < _RUN_TREE_HISTORY or held in parked or held in pinned:
                     kept[held] = entry
-            self._durable.put(key, {"seq": seq, "runs": kept})
+            _put_fenced(self._durable, key, {"seq": seq, "runs": kept})
 
-        self._durable.with_lock(key, change, 10, 5)
+        def locked() -> None:
+            self._durable.with_lock(key, change, 10, 5)
+
+        # A write the run makes as its own, FENCED like its run state: while
+        # this context holds the session's run lease or its lock's lease, the
+        # entry lands only if that lease is still ours, checked in the same
+        # step; a run that lost the session records no tree.
+        fence = _LEASES.get().get(f"{self.key()}:state")
+        if fence is None:
+            locked()
+        else:
+            fence(locked)
 
     def _run_tree(self, run_id: str) -> dict[str, str] | None:
         stored = self._durable.get(self._run_trees_key()) or {}
@@ -1323,7 +1347,7 @@ class Session:
         holds that run.
 
         Internal: read by the runtime before an approved call runs."""
-        slot = self.state().get("run")
+        slot = self._stored_run_slot()
         if (
             isinstance(slot, dict)
             and slot.get("id") == asked_run_id
@@ -1456,6 +1480,9 @@ class Session:
             store.put(key, _lease_record(lease))
 
         store.with_lock(key, take, 10, 5)
+        # Read nothing this object cached before the lease: whatever another
+        # worker wrote meanwhile is read from the store.
+        self._cached_state = None
         thread_key = f"{self.key()}:thread"
         if beside:
             concurrent = _CONCURRENT.set({**_CONCURRENT.get(), thread_key: True})
