@@ -196,3 +196,71 @@ def test_a_result_whose_class_read_raises_fails_only_its_own_call(
     assert counts == {"a": 1, "b": 1}
     assert outcomes(session) == [{"c1": "a-result", "c2": INCONSISTENT}]
     assert MARK not in json.dumps([m.message for m in session.thread().messages()])
+
+
+class _ItemsHideAll(dict):  # type: ignore[type-arg]
+    """A mapping JSON reads as empty (through ``items()``) while its storage
+    holds itself."""
+
+    def items(self) -> Any:
+        return iter([])
+
+
+def _hidden_cycle() -> Any:
+    looped = _ItemsHideAll()
+    dict.__setitem__(looped, "self", looped)
+    return looped
+
+
+class _ItemsRaise(dict):  # type: ignore[type-arg]
+    def items(self) -> Any:
+        raise RuntimeError(MARK)
+
+
+class _IterRaise(list):  # type: ignore[type-arg]
+    def __iter__(self) -> Any:
+        raise RuntimeError(MARK)
+
+
+def _shared_wide() -> Any:
+    # A value shared by many places is not a cycle: JSON writes it in each.
+    shared = {"leaf": [1, 2, 3]}
+    return {"a": shared, "b": [shared, shared], "c": {"d": shared}}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        _hidden_cycle,
+        lambda: {"k": [_hidden_cycle()]},
+        lambda: _ItemsRaise({"k": 1}),
+        lambda: {"k": _ItemsRaise({"j": 1})},
+        lambda: _IterRaise([1]),
+    ],
+    ids=[
+        "hidden-cycle",
+        "nested-hidden-cycle",
+        "items-raises",
+        "nested-items-raises",
+        "iter-raises",
+    ],
+)
+@pytest.mark.parametrize("order", ["a-first", "b-first"])
+@pytest.mark.parametrize("gated", [True, False], ids=["approved", "ungated"])
+def test_a_result_that_hides_a_cycle_or_raises_when_read_fails_only_its_own_call(
+    value: Callable[[], Any], gated: bool, order: str
+) -> None:
+    session, counts = drive(value, gated, order)
+
+    assert counts == {"a": 1, "b": 1}
+    (answered,) = outcomes(session)
+    assert answered["c1"] == "a-result"
+    assert answered["c2"] in (REFUSED, INCONSISTENT)
+    assert MARK not in json.dumps([m.message for m in session.thread().messages()])
+
+
+def test_a_result_sharing_a_value_in_many_places_is_recorded() -> None:
+    session, counts = drive(_shared_wide, False, "a-first")
+
+    assert counts == {"a": 1, "b": 1}
+    assert outcomes(session) == [{"c1": "a-result", "c2": json.dumps(_shared_wide())}]
