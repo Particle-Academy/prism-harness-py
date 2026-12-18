@@ -2914,7 +2914,7 @@ def _plain_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ``inconsistent_host_value``."""
     try:
         plain = stored_form(rows)
-    except (TypeError, ValueError, RecursionError):
+    except Exception:  # noqa: BLE001 - a host's own row value may raise anything when read
         raise HarnessError.inconsistent_host_value("thread row") from None
     return plain if isinstance(plain, list) else []
 

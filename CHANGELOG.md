@@ -26,7 +26,7 @@ BREAKING CHANGE: LlmRequest.tools carries read-only tool descriptors (name, desc
   `provider` or `model` that is not a `str` is refused before the client is
   called.
 - `request.messages` is plain JSON data, copied from the thread's rows for
-  every request: a row a session store returns holding anything JSON cannot
+  every request: a row a session store returns that cannot be read, or that holds anything JSON cannot
   hold is refused with `inconsistent_host_value` before the client is called,
   and a `dict` or `list` subclass in a row reaches the client as its plain
   type.
