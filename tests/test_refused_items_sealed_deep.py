@@ -19,12 +19,17 @@ a copy of the rule.
 
 from __future__ import annotations
 
+import json
 import pathlib
 import tempfile
 from collections.abc import Callable
 from typing import Any
 
 import pytest
+from prism.providers.anthropic.maps import map_messages as anthropic_map
+from prism.providers.mistral.maps import map_messages as chat_map
+from prism.providers.openai.maps import map_messages as responses_map
+from prism.value_objects.messages import SystemMessage, message_from_dict
 
 from prism_harness import (
     AgentRuntime,
@@ -273,3 +278,102 @@ def test_an_item_naming_no_refused_call_beside_a_refused_one_is_stored_as_writte
     assert items[0]["arguments"] == SEALED
     assert items[1] == quoted
     assert items[2] == wrapper
+
+
+#: A Chat Completions tool call as returned (OpenAI chat completions, Mistral).
+_CHAT = {
+    "id": "fc_1",
+    "type": "function",
+    "index": 0,
+    "function": {"name": "clock", "arguments": RAW, "strict": True},
+}
+
+#: A refused call as each provider returned it, with keys beyond its
+#: identity, and as it is stored: (the item list, the provider, the item
+#: returned, the item stored).
+REPLAYED: dict[str, tuple[str, str, dict[str, Any], dict[str, Any]]] = {
+    "anthropic": (
+        "content_blocks",
+        "anthropic",
+        {"type": "tool_use", "id": "fc_1", "name": "clock", "input": RAW, "cache": RAW},
+        {"type": "tool_use", "id": "fc_1", "name": "clock", "input": SEALED},
+    ),
+    "openai-responses": ("output_items", "openai", _fc(RAW, raw_text=RAW), _fc(SEALED)),
+    "openai-chat-completions": (
+        "tool_calls",
+        "openai",
+        _CHAT,
+        {"id": "fc_1", "type": "function", "function": {"name": "clock", "arguments": SEALED}},
+    ),
+    "mistral": (
+        "tool_calls",
+        "mistral",
+        _CHAT,
+        {"id": "fc_1", "type": "function", "function": {"name": "clock", "arguments": SEALED}},
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", list(REPLAYED))
+def test_a_sealed_row_is_sent_through_core_under_its_own_id(shape: str) -> None:
+    """The stored item keeps its identity and carries its arguments as the
+    marker TEXT (a ``tool_use`` input too, never an object), so core sends
+    the refused call again under its own id, and nothing of its raw text.
+    Core's Chat Completions body (OpenAI chat completions, Mistral) is the
+    one its Mistral map writes."""
+    listed, provider, item, expected = REPLAYED[shape]
+    directory = tempfile.mkdtemp(prefix="prism-seal-replay-")
+    session = (
+        _harness(directory)
+        .for_(Participant("User", 1))
+        .session("replay")
+        .using_mode("chat")
+        .using_provider(provider)
+        .using_model("m")
+    )
+    responses = [
+        LlmResponse(
+            text="",
+            finish_reason="tool_calls",
+            tool_calls=[LlmToolCall("fc_1", "clock", RAW, "call_1")],  # type: ignore[arg-type]
+            additional_content={listed: [item]},
+        ),
+        LlmResponse(text="done", finish_reason="stop"),
+    ]
+    sent: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        sent.append(request)
+        return responses.pop(0)
+
+    runtime = AgentRuntime(
+        client=client,
+        tools=ToolRegistry().register(_Clock()),
+        modes=ModeRegistry(
+            {"default": "chat", "modes": {"chat": {"tools": ["clock"], "max_steps": 4}}}
+        ),
+    )
+    runtime.send(session, "What time is it?")
+    step = next(e.message for e in session.thread().messages() if e.message.get("tool_calls"))
+    assert step["additional_content"][listed] == [expected]
+    messages = [message_from_dict(m) for m in sent[1].messages]
+    plain = [m for m in messages if not isinstance(m, SystemMessage)]
+    if listed == "content_blocks":
+        body: Any = anthropic_map(plain)
+        sent_ids = [
+            block["id"]
+            for message in body
+            if isinstance(message.get("content"), list)
+            for block in message["content"]
+            if block.get("type") == "tool_use"
+        ]
+        assert sent_ids == ["fc_1"]
+    elif listed == "output_items":
+        body = responses_map(messages)
+        calls = [entry for entry in body if entry.get("type") == "function_call"]
+        assert [(entry.get("id"), entry.get("call_id")) for entry in calls] == [("fc_1", "call_1")]
+    else:
+        body = chat_map(plain, [])
+        sent_ids = [call["id"] for message in body for call in message.get("tool_calls") or []]
+        assert sent_ids == ["fc_1"]
+    assert TOKEN not in json.dumps(body, default=str)

@@ -689,18 +689,29 @@ def _sealed_at_depth(value: Any, marked: Collection[str]) -> Any:
     return value if all(inner[key] is value[key] for key in value) else inner
 
 
-def _sealed_form(value: Any) -> Any:
-    """An item as it is stored once sealed: every argument key, at any depth
-    inside it (a nested item included), carries the marker; nothing else of
-    it changes."""
-    if isinstance(value, list):
-        return [_sealed_form(entry) for entry in value]
-    if not isinstance(value, dict):
-        return value
-    return {
-        key: UNUSABLE_ARGUMENTS_RECORD if key in _SEALED_KEYS else _sealed_form(entry)
-        for key, entry in value.items()
-    }
+def _sealed_form(value: dict[str, Any]) -> dict[str, Any]:
+    """An item naming a refused call as it is stored: its identity keys
+    (:data:`_IDENTITY_KEYS`) as given, each argument key as the marker (a
+    ``function`` keeps its ``name``, and its ``arguments`` as the marker),
+    and nothing else."""
+    out: dict[str, Any] = {}
+    for key, entry in value.items():
+        if key in _IDENTITY_KEYS:
+            out[key] = entry
+        elif key in _SEALED_KEYS:
+            out[key] = UNUSABLE_ARGUMENTS_RECORD
+        elif key == "function" and isinstance(entry, dict):
+            function: dict[str, Any] = {}
+            if "name" in entry:
+                function["name"] = entry["name"]
+            if "arguments" in entry:
+                function["arguments"] = UNUSABLE_ARGUMENTS_RECORD
+            out[key] = function
+    return out
+
+
+#: The keys an item naming a refused call keeps as given.
+_IDENTITY_KEYS = frozenset(("type", "id", "call_id", "name", "status"))
 
 
 def _is_own_item(value: Mapping[str, Any]) -> bool:
