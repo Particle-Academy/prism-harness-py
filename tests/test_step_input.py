@@ -1,4 +1,4 @@
-"""G-391.4: skills bringing authorised tools mid-turn (B), and a person's
+"""Skills bringing authorised tools mid-turn (B), and a person's
 message injected at the next step (A).
 
 Mirrors prism-harness tests/StepInputTest.php. Every test enters where a host

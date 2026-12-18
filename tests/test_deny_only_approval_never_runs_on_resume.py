@@ -60,9 +60,7 @@ def _drop_offer_record(world: World) -> None:
 
 
 def _tool_events(world: World) -> list[str]:
-    return [
-        type(event).__name__ for event in world.events if type(event).__name__ in TOOL_EVENTS
-    ]
+    return [type(event).__name__ for event in world.events if type(event).__name__ in TOOL_EVENTS]
 
 
 def _assert_closed_with_nothing_run(world: World) -> None:

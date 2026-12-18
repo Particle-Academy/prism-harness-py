@@ -1,4 +1,4 @@
-"""G-391.4: the cross-language corpus every port drives with the same inputs.
+"""The cross-language corpus every port drives with the same inputs.
 
 Mirrors prism-harness tests/StepInputCorpusTest.php. The fixture is the
 reference's ``tests/Fixtures/harness-step-input.json``, copied unchanged.
