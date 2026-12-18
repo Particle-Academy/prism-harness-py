@@ -1092,3 +1092,157 @@ def test_a_stored_row_whose_same_id_items_are_in_another_order_binds_each_by_its
         )
         assert replayed == [own], wire_id
         assert [args for args, _ in entry["results"]] == [own], wire_id
+
+
+def _model_turn_with_extra(kind: str, calls: list[LlmToolCall], items: list[Any]) -> Rig:
+    """A rig whose model answers the first send with ``calls`` and their
+    provider content (``content_blocks`` or ``output_items``), then text."""
+    step = LlmResponse(
+        text="",
+        finish_reason="tool_calls",
+        tool_calls=calls,
+        additional_content={kind: items},
+    )
+    rig = Rig([step])
+    if kind == "output_items":
+        rig.session.using_provider("openai")
+    return rig
+
+
+def _call_item(kind: str, id_: str, arguments: Any, name: str = "weather") -> dict[str, Any]:
+    if kind == "content_blocks":
+        return {"type": "tool_use", "id": id_, "name": name, "input": arguments}
+    return {
+        "type": "function_call",
+        "id": id_,
+        "call_id": id_,
+        "name": name,
+        "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments),
+    }
+
+
+def _replayed(kind: str, row: dict[str, Any]) -> list[tuple[str, Any]]:
+    """A sent assistant row's replayed call items as (id, arguments)."""
+    extra = row.get("additional_content") or {}
+    if kind == "content_blocks":
+        return [(b["id"], b["input"]) for b in extra.get("content_blocks") or []]
+    return [(i["id"], i["arguments"]) for i in extra.get("output_items") or []]
+
+
+@pytest.mark.parametrize("kind", ["content_blocks", "output_items"])
+def test_a_usable_call_sharing_its_id_with_a_malformed_one_keeps_its_arguments_and_item(
+    kind: str,
+) -> None:
+    """A model turn returns two calls under one id, one with arguments that
+    cannot be used. Only that call and its own item are stored as unusable;
+    the other runs, keeps its arguments and its item, and each call is sent
+    on the next request with its own item."""
+    calls = [
+        LlmToolCall("c1", "weather", {"city": "Paris"}),
+        LlmToolCall("c1", "weather", "{bad"),  # type: ignore[arg-type]
+    ]
+    items = [_call_item(kind, "c1", {"city": "Paris"}), _call_item(kind, "c1", "{bad")]
+    rig = _model_turn_with_extra(kind, calls, items)
+
+    rig.agent.send(rig.session, "first")
+    rig.agent.send(rig.session, "next")
+
+    assert rig.ran == [{"city": "Paris"}]
+    sent = rig.messages(len(rig.requests) - 1)
+    row = next(r for r in sent if r["type"] == "assistant" and r.get("tool_calls"))
+    assert [(c["id"], c["arguments"]) for c in row["tool_calls"]] == [
+        ("c1", {"city": "Paris"}),
+        ("c1_1", "]"),
+    ]
+    paris = {"city": "Paris"} if kind == "content_blocks" else json.dumps({"city": "Paris"})
+    assert _replayed(kind, row) == [("c1", paris), ("c1_1", "]")]
+
+
+def _store_extra(rig: Rig, kind: str, items: list[Any]) -> None:
+    """Replace the stored assistant row's provider content (a store another
+    writer edited)."""
+    thread = rig.session.thread()
+    document = thread._store.get(thread._key)
+    assert document is not None
+    for entry in document["messages"]:
+        if entry["message"].get("type") == "assistant":
+            entry["message"]["additional_content"] = {kind: items}
+    thread._store.put(thread._key, document)
+
+
+@pytest.mark.parametrize("kind", ["content_blocks", "output_items"])
+@pytest.mark.parametrize(
+    ("calls", "cities"),
+    [
+        ([("c1", "weather", "Paris")], ["Rome"]),
+        ([("c1", "weather", "Paris"), ("c1", "weather", "Rome")], ["Paris", "Berlin"]),
+    ],
+    ids=["one-call", "two-calls"],
+)
+def test_a_stored_item_that_holds_no_call_under_a_call_id_refuses_the_request(
+    kind: str, calls: list[tuple[str, str, str]], cities: list[str]
+) -> None:
+    """A stored item whose id is a call's but whose arguments are no call's
+    is never sent: the request is refused, and nothing reaches the provider."""
+    rig = Rig([])
+    row = assistant(calls)
+    if kind == "output_items":
+        rig.session.using_provider("openai")
+    rig.session.thread().record([{"type": "user", "content": "Cities?"}, row, results(calls)])
+    _store_extra(rig, kind, [_call_item(kind, "c1", {"city": city}) for city in cities])
+
+    with pytest.raises(HarnessError) as refused:
+        rig.agent.send(rig.session, "next")
+
+    assert refused.value.code == "duplicate_tool_call_id"
+    assert rig.requests == []
+
+
+def test_a_responses_item_of_a_call_with_no_call_id_follows_its_call_wire_id() -> None:
+    """Two Responses calls share an id and carry no call id of their own:
+    each is sent with its wire id as its call id, and its item's call_id
+    names that same wire id."""
+    calls = [
+        LlmToolCall("c1", "weather", {"city": "Paris"}),
+        LlmToolCall("c1", "weather", {"city": "Rome"}),
+    ]
+    items = [
+        _call_item("output_items", "c1", {"city": "Paris"}),
+        _call_item("output_items", "c1", {"city": "Rome"}),
+    ]
+    rig = _model_turn_with_extra("output_items", calls, items)
+
+    rig.agent.send(rig.session, "first")
+    rig.agent.send(rig.session, "next")
+
+    sent = rig.messages(len(rig.requests) - 1)
+    row = next(r for r in sent if r["type"] == "assistant" and r.get("tool_calls"))
+    pairs = [(i["id"], i["call_id"]) for i in row["additional_content"]["output_items"]]
+    assert pairs == [("c1", "c1"), ("c1_1", "c1_1")]
+    answered = [
+        r["tool_call_id"] for x in sent if x["type"] == "tool_result" for r in x["tool_results"]
+    ]
+    assert answered == ["c1", "c1_1"]
+
+
+def test_an_item_with_no_tool_name_holds_no_named_call() -> None:
+    """A replayed block without a tool name never holds a call that has one:
+    it holds none, and the request is refused rather than sent."""
+    rows: list[dict[str, Any]] = [
+        {"type": "user", "content": "Cities?"},
+        {
+            **assistant([("c1", "weather", "Paris"), ("c1", "weather", "Rome")]),
+            "additional_content": {
+                "content_blocks": [
+                    {"type": "tool_use", "id": "c1", "input": {"city": "Paris"}},
+                    {"type": "tool_use", "id": "c1", "name": "weather", "input": {"city": "Rome"}},
+                ]
+            },
+        },
+        results([("c1", "weather", "Paris"), ("c1", "weather", "Rome")]),
+    ]
+
+    with pytest.raises(HarnessError) as refused:
+        with_wire_ids(rows)
+
+    assert refused.value.code == "duplicate_tool_call_id"
