@@ -621,7 +621,8 @@ def test_runs_an_approved_call_once_when_two_workers_resume_at_once() -> None:
         return AgentRuntime(client=client, modes=GUARDED, tools=tools)
 
     first = runtime().send(open_session(), "go")
-    record_approval(open_session(), first.pending_approvals[0].id, True)
+    # Decided in a process of its own, by its own runtime.
+    runtime().decide(open_session(), first.pending_approvals[0].id, True)
 
     workers = [
         threading.Thread(target=lambda: runtime().send(open_session(), "")) for _ in range(2)

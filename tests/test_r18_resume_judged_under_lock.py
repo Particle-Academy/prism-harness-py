@@ -22,6 +22,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from decision_written import approval_past_the_offer
 from test_r18_exact_str_ids import BAD
 from test_r18_legacy_deny_only import World
 
@@ -55,9 +56,14 @@ def _host_session(world: World) -> Any:
     )
 
 
-def _new_step(session: Any, approved: bool, *, denied_sibling: bool = False) -> None:
+def _new_step(
+    session: Any, approved: bool, *, denied_sibling: bool = False, past_the_offer: bool = False
+) -> None:
     """Step B: gated call c9 (x), decided ``approved``; with
-    ``denied_sibling``, also gated call c8 (y), denied."""
+    ``denied_sibling``, also gated call c8 (y), denied. With
+    ``past_the_offer``, the approval is one the decision API refuses (a
+    session with no runtime to ask) and is written past that refusal
+    (:mod:`decision_written`)."""
     calls = [{"id": "c9", "name": "x", "arguments": {}}]
     requests = [{"approval_id": "a9", "tool_call_id": "c9", "arguments_format": 1}]
     if denied_sibling:
@@ -74,7 +80,10 @@ def _new_step(session: Any, approved: bool, *, denied_sibling: bool = False) -> 
             },
         ]
     )
-    record_approval(session, "a9", approved, None if approved else "no")
+    if approved and past_the_offer:
+        approval_past_the_offer(session, "a9")
+    else:
+        record_approval(session, "a9", approved, None if approved else "no")
     if denied_sibling:
         record_approval(session, "a8", False, "no")
 
@@ -140,7 +149,7 @@ def test_a_step_that_can_only_be_denied_once_the_lock_is_held_never_runs_an_appr
     record_approval(world.session(), "a1", False, "no")
 
     _resume_is_refused_with_nothing_written(
-        world, monkeypatch, lambda: _new_step(_host_session(world), True)
+        world, monkeypatch, lambda: _new_step(_host_session(world), True, past_the_offer=True)
     )
     assert "c9" not in world.outcomes()
 

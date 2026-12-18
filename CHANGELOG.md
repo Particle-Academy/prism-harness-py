@@ -97,6 +97,20 @@
 
 ### Changed
 
+- **Behaviour change:** an approval is checked against the session's offer
+  when it is recorded, by the same rule the resume runs its call under.
+  `record_approval` and `AgentRuntime.decide` refuse an approval whose call
+  the offer does not hold now (its tool was unsupplied when the step parked,
+  is outside the tool names the step recorded, or is listed by the mode and
+  supplied by no source now) with `HarnessError` coded
+  `offer_probe_required`, and write nothing. A denial is always recorded.
+  The offer is asked of the session's runtime: the one registered with
+  `PrismHarness(runtime=runtime)`, else the first runtime to serve that
+  session; `AgentRuntime.decide` serves the session itself. With no runtime
+  to ask, `record_approval` refuses every approval the same way, so a host
+  whose harness has no `runtime=` and that records approvals on a session no
+  runtime has served must register the runtime or decide with
+  `runtime.decide`.
 - **Behaviour change:** only a decision recorded through `record_approval` or
   `AgentRuntime.decide` lets a call run. An approval inside a row the host
   records is kept as history and the call is answered not run, with "Not run:

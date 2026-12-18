@@ -762,6 +762,17 @@ raises a `HarnessError` coded `approval_not_pending` for an approval id the run
 never issued, or one already answered, and writes nothing, so a made-up id cannot
 cancel a real one.
 
+An approval is also checked against the session's offer when it is recorded, by
+the rule the resume runs its call under. `record_approval()` and
+`runtime.decide()` raise a `HarnessError` coded `offer_probe_required`, and write
+nothing, for an approval whose call the offer does not hold now: its tool was
+unsupplied when the step parked, is outside the tool names the step recorded, or
+is listed by the mode and supplied by no source now. A denial is always
+recorded. The offer is asked of the session's runtime, as for a parked step:
+register it with `PrismHarness(runtime=runtime)`, or decide with
+`runtime.decide()`, which serves the session itself. With no runtime to ask,
+`record_approval()` refuses every approval this way.
+
 Each call is decided by its own approval. When a step's tool call ids repeat
 (some providers reuse one id within a response; an empty id counts), the step
 cannot say which decision answers which call: none of its gated calls runs,

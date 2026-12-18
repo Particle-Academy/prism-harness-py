@@ -16,7 +16,10 @@ can only be denied on resume: approving it is refused
 ``offer_probe_required``.
 
 Entered at the real seams: ``thread().record``, ``record_approval`` and
-``AgentRuntime.send``.
+``AgentRuntime.send``. Approving a call the offer does not hold is refused
+when it is recorded (``offer_probe_required``), so a test of the resume
+asserts that refusal and writes the approval past it
+(:mod:`decision_written`): the resume is judged on its own.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ import tempfile
 from typing import Any
 
 import pytest
+from decision_written import approval_past_the_offer
 from test_runtime import CountingTool
 
 from prism_harness import (
@@ -126,7 +130,7 @@ def _park_on_host_step(world: _World) -> None:
     world.session().thread().record(
         [_host_step([{"id": "c1", "name": "echo", "arguments": {"n": 1}}], {"c1": "apr_c1"})]
     )
-    record_approval(world.session(), "apr_c1", True)
+    approval_past_the_offer(world.session(), "apr_c1")
     world.tools.register(CountingTool("echo", world.counts))
 
 
@@ -173,7 +177,10 @@ def test_a_parking_write_with_no_offer_to_ask_is_recorded_and_can_only_be_denied
     assert len(steps) == 1
     assert "harness_unsupplied" not in steps[0]
     world.tools.register(CountingTool("echo", world.counts))
-    record_approval(world.session(), "apr_c1", approved, None if approved else "no")
+    if approved:
+        approval_past_the_offer(world.session(), "apr_c1")
+    else:
+        record_approval(world.session(), "apr_c1", False, "no")
 
     if approved:
         with pytest.raises(HarnessError) as caught:
@@ -245,7 +252,7 @@ def test_a_copy_before_the_unsupplied_call_does_not_shift_it_into_a_supplied_slo
         ]
     )
     world.tools.register(CountingTool("later", world.counts))
-    record_approval(world.session(), "apr_l", True)
+    approval_past_the_offer(world.session(), "apr_l")
     world.runtime.send(world.session(), "")
 
     assert world.counts == {"free": 1}
@@ -265,10 +272,12 @@ def test_a_host_cannot_pass_its_own_flag() -> None:
     assert step["harness_unsupplied"] == [{"tool_call_id": "c1", "approval_id": "apr_c1"}]
 
 
-def _tampered(entries: Any) -> _World:
+def _tampered(entries: Any, refused: tuple[str, ...] = ("apr_c1", "apr_c2")) -> _World:
     """Two gated echo calls parked while echo IS supplied (the record names
     neither), then the stored record replaced by ``entries``, as a store
-    another writer touched would hold it; both approved."""
+    another writer touched would hold it; both approved, those in
+    ``refused`` (the calls the replaced record leaves unsupplied) past the
+    refusal of the approval itself."""
     world = _World()
     world.tools.register(CountingTool("echo", world.counts))
     world.runtime.send(world.session(), "hi")
@@ -290,8 +299,11 @@ def _tampered(entries: Any) -> _World:
             assert entry["message"]["harness_unsupplied"] == []
             entry["message"]["harness_unsupplied"] = entries
     thread._store.put(thread._key, document)
-    record_approval(world.session(), "apr_c1", True)
-    record_approval(world.session(), "apr_c2", True)
+    for approval in ("apr_c1", "apr_c2"):
+        if approval in refused:
+            approval_past_the_offer(world.session(), approval)
+        else:
+            record_approval(world.session(), approval, True)
     return world
 
 
@@ -333,7 +345,7 @@ def test_a_record_entry_that_does_not_resolve_refuses_the_resume(
 
 
 def test_a_resolving_entry_names_its_call_only() -> None:
-    world = _tampered([{"tool_call_id": "c2", "approval_id": "apr_c2"}])
+    world = _tampered([{"tool_call_id": "c2", "approval_id": "apr_c2"}], refused=("apr_c2",))
 
     world.runtime.send(world.session(), "")
 
@@ -380,7 +392,7 @@ def test_a_host_step_of_any_container_shape_records_its_unsupplied_call(
         ]
     )
     world.tools.register(CountingTool("echo", world.counts))
-    record_approval(world.session(), "apr_c1", True)
+    approval_past_the_offer(world.session(), "apr_c1")
 
     world.runtime.send(world.session(), "")
 
@@ -406,7 +418,7 @@ def test_a_host_step_of_any_container_shape_with_no_offer_to_ask_can_only_be_den
     assert len(steps) == 1
     assert "harness_unsupplied" not in steps[0]
     world.tools.register(CountingTool("echo", world.counts))
-    record_approval(world.session(), "apr_c1", True)
+    approval_past_the_offer(world.session(), "apr_c1")
 
     with pytest.raises(HarnessError) as caught:
         world.runtime.send(world.session(), "")
@@ -424,7 +436,7 @@ def test_a_later_exact_copy_of_the_step_never_stands_in_for_its_record() -> None
     world.session().thread().record([step])
     world.tools.register(CountingTool("echo", world.counts))
     world.session().thread().record([dict(step)])
-    record_approval(world.session(), "apr_c1", True)
+    approval_past_the_offer(world.session(), "apr_c1")
 
     world.runtime.send(world.session(), "")
 

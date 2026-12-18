@@ -14,7 +14,10 @@ only when the tool is not supplied at the resume; supplied, it keeps the
 rule it had.
 
 Entered at the real seams: ``AgentRuntime.send``, ``record_approval`` and
-``thread().record`` as a host.
+``thread().record`` as a host. Approving a call the offer does not hold is
+refused when it is recorded (``offer_probe_required``), so a test of the
+resume asserts that refusal and writes the approval past it
+(:mod:`decision_written`): the resume is judged on its own.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ import tempfile
 from typing import Any
 
 import pytest
+from decision_written import approval_past_the_offer
 from test_runtime import CountingTool
 
 from prism_harness import (
@@ -36,7 +40,6 @@ from prism_harness import (
     Participant,
     PrismHarness,
     ToolRegistry,
-    record_approval,
 )
 
 NOT_OFFERED = "Tool call was not run because its tool is not offered"
@@ -107,7 +110,7 @@ class _World:
 def test_a_call_parked_while_its_tool_was_unsupplied_never_runs_once_it_is_supplied() -> None:
     world = _World()
     approval = world.park("echo")
-    record_approval(world.session(), approval, True)
+    approval_past_the_offer(world.session(), approval)
 
     world.runtime("echo", "lookup").send(world.session(), "")
 
@@ -118,7 +121,7 @@ def test_a_call_parked_while_its_tool_was_unsupplied_never_runs_once_it_is_suppl
 def test_a_new_message_is_accepted_and_supersedes_the_unsupplied_call() -> None:
     world = _World()
     approval = world.park("echo")
-    record_approval(world.session(), approval, True)
+    approval_past_the_offer(world.session(), approval)
 
     response = world.runtime("echo", "lookup").send(world.session(), "Something else.")
 
@@ -137,7 +140,7 @@ def test_a_host_row_claiming_the_tool_was_supplied_does_not_make_the_call_runnab
     world.served("echo", "lookup").thread().record(
         [{**json.loads(json.dumps(parked)), "harness_tool_names": ["echo", "lookup"]}]
     )
-    record_approval(world.session(), approval, True)
+    approval_past_the_offer(world.session(), approval)
 
     world.runtime("echo", "lookup").send(world.session(), "")
 
@@ -204,7 +207,7 @@ def test_a_step_with_no_stored_offer_and_no_names_refuses_the_resume(
     world = _World()
     approval = world.park("echo")
     _without_offer(world)
-    record_approval(world.session(), approval, True)
+    approval_past_the_offer(world.session(), approval)
 
     with pytest.raises(HarnessError) as error:
         world.runtime(*supplied).send(world.session(), "")
@@ -223,7 +226,7 @@ def test_a_step_with_no_record_but_its_names_resumes_within_them() -> None:
     for entry in document["messages"]:
         entry["message"].pop("harness_unsupplied", None)
     store.put(key, document)
-    record_approval(world.session(), approval, True)
+    approval_past_the_offer(world.session(), approval)
 
     world.runtime("echo", "lookup").send(world.session(), "")
 

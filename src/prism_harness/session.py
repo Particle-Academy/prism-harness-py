@@ -108,6 +108,8 @@ class OfferSource(Protocol):
 
     def offers_now(self, session: Session) -> frozenset[str]: ...
 
+    def offer_record(self, session: Session) -> tuple[frozenset[str], frozenset[str]]: ...
+
 
 class Session:
     """RESOLVED, NEVER HELD.

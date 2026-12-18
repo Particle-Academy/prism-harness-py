@@ -1616,7 +1616,9 @@ def _r18_v054_upgrade() -> dict[str, Any]:
         config={"provider": "openai", "model": "m"},
     )
     [approval] = pending_approval_ids(session.thread().rows())
-    record_approval(session, approval, True)
+    # No runtime has served the session yet: the runtime deciding answers
+    # for its offer.
+    runtime.decide(session, approval, True)
     runtime.send(session, "")
     return _r18_observe(requests, session, ran)
 

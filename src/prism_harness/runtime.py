@@ -413,6 +413,9 @@ class AgentRuntime:
             raise TypeError("approved must be a bool")
         if reason is not None and not isinstance(reason, str):
             raise TypeError("reason must be a string or None")
+        # The runtime deciding is the one that answers what the session's
+        # offer holds, unless another serves it already (Session._served_by).
+        session._served_by(self)
         options = self._settings(session)
         _record_decision(
             session,
@@ -730,6 +733,20 @@ class AgentRuntime:
         except HarnessError:
             return frozenset()
         return frozenset(tool.name for tool in offered)
+
+    def offer_record(self, session: Session) -> tuple[frozenset[str], frozenset[str]]:
+        """What ``session``'s offer holds now (:meth:`offers_now`) and the
+        tool names its mode lists: what a decision is recorded against
+        (:func:`offer_unsupplied`). A mode that cannot be resolved lists
+        everything and an offer that cannot be resolved holds nothing, so
+        an approval is refused (fail closed).
+
+        Internal: asked by a decision's write."""
+        try:
+            mode = self._modes.for_agent(session.agent).resolve(session.mode())
+        except HarnessError:
+            return frozenset(), frozenset({"*"})
+        return self.offers_now(session), frozenset(mode.tools)
 
     def _run_turn(
         self,
@@ -1060,37 +1077,9 @@ class AgentRuntime:
             def unsupplied_in(rows: list[dict[str, Any]]) -> Unsupplied:
                 """Which calls of the step in ``rows`` were unsupplied, read
                 from ``rows``: the resolver calls it on the rows it reads
-                under the lock, never on this unlocked read."""
-                # What was supplied when the step PARKED (G-387 round 18,
-                # G-493): the offer the runtime stored on its own step, in the
-                # same leased write as the step, and read only on a step the
-                # harness wrote. A call whose tool it did not hold never runs,
-                # even once supplied. A step with no stored offer is judged by
-                # what is supplied now.
-                held = approval_tool_scope(rows)
-                at_park = frozenset(held[0]) if held is not None and not held[1] else None
-                # And whoever parked the step (a host too): the calls the park
-                # write recorded unsupplied, by call id and approval id.
-                parked = unsupplied_at_park(rows)
-
-                def unsupplied(name: str, call_id: str | None, approval_id: str | None) -> bool:
-                    if parked == EVERY_CALL_UNSUPPLIED:
-                        return True
-                    # Every call under a named id: a repeated id names them
-                    # all (the entries were checked against the step as read).
-                    if isinstance(parked, list) and any(
-                        call_id == entry_call for entry_call, _ in parked
-                    ):
-                        return True
-                    if at_park is not None and name not in at_park:
-                        return True
-                    return (
-                        frozen is not None
-                        and ("*" in listed or name in listed)
-                        and name not in frozen
-                    )
-
-                return unsupplied
+                under the lock, never on this unlocked read. The same rule a
+                decision is recorded under (:func:`offer_unsupplied`)."""
+                return offer_unsupplied(rows, frozen, listed)
 
             called: list[str] = []
 
@@ -2904,6 +2893,75 @@ class _ResultRefused(Exception):
 Unsupplied = Callable[[str, "str | None", "str | None"], bool]
 
 
+def offer_unsupplied(
+    rows: Sequence[Mapping[str, Any]],
+    supplied: frozenset[str] | None,
+    listed: frozenset[str],
+) -> Unsupplied:
+    """Which calls of the paused step in ``rows`` the offer does not hold:
+    the ONE rule a resume runs a call under and a decision is recorded under.
+
+    A call is unsupplied when the write that parked its step recorded it so
+    (by call id, or every call), when its tool is outside the tool names the
+    harness recorded offering at the park (G-387 round 18, G-493: a call
+    whose tool the park did not hold never runs, even once supplied), or when
+    the mode lists its tool (by name or under ``"*"``) and ``supplied``, what
+    the offer holds now, does not. ``supplied`` None: what is supplied now is
+    not known (a send that names its own tools), and only the park's record
+    is read."""
+    held = approval_tool_scope(rows)
+    at_park = frozenset(held[0]) if held is not None and not held[1] else None
+    # And whoever parked the step (a host too): the calls the park write
+    # recorded unsupplied, by call id and approval id.
+    parked = unsupplied_at_park(rows)
+
+    def unsupplied(name: str, call_id: str | None, approval_id: str | None) -> bool:
+        if parked == EVERY_CALL_UNSUPPLIED:
+            return True
+        # Every call under a named id: a repeated id names them all (the
+        # entries were checked against the step as read).
+        if isinstance(parked, list) and any(call_id == entry_call for entry_call, _ in parked):
+            return True
+        if at_park is not None and name not in at_park:
+            return True
+        return supplied is not None and ("*" in listed or name in listed) and name not in supplied
+
+    return unsupplied
+
+
+def _assert_offer_holds(
+    session: Session, rows: Sequence[Mapping[str, Any]], approval_id: str
+) -> None:
+    """Refuse recording an APPROVAL whose call the session's offer no longer
+    holds, by :func:`offer_unsupplied`, the rule the resume runs it under,
+    asked of the offer as it is now. A session with no offer to ask (no
+    runtime registered for it, none serving it) cannot say: the approval is
+    refused the same way (fail closed). Nothing is written either way.
+
+    :raises HarnessError: ``offer_probe_required``.
+    """
+    source = session._offer_source
+    if source is None:
+        raise HarnessError.offer_changed()
+    at = requested_step(rows)
+    if at is None:
+        return
+    calls = step_calls(rows[at])
+    for request, index in step_requests(rows, at):
+        if request.get("approval_id") != approval_id or index is None:
+            continue
+        call = calls[index]
+        supplied, listed = source.offer_record(session)
+        name = call.get("name")
+        call_id = call.get("id")
+        if offer_unsupplied(rows, supplied, listed)(
+            name if isinstance(name, str) else "",
+            call_id if isinstance(call_id, str) else None,
+            approval_id,
+        ):
+            raise HarnessError.offer_changed()
+
+
 def _never_started(
     rows: Sequence[Mapping[str, Any]],
     at: int,
@@ -3166,6 +3224,11 @@ def _record_decision(
         # here, with nothing written (G-387): a linked child with no saved
         # binding, or one too deep to run.
         assert_decidable(live, rows)
+        # An approval is recorded only while the offer its step was parked
+        # against still holds the call's tool, by the rule the resume runs
+        # it under; a denial is always recorded (it can only stop a call).
+        if approved:
+            _assert_offer_holds(live, rows, approval_id)
         # No budget refuses a decision (G-387): acting on an approved call
         # makes no provider call, so a resume with no steps or cost left acts
         # on it and takes no model step. Only what the call itself cannot

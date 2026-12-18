@@ -3,7 +3,9 @@
 Mirrors prism-harness-ts/test/step-budget-resume.test.ts. A run that pauses for
 a person and is resumed is the SAME run, so every resume continues the same
 step count rather than starting a new one. Entered through the public send()
-and record_approval(), with a fake provider that always asks for a gated tool.
+and decide(), with a fake provider that always asks for a gated tool: each
+approval is decided by the runtime of the process it arrives in, which serves
+the session it opens.
 """
 
 from __future__ import annotations
@@ -28,7 +30,6 @@ from prism_harness import (
     PrismHarness,
     Session,
     ToolRegistry,
-    record_approval,
 )
 
 
@@ -124,7 +125,7 @@ def approve_repeatedly(
     for _ in range(APPROVALS):
         if response.finish_reason != "awaiting_approval":
             break
-        record_approval(open_session(), response.pending_approvals[0].id, True)
+        agent().decide(open_session(), response.pending_approvals[0].id, True)
         response = agent().send(open_session(), "")
     return response
 

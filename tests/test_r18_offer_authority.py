@@ -18,6 +18,10 @@ A step with no record whose harness row carries valid names resumes within
 those names (a tool outside them is answered not offered). A new message
 still supersedes a refused step. And whatever runtime resumes (another one,
 no runtime registered), a call the park recorded unsupplied never runs.
+
+Approving such a call is refused when it is recorded (``offer_probe_required``),
+so each test asserts that refusal and then writes the approval past it
+(:mod:`decision_written`): the resume is judged on its own.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from decision_written import approval_past_the_offer
 from test_runtime import CountingTool
 
 from prism_harness import (
@@ -41,7 +46,6 @@ from prism_harness import (
     Participant,
     PrismHarness,
     ToolRegistry,
-    record_approval,
 )
 from prism_harness.failures import harness_code
 
@@ -142,7 +146,7 @@ def _parked_by_a_host(counts: dict[str, int]) -> tuple[World, list[str]]:
 
 def _refused_resume(world: World, counts: dict[str, int], approvals: list[str]) -> None:
     for approval in approvals:
-        record_approval(world.session(), approval, True)
+        approval_past_the_offer(world.session(), approval)
     before = world.document()
     with pytest.raises(HarnessError) as error:
         _runtime(counts, "free", "x").send(world.session(), "")
@@ -197,7 +201,7 @@ def test_a_refused_step_is_still_superseded_by_a_new_message() -> None:
     world, approvals = _parked_by_a_host(counts)
     world.edit(_drop_record)
     for approval in approvals:
-        record_approval(world.session(), approval, True)
+        approval_past_the_offer(world.session(), approval)
     _runtime(counts, "free", "x").send(world.session(), "something else")
     assert counts.get("x", 0) == 0
     assert world.outcomes()["c1"][0].startswith("Tool call was not run")
@@ -208,7 +212,7 @@ def test_a_runtime_park_with_no_record_resumes_within_its_recorded_names() -> No
     world, approvals = _parked_by_the_runtime(counts)
     world.edit(_drop_record)
     for approval in approvals:
-        record_approval(world.session(), approval, True)
+        approval_past_the_offer(world.session(), approval)
     _runtime(counts, "free", "x").send(world.session(), "")
     assert counts.get("x", 0) == 0
     assert world.outcomes()["c1"] == [NOT_OFFERED]
@@ -220,7 +224,7 @@ def test_another_runtime_resuming_with_none_registered_never_runs_what_the_park_
     r1 = _runtime(counts, "free", parks=True)
     response = r1.send(world.session(), "go")
     for pending in response.pending_approvals:
-        record_approval(world.session(), pending.id, True)
+        approval_past_the_offer(world.session(), pending.id)
     _runtime(counts, "free", "x").send(world.session(), "")
     assert counts.get("x", 0) == 0
     assert world.outcomes()["c1"] == [NOT_OFFERED]
@@ -231,7 +235,8 @@ def test_control_a_runtimes_own_park_with_x_offered_runs_once() -> None:
     world = World(None)
     r2 = _runtime(counts, "free", "x", parks=True)
     response = r2.send(world.session(), "go")
+    # With no runtime registered, the runtime deciding serves the session.
     for pending in response.pending_approvals:
-        record_approval(world.session(), pending.id, True)
+        r2.decide(world.session(), pending.id, True)
     r2.send(world.session(), "")
     assert counts.get("x") == 1
