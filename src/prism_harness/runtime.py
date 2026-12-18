@@ -256,8 +256,8 @@ class AgentResponse:
     #: cancelled. What a model is told about a stop is chosen from this code,
     #: never from ``stopped_because`` (G-387).
     stopped_code: str | None = None
-    #: A person's injected messages the run ended before delivering
-    #: (G-391.4): still in the session's inbox, and the next turn opens with
+    #: A person's injected messages the run ended before delivering:
+    #: still in the session's inbox, and the next turn opens with
     #: them.
     injections_carried: int = 0
     #: True when the run is ``awaiting_approval`` with NO pending approval
@@ -283,7 +283,7 @@ class StructuredAgentResponse(AgentResponse):
     structured: Any = None
 
 
-#: What a tool call the cancel check refused records as its result (G-285).
+#: What a tool call the cancel check refused records as its result.
 CANCEL_REFUSAL = "Not run: the run was cancelled."
 
 #: How long resolving approvals may hold the session lock: long enough for a tool to run.
@@ -420,13 +420,13 @@ class AgentRuntime:
         # The durable half of run tree budgets, for children resumed outside
         # the runner.
         self._trees = RunTrees()
-        # The skills a mode names (G-391.4, as the reference wires them): each
+        # The skills a mode names (as the reference wires them): each
         # one's SKILL.md in the system prompt, the ``skill_read`` tool offered
         # through the same pipeline as every other tool, and the tools a skill
         # declares held back until it is read. None: modes' skills are not
         # wired, as before.
         self._skills = skills
-        # A person's injected messages (G-391.4): the inbox's limits, and
+        # A person's injected messages: the inbox's limits, and
         # whether a turn that ends before delivering one takes one more step
         # for it (only when configured exactly ``continue``).
         settings = dict(injection) if isinstance(injection, Mapping) else {}
@@ -475,7 +475,7 @@ class AgentRuntime:
         self._plans.decided(session)
 
     def cancel(self, session: Session, run_id: str) -> CancelOutcome:
-        """Ask a run of this session to stop (G-285), from any process, with
+        """Ask a run of this session to stop, from any process, with
         ``run.cancel_requested`` (and, for a run parked on a person,
         ``run.cancelled``) emitted on this runtime's events. See
         :meth:`Session.cancel` for the contract.
@@ -488,7 +488,7 @@ class AgentRuntime:
         self, session: Session, run_id: str, message: str | Mapping[str, Any]
     ) -> InjectOutcome:
         """Give a running run of this session a person's message, delivered
-        at its next step boundary (G-391.4), with this runtime's ``injection``
+        at its next step boundary, with this runtime's ``injection``
         limits. See :meth:`Session.inject` for the contract.
 
         Who may inject is the application's decision: authorize before calling.
@@ -708,7 +708,7 @@ class AgentRuntime:
     def _skill_ceiling(self, mode: AgentMode, agent: str | None) -> Sequence[str]:
         """The mode's ceiling, with ``skill_read`` in it where the reference
         offers it without the mode listing it: a legacy-namespace session whose
-        mode names skills (G-391.4). A caller's narrowing still applies to it."""
+        mode names skills. A caller's narrowing still applies to it."""
         if (
             self._skills is None
             or agent is not None
@@ -723,7 +723,7 @@ class AgentRuntime:
         self, mode: AgentMode, agent: str | None, names: Sequence[str]
     ) -> tuple[list[str], SkillReader | None]:
         """The names the tool registry resolves, and the harness's own
-        ``skill_read`` when this run is offered it (G-391.4): limited to the
+        ``skill_read`` when this run is offered it: limited to the
         mode's skills, and only where the narrowed names hold it. A named
         agent is offered it only when its mode lists ``skill_read``, as in the
         reference; a legacy-namespace session when its mode names skills."""
@@ -855,13 +855,13 @@ class AgentRuntime:
         # Refused before a run exists: a bad attachment is a mistake in the call,
         # and it should not cost a run, events or budget.
         attachments = admit_attachments(prompt, additional_content)
-        # A cancelled run never resumes (G-285): refused before it begins,
+        # A cancelled run never resumes: refused before it begins,
         # with no run, no event and no provider call.
         if session.resumes_cancelled_run(prompt):
             raise HarnessError.run_cancelled()
         # The parked run an empty-prompt turn continues, read before this run
         # begins: a cancel written for it while this turn starts stops this
-        # turn too (G-285).
+        # turn too.
         resumed = session.run() if prompt == "" else None
         resumed_from = resumed.get("id") if isinstance(resumed, dict) else None
         kind = self._trees.context_kind(context)
@@ -980,7 +980,7 @@ class AgentRuntime:
         turn_token = None
         # Every check this run's tree makes reads this run's durable cancel
         # flag (and the parked run it resumes), for as long as the run
-        # executes here (G-285).
+        # executes here.
         unwatch = run.ledger.watch_cancel(
             lambda: (
                 session.cancel_requested_for(run_id)
@@ -1006,7 +1006,7 @@ class AgentRuntime:
             self._trees.record(session, run_id, member, run)
             # A turn continuing a run tree a person cancelled began (it is in
             # the record), but never starts: it is closed cancelled with its
-            # own run.cancelled and no run.started (G-285 R2, hrc-0014).
+            # own run.cancelled and no run.started (hrc-0014).
             if self._trees.continues_cancelled(session, run_id, member):
                 raise HarnessError.run_cancelled()
             self._emit(
@@ -1026,8 +1026,8 @@ class AgentRuntime:
             # a system prompt contribution, not a message. A turn with a new
             # user message reads the plan as if nothing were pending.
             plan_context = self._plans.context(session, prompt, mode.name)
-            # The mode's skills, each SKILL.md as a tagged section (G-391.4,
-            # as the reference wires them).
+            # The mode's skills, each SKILL.md as a tagged section,
+            # as the reference wires them.
             base_prompt = (
                 self._skills.augment_prompt(mode.system_prompt, mode.skills)
                 if self._skills is not None and mode.skills
@@ -1312,7 +1312,7 @@ class AgentRuntime:
             # session lock, from the very step it answers; none otherwise.
             released: dict[str, str] = {}
             if started is None:
-                # A skill read by an approved call is no outer run's (G-391.4).
+                # A skill read by an approved call is no outer run's.
                 with skill_reads_to(None):
                     offered = self._resolve_approvals(
                         session,
@@ -1446,7 +1446,7 @@ class AgentRuntime:
         ending: tuple[str, bool] | None,
     ) -> None:
         """The failed run's terminal event: ``run.cancelled`` INSTEAD of
-        ``run.failed`` when it ended cancelled (G-285), and nothing when the
+        ``run.failed`` when it ended cancelled, and nothing when the
         cancel that settled it already announced its end."""
         if ending is not None and ending[0] == "cancelled":
             if ending[1]:
@@ -1526,7 +1526,7 @@ class AgentRuntime:
             saved_tree,
             saved_plan_ledger,
             # A tree a person cancelled is not kept: starting the child again
-            # is a new delegation, not a run of the cancelled tree (G-285).
+            # is a new delegation, not a run of the cancelled tree.
             saved_tree is not None and tree_cancelled(session, saved_tree),
         )
         decided = gate(
@@ -1534,7 +1534,7 @@ class AgentRuntime:
                 "task": start.get("task", prompt),
                 "too_deep": context.too_deep() or run.too_deep(),
                 # A person's durable cancel of any run on these trees reads as
-                # a cancel here too (G-285).
+                # a cancel here too.
                 "cancelled": any(
                     each.ledger.cancel_requested() or bool(each.ledger.cancelled)
                     for each in contexts
@@ -1829,7 +1829,7 @@ class AgentRuntime:
         offered: list[HarnessTool],
         released: Mapping[str, str],
     ) -> list[HarnessTool]:
-        """The run's first offer (G-391.4): the resolved offer without the
+        """The run's first offer: the resolved offer without the
         tools its mode's skills declare, which a successful ``skill_read`` of
         the skill brings in at the next step. Only names the pipeline already
         produced can be held back, so only those can ever be activated.
@@ -1894,7 +1894,7 @@ class AgentRuntime:
         history; a step recorded at or after that index by another writer
         that waits on approval stops the run before its next model step.
 
-        ``offer``: the run's tool offer (G-391.4). ``offered`` is always what
+        ``offer``: the run's tool offer. ``offered`` is always what
         it offers NOW: the request, the approval gate, the stored offer beside
         a pending approval and the calls that run all read it."""
         thread = session.thread()
@@ -1909,7 +1909,7 @@ class AgentRuntime:
             # that broke the limit has already been paid for.
             stop_code = run.ledger.exhaustion_code(run.budget)
 
-            # A person cancelled this run or its tree (G-285): no next step.
+            # A person cancelled this run or its tree: no next step.
             # It ends cancelled, never as a spent budget.
             if stop_code == "cancelled" and run.ledger.cancel_reason == CANCELLED:
                 raise HarnessError.run_cancelled()
@@ -1950,7 +1950,7 @@ class AgentRuntime:
                     raise HarnessError.parked_elsewhere()
 
             renew_turn_leases(run_id)  # before each model step (A10)
-            # THE STEP BOUNDARY (G-391.4): the tools a skill this run read
+            # THE STEP BOUNDARY: the tools a skill this run read
             # brought in enter the offer, right before the request is built.
             if offer is not None:
                 activated = offer.apply()
@@ -1968,7 +1968,7 @@ class AgentRuntime:
                                 harness_agent=session.agent,
                             )
                         )
-            # Then a person's injected messages (G-391.4), on a turn whose
+            # Then a person's injected messages, on a turn whose
             # transcript is its thread (a structured turn delivers none: they
             # wait for the next turn that does).
             if schema is None and self._deliver_injections(session, run, run_id):
@@ -2018,7 +2018,7 @@ class AgentRuntime:
                 if isinstance(stored, dict) and stored.get("arguments_malformed") is True
             }
             failed_finish = finish_reason in ("error", "unknown")
-            # A call to a tool this run holds back (G-391.4), made before a
+            # A call to a tool this run holds back, made before a
             # skill read released it: answered in this run, in its place in
             # the step's results, as the reference answers a tool its request
             # did not offer. Never put to a person, never parked, never run.
@@ -2160,7 +2160,7 @@ class AgentRuntime:
                 not calls
                 and schema is None
                 and finish_reason == "stop"
-                # The cancel is read FIRST (G-285): a cancelled run never
+                # The cancel is read FIRST: a cancelled run never
                 # takes the continue step, whatever else is true.
                 and not run.ledger.cancel_requested()
                 and not continued
@@ -2169,7 +2169,7 @@ class AgentRuntime:
             ):
                 # Input that arrived after the turn's last boundary, and the
                 # host chose ``continue``: ONE more step, through every gate
-                # at the top of the loop (G-391.4).
+                # at the top of the loop.
                 continued = True
                 continue
 
@@ -2260,7 +2260,7 @@ class AgentRuntime:
                     )
                     continue
 
-                # Checked immediately before each call (G-285), so a cancel
+                # Checked immediately before each call, so a cancel
                 # that lands while an earlier call of this step runs refuses
                 # the rest. A call already running is never interrupted.
                 if run.ledger.cancel_requested():
@@ -2284,7 +2284,7 @@ class AgentRuntime:
 
                 called.append(call.name)
                 # While it runs, a skill_read that returns the file is this
-                # run's (G-391.4); a nested run sets its own.
+                # run's; a nested run sets its own.
                 with skill_reads_to(self._skill_hook(offer)):
                     results.append(self._invoke(offered, call))
 
@@ -2295,7 +2295,7 @@ class AgentRuntime:
 
             if requests:
                 # A cancel that landed during this step's calls ends the run
-                # here instead of parking it (G-285).
+                # here instead of parking it.
                 if run.ledger.cancel_requested():
                     raise HarnessError.run_cancelled()
                 # FAILS CLOSED. The gated calls have not run, and the requests are
@@ -2343,7 +2343,7 @@ class AgentRuntime:
                     ended_as, _ = session.end_run(
                         run_id, "completed", {"finish_reason": why, "tool_calls": list(called)}
                     )
-                    # A cancel that landed meanwhile ends it cancelled (G-285).
+                    # A cancel that landed meanwhile ends it cancelled.
                     if ended_as == "cancelled":
                         raise HarnessError.run_cancelled()
                     ended = AgentResponse(
@@ -2663,7 +2663,7 @@ class AgentRuntime:
                 elif (
                     unsupplied is not None and unsupplied(call.name, call.id, approval_id)
                 ) or call.name in held:
-                    # Listed by the mode, supplied by nothing (G-472 E2), or
+                    # Listed by the mode, supplied by nothing, or
                     # held back by one of this runtime's skills that the
                     # parking run never read with its current declaration:
                     # its one outcome, whatever was decided; it never runs.
@@ -2703,8 +2703,8 @@ class AgentRuntime:
                     and run is not None
                     and run.ledger.cancel_requested()
                 ):
-                    # A person cancelled the run before this call started
-                    # (G-285): never run, and the refusal is its one outcome.
+                    # A person cancelled the run before this call started:
+                    # never run, and the refusal is its one outcome.
                     resolved.append((index, tool_result_entry(call, CANCEL_REFUSAL)))
                 elif decision is not None and decision["approved"]:
                     # WRITE-AHEAD (G-387 round 15): the started row first, in
@@ -3030,7 +3030,7 @@ class AgentRuntime:
             run_id, "completed", {"finish_reason": finish_reason, "tool_calls": list(called)}
         )
         # A cancel that landed during the last step still ends the run
-        # cancelled (G-285); its answer is kept in the thread. Raised, so the
+        # cancelled; its answer is kept in the thread. Raised, so the
         # turn's failure path announces run.cancelled, once.
         if ended_as == "cancelled":
             raise HarnessError.run_cancelled()
@@ -3040,7 +3040,7 @@ class AgentRuntime:
         # a child its delegation's count.
         self._settle_child(session, run_id)
         self._trees.finished(session, run_id)
-        # Injected messages the turn ended before delivering (G-391.4): still
+        # Injected messages the turn ended before delivering: still
         # in the inbox, and the next turn opens with them.
         carried = len(session.pending_injections())
         self._emit(
@@ -3069,7 +3069,7 @@ class AgentRuntime:
         )
 
     def _deliver_injections(self, session: Session, run: RunContext, run_id: str) -> bool:
-        """Deliver the session's injected messages (G-391.4): recorded in the
+        """Deliver the session's injected messages: recorded in the
         thread as the PERSON'S rows (user rows the harness did not write, so
         no trust the harness gives its own rows reaches them), after the
         step's tool results, then removed from the inbox, then announced.
@@ -3124,8 +3124,8 @@ class AgentRuntime:
         return bool(delivered)
 
     def _more_input(self, session: Session) -> bool:
-        """Whether a finished turn takes one more step for injected input
-        (G-391.4): only when the host chose ``continue``, the inbox holds
+        """Whether a finished turn takes one more step for injected input:
+        only when the host chose ``continue``, the inbox holds
         some and nothing on the session waits on a person."""
         return (
             self._inject_continues
@@ -3415,7 +3415,7 @@ def _quietly(step: Callable[[], object]) -> None:
 def _end_failed(
     session: Session, run_id: str, run: RunContext, error: BaseException, failure: str
 ) -> tuple[str, bool] | None:
-    """End a run that raised (G-285): ``cancelled`` when a cancel stopped it
+    """End a run that raised: ``cancelled`` when a cancel stopped it
     (or its flag was set before it ended), ``failed`` otherwise. The status
     written and whether this process announces ``run.cancelled``; None when
     the write itself failed.
@@ -3618,7 +3618,7 @@ def _record_decision(
         if approval_id not in pending_approval_ids(rows) and not revoking:
             raise HarnessError.approval_not_pending(approval_id)
         # Settled-cancelled, never pending: a cancelled run never resumes, and
-        # its approvals are never decided (G-285).
+        # its approvals are never decided.
         if live.approval_run_cancelled(approval_id):
             raise HarnessError.approval_cancelled(approval_id)
         # A decision the resuming turn could not act on at all is refused

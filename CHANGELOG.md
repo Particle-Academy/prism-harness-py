@@ -4,7 +4,7 @@
 
 ### Added
 
-- A person's message at the next step (G-391.4): `runtime.inject(session,
+- A person's message at the next step: `runtime.inject(session,
   run_id, message)` and `session.inject(run_id, message)` return an
   `InjectOutcome` (`queued`, `not-running`, `refused`, `full`,
   `unsupported`). The message is queued in the session's durable inbox under
@@ -22,7 +22,7 @@
   deliver mid-turn. Delivery is effectively once: under the cancel lock, an
   entry the thread already holds (same id and text) is cleared, never
   delivered again. Pinned by the `harness-step-input` corpus.
-- Skills that bring tools (G-391.4): `AgentRuntime(skills=SkillRegistry(...))`
+- Skills that bring tools: `AgentRuntime(skills=SkillRegistry(...))`
   wires the skills a mode names, as the reference does (each `SKILL.md` in the
   system prompt, `skill_read` offered through the same pipeline as every other
   tool, limited to the mode's skills). A skill's `tools:` front matter
@@ -33,7 +33,7 @@
   The offer stored beside a pending approval includes the activations.
   `SkillRegistry.declared_tools()`, `SkillRegistry.parse_declared_tools()`,
   `SkillRegistry.reader_tool()`.
-- A durable, cross-process cancel (G-285): `session.cancel(run_id)` and
+- A durable, cross-process cancel: `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
   `not-running`, `no-turn`, `unsupported`, `refused`). The flag is written to
   the session's durable store and read before every model step and

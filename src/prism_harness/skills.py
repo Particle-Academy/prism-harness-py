@@ -13,13 +13,13 @@ from prism_harness.errors import HarnessError
 
 __all__ = ["TOOL_NAME", "SkillReader", "SkillRegistry"]
 
-#: The exact form a declared tool name must have: the tool policy's name rule
-#: (G-391.4). ASCII only, spelled out, never ``\w``.
+#: The exact form a declared tool name must have: the tool policy's name rule.
+#: ASCII only, spelled out, never ``\w``.
 TOOL_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")
 _BLOCK_ITEM = re.compile(r"[ \t]+-(.*)", re.DOTALL)
 
 #: Who is told of a ``skill_read`` that returned the file: the run whose
-#: offered tool is executing in this context, innermost (G-391.4). None outside
+#: offered tool is executing in this context, innermost. None outside
 #: any run's tool -- a host or a workflow calling the reader -- so such a read
 #: activates nothing.
 _READS: ContextVar[Callable[[str], None] | None] = ContextVar(
@@ -43,7 +43,7 @@ class SkillReader:
     """The ``skill_read`` tool: reads a file from one of ``allowed`` skills.
 
     Guarded by :meth:`SkillRegistry.read`. After a read that RETURNED the file,
-    the run whose tool is executing is told the skill (G-391.4): the tools the
+    the run whose tool is executing is told the skill: the tools the
     skill declares may enter that run's offer at its next step, if the run was
     already authorised for them when it started. A refused or failed read
     tells nobody.
@@ -146,7 +146,7 @@ class SkillRegistry:
         return SkillReader(self, allowed_skills)
 
     def declared_tools(self, name: str) -> list[str]:
-        """The tools a skill declares in its SKILL.md front matter (G-391.4).
+        """The tools a skill declares in its SKILL.md front matter.
 
         A DECLARATION, never a grant: a declared tool reaches a run only when
         the run was already authorised to offer it (README, "Skills that bring

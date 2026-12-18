@@ -81,20 +81,20 @@ def _live_lease(record: object) -> bool:
 #: How many runs' trees a session keeps in its durable half (G-381).
 _RUN_TREE_HISTORY = 20
 
-#: How many run ids a session remembers (G-285), so cancel() can tell one of
+#: How many run ids a session remembers, so cancel() can tell one of
 #: its own earlier runs (``not-running``) from an id it never issued
 #: (``refused``); and how many cancel flags it keeps. The PHP reference's bound.
 RUN_HISTORY = 20
 
-#: The run id this port issues: a lowercase RFC 4122 v4 UUID, matched in full
-#: (G-285). Nothing is trimmed or folded first, so a padded, upper-cased or
+#: The run id this port issues: a lowercase RFC 4122 v4 UUID, matched in full.
+#: Nothing is trimmed or folded first, so a padded, upper-cased or
 #: newline-terminated copy of a real id is refused like a made-up one.
 _RUN_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 _SCOPE_RANKS = {"process": 0, "host": 1, "distributed": 2}
 
 #: Beside a run slot that :meth:`Session.cancel` settled itself (a run parked
-#: on a person, G-285): that cancel announced its end, so no process running
+#: on a person): that cancel announced its end, so no process running
 #: what is left of it announces it again.
 _SETTLED_BY_CANCEL = "settled_by_cancel"
 
@@ -137,7 +137,7 @@ R = TypeVar("R")
 
 
 class CancelOutcome(str, Enum):
-    """What :meth:`Session.cancel` did (G-285). The values are the wire
+    """What :meth:`Session.cancel` did. The values are the wire
     strings every port returns."""
 
     #: The cancel flag is set: the run stops at its next step or tool, or, if
@@ -158,7 +158,7 @@ class CancelOutcome(str, Enum):
 
 
 class InjectOutcome(str, Enum):
-    """What :meth:`Session.inject` did (G-391.4). The values are the wire
+    """What :meth:`Session.inject` did. The values are the wire
     strings every port returns."""
 
     #: The message is in the session's durable inbox: the run delivers it at
@@ -1076,7 +1076,7 @@ class Session:
         replaced is read instead, so a start that failed before its task row
         never stands in for the run the child is parked on.
 
-        A run a person cancelled (G-285) reads ``status`` ``cancelled`` once
+        A run a person cancelled reads ``status`` ``cancelled`` once
         nothing is running it, even when no process wrote that: a run that
         ended in a run tree a person cancelled, or one parked on a person."""
         run = self._current_run()
@@ -1145,7 +1145,7 @@ class Session:
         meanwhile.
 
         ``parent_run_id`` and ``root_run_id`` are the run's tags, kept so a
-        cancel from another process carries them on its events (G-285). The
+        cancel from another process carries them on its events. The
         run id also joins a bounded history (``run_history``), so cancel()
         answers ``not-running`` for one of this session's earlier runs."""
         self._assert_writable()
@@ -1305,7 +1305,7 @@ class Session:
         return self
 
     def end_run(self, run_id: str, status: str, extra: dict[str, Any]) -> tuple[str, bool]:
-        """The run's terminal write, under the cancel lock (G-285).
+        """The run's terminal write, under the cancel lock.
 
         A cancel that set the run's flag (or marked its run tree) before this
         point ends the run ``cancelled``, recording what it would otherwise
@@ -1337,23 +1337,23 @@ class Session:
         return self._under_cancel_lock(write)
 
     def cancel_run(self, run_id: str) -> bool:
-        """End a run as cancelled (G-285). Returns whether this process
+        """End a run as cancelled. Returns whether this process
         announces ``run.cancelled`` for it. Internal: called by the runtime
         when a cancel stopped the run."""
         return self.end_run(run_id, "cancelled", {"failure": "cancelled"})[1]
 
     def run_was_cancelled(self, run_id: str) -> bool:
-        """Whether this run ended cancelled (G-285). Internal."""
+        """Whether this run ended cancelled. Internal."""
         stored = self.state().get("run")
         run = self._with_cancel(stored) if isinstance(stored, dict) else None
         return (
             isinstance(run, dict) and run.get("id") == run_id and run.get("status") == "cancelled"
         )
 
-    # -- cancel (G-285) -----------------------------------------------------
+    # -- cancel -----------------------------------------------------
 
     def cancel(self, run_id: str, events: HarnessEvents | None = None) -> CancelOutcome:
-        """Ask this session's run to stop (G-285), from any process.
+        """Ask this session's run to stop, from any process.
 
         The flag is DURABLE: written to the session's durable store, so the
         process running the run sees it at its next check even when the caller
@@ -1472,7 +1472,7 @@ class Session:
                 events.emit(event)
         return outcome
 
-    # -- injected input (G-391.4) -------------------------------------------
+    # -- injected input -------------------------------------------
 
     def inject(
         self,
@@ -1482,7 +1482,7 @@ class Session:
         max_bytes: int | None = None,
     ) -> InjectOutcome:
         """Give this session's running run a person's message, delivered at
-        its next step boundary (G-391.4), from any process.
+        its next step boundary, from any process.
 
         The message is written to a DURABLE, ordered inbox under the same lock
         a cancel takes, so the process running the run sees it at its next
@@ -1557,14 +1557,14 @@ class Session:
         return self._under_cancel_lock(queue)
 
     def pending_injections(self) -> list[dict[str, str]]:
-        """The undelivered injected messages, oldest first (G-391.4).
+        """The undelivered injected messages, oldest first.
         Internal: read by the runtime at a step boundary and when a run ends."""
         return self._injection_entries()
 
     def deliver_injections(
         self, deliver: Callable[[list[dict[str, str]]], bool]
     ) -> list[dict[str, str]]:
-        """Deliver the inbox EFFECTIVELY ONCE (G-391.4), under the cancel
+        """Deliver the inbox EFFECTIVELY ONCE, under the cancel
         lock: entries a delivery already recorded in the thread (a worker died
         before clearing them) are removed, never delivered again; the rest are
         handed to ``deliver``, which records them, and removed once it returns
@@ -1618,7 +1618,7 @@ class Session:
         return f"{self.key()}:inject"
 
     def approval_status(self, approval_id: str) -> str:
-        """Where an approval stands (G-285): ``pending``, ``approved``,
+        """Where an approval stands: ``pending``, ``approved``,
         ``denied``, ``cancelled`` (its run was cancelled before anyone decided,
         or it was approved and never started before a person cancelled its
         run), ``superseded`` (never decided and a later turn ended it, or
@@ -1657,7 +1657,7 @@ class Session:
 
     def approval_run_cancelled(self, approval_id: str) -> bool:
         """Whether the run that asked for this approval was cancelled, or
-        began in a run tree a person cancelled (G-285): a decision on it is
+        began in a run tree a person cancelled: a decision on it is
         refused. Internal."""
         rows, entries = self._read_thread().snapshot()
         asker = _asker(rows, approval_id)
@@ -1667,7 +1667,7 @@ class Session:
         return bool(run_id) and self.cancel_requested_for(str(run_id))
 
     def cancel_requested_for(self, run_id: str) -> bool:
-        """Whether a person cancelled this run (G-285), read from the durable
+        """Whether a person cancelled this run, read from the durable
         store every time: its own flag, or the run tree it began in, whichever
         session the cancel was made on. Internal: read by the runtime's cancel
         checks."""
@@ -1679,14 +1679,14 @@ class Session:
         return tree is not None and _tree_cancelled(self._durable, tree)
 
     def tree_cancelled(self, tree: Mapping[str, str]) -> bool:
-        """Whether a person cancelled a run of this run tree (G-285), read
+        """Whether a person cancelled a run of this run tree, read
         from this session's durable store, where every tree's mark lives.
         Internal."""
         return _tree_cancelled(self._durable, tree)
 
     def resumes_cancelled_run(self, prompt: str) -> bool:
-        """Whether an empty-prompt turn would continue a cancelled run
-        (G-285): one parked on approvals of a cancelled run, or a current run
+        """Whether an empty-prompt turn would continue a cancelled run:
+        one parked on approvals of a cancelled run, or a current run
         a person cancelled, while it ran or by cancelling its run tree later.
         Such a turn is refused before anything begins: a cancelled run never
         resumes, and a new message is a new turn. Internal."""
@@ -1716,7 +1716,7 @@ class Session:
         return bool(pending_approval_ids(rows) or decided_unresolved_ids(rows))
 
     def _cancel_tree_of(self, run_id: str) -> None:
-        """Mark the run tree a cancelled run began in (G-381), so the other
+        """Mark the run tree a cancelled run began in, so the other
         runs of it, parked in other sessions or running in other processes,
         stop too. A run in the host's tree, or in none, marks nothing."""
         tree = self._run_tree(run_id)
@@ -2117,12 +2117,12 @@ def _tree_cancel_key(tree: Mapping[str, str]) -> str:
 
 
 def _tree_cancelled(store: SessionStore, tree: Mapping[str, str]) -> bool:
-    """Whether a person cancelled a run of this run tree (G-285)."""
+    """Whether a person cancelled a run of this run tree."""
     return isinstance(store.get(_tree_cancel_key(tree)), dict)
 
 
 def _cancel_tree(store: SessionStore, tree: Mapping[str, str], at: str) -> None:
-    """Mark a run tree cancelled (G-285): every run of it stops, the ones
+    """Mark a run tree cancelled: every run of it stops, the ones
     parked on a person in other sessions included. Kept apart from the tree's
     budget record, durable, and never evicted, so a child answered long after
     the cancel still reads it."""
@@ -2149,7 +2149,7 @@ def _asker(rows: Sequence[Mapping[str, Any]], approval_id: str) -> int | None:
 def _decision_for(rows: Sequence[Mapping[str, Any]], asker: int, approval_id: str) -> bool | None:
     """The decision that stands for an approval id, recorded after the row
     that asked for it: the first one, unless a later one denies an approve
-    (ANY DENY IS FINAL, G-401). None when nobody decided."""
+    (ANY DENY IS FINAL). None when nobody decided."""
     if asker == last_tool_step(rows):
         found = first_decisions(rows).get(approval_id)
         return None if found is None else found.get("approved") is True

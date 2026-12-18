@@ -38,7 +38,7 @@ class RunStarted:
     root_run_id: str = ""
     depth: int = 0
     at: str = ""
-    #: The named agent this run spends as (G-321), or None in the legacy
+    #: The named agent this run spends as, or None in the legacy
     #: namespace -- where :meth:`HarnessEvents.to_dict` omits it, so a legacy
     #: event keeps its shape. Unrelated to agent-integrations' presence id.
     harness_agent: str | None = None
@@ -55,11 +55,11 @@ class RunFinished:
     steps: int = 0
     cost_usd: float | None = None
     at: str = ""
-    #: The named agent this run spends as (G-321), or None in the legacy
+    #: The named agent this run spends as, or None in the legacy
     #: namespace -- where :meth:`HarnessEvents.to_dict` omits it, so a legacy
     #: event keeps its shape. Unrelated to agent-integrations' presence id.
     harness_agent: str | None = None
-    #: A person's injected messages the run ended before delivering (G-391.4):
+    #: A person's injected messages the run ended before delivering:
     #: still in the session's inbox, and the next turn opens with them.
     injections_carried: int = 0
 
@@ -73,7 +73,7 @@ class RunFailed:
     failure: str = ""
     steps: int = 0
     at: str = ""
-    #: The named agent this run spends as (G-321), or None in the legacy
+    #: The named agent this run spends as, or None in the legacy
     #: namespace -- where :meth:`HarnessEvents.to_dict` omits it, so a legacy
     #: event keeps its shape. Unrelated to agent-integrations' presence id.
     harness_agent: str | None = None
@@ -81,7 +81,7 @@ class RunFailed:
 
 @dataclass(frozen=True)
 class RunCancelRequested:
-    """A person asked a run to stop (G-285), emitted once, by the process that
+    """A person asked a run to stop, emitted once, by the process that
     wrote the durable flag, BEFORE :class:`RunCancelled`. ``state`` is
     ``running`` (the run stops at its next check) or ``parked`` (it was
     waiting on a person and is settled now, with :class:`RunCancelled` right
@@ -92,7 +92,7 @@ class RunCancelRequested:
     session_key: str = ""
     parent_run_id: str | None = None
     root_run_id: str | None = None
-    #: The named agent this run spends as (G-321), or None in the legacy
+    #: The named agent this run spends as, or None in the legacy
     #: namespace, where :meth:`HarnessEvents.to_dict` omits it.
     harness_agent: str | None = None
     state: str = "running"
@@ -101,8 +101,8 @@ class RunCancelRequested:
 
 @dataclass(frozen=True)
 class RunCancelled:
-    """A run ended because a person cancelled it, or the run tree it began in
-    (G-285). Emitted INSTEAD of ``run.finished`` or ``run.failed``, never
+    """A run ended because a person cancelled it, or the run tree it began in.
+    Emitted INSTEAD of ``run.finished`` or ``run.failed``, never
     beside them."""
 
     type: str = field(default="run.cancelled", init=False)
@@ -216,7 +216,7 @@ class PlanBudgetExhausted:
 
 @dataclass(frozen=True)
 class ToolsActivated:
-    """A skill a run read brought tools into its offer (G-391.4).
+    """A skill a run read brought tools into its offer.
 
     Only tools the run was already authorised to offer when it began: a
     declaration is never a grant. NAMES only, in declared order.
@@ -235,7 +235,7 @@ class ToolsActivated:
 @dataclass(frozen=True)
 class RunInputInjected:
     """A person's message, injected while the run was working, was delivered
-    to the model at a step boundary (G-391.4).
+    to the model at a step boundary.
 
     Fired once per message, AFTER the message is recorded in the thread and
     before the provider request that carries it. It names the step the

@@ -610,9 +610,16 @@ Such a step can only be denied: an approval of one of its calls is refused
 when it is made (`record_approval` and `AgentRuntime.decide` raise
 `offer_probe_required`, and nothing is recorded). Once a person denies at
 least one of its calls, the resume closes every open call with a not-run outcome in one
-write (an approval stored before this rule's handler never runs either),
-emits `ToolDenied` only, and moves on within the run's step allowance. With
+write, emits `ToolDenied` only, and moves on within the run's step allowance. With
 no denial recorded it is still refused.
+
+The refusal at the decision covers `record_approval` and
+`AgentRuntime.decide`. `thread().record` stores the rows a host writes, so a
+decision row the host writes itself approving such a step is stored, as is an
+approval recorded while the step could still be approved. Neither is ever
+acted on: the resume refuses the step while none of its calls is denied, and
+otherwise closes the approved call with the not-run outcome, its handler
+never run.
 
 A resume judges its step again from the thread it reads under the session
 lock, and answers only the step it judged: when the paused step it finds

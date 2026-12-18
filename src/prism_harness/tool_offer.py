@@ -1,5 +1,5 @@
-"""One run's tool offer, as it changes when a skill it reads brings tools in
-(G-391.4). Internal.
+"""One run's tool offer, as it changes when a skill it reads brings tools in.
+Internal.
 
 NOT A GRANT. The run resolves its WHOLE offer once, at start, through the one
 pipeline every tool goes through (mode ceiling, caller narrowing,

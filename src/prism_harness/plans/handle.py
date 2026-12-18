@@ -150,7 +150,7 @@ class PlanHandle:
             try:
                 response = self._runtime.send(self._session, _prompt(step), context=context)
             except HarnessError as error:
-                # A turn a person cancelled (G-285) stops the plan: prepare
+                # A turn a person cancelled stops the plan: prepare
                 # settles the step back to todo and blocks the plan with
                 # run_cancelled, so the next advance does not start it again.
                 stopped = (
@@ -244,7 +244,7 @@ class PlanHandle:
             return AdvanceOutcome("not_active", None), None
         run = self._session.run()
         run_failed = isinstance(run, dict) and run.get("status") == "failed"
-        # A run a person cancelled, in this process or another (G-285).
+        # A run a person cancelled, in this process or another.
         run_cancelled = isinstance(run, dict) and run.get("status") == "cancelled"
         now = self._plans.now()
         spent = (
@@ -290,7 +290,7 @@ class PlanHandle:
 
     def _held_on_cancelled_run(self, plan: dict[str, Any]) -> bool:
         """Whether the plan's head step is held on approvals that all belong
-        to a run a person cancelled (G-285): they read ``cancelled`` and
+        to a run a person cancelled: they read ``cancelled`` and
         nobody can answer them."""
         head = machine.head_index(plan) if plan["status"] == "active" else None
         step = plan["steps"][head] if head is not None else None
