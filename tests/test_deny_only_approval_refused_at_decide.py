@@ -103,13 +103,21 @@ class World:
     def stored(self) -> dict[str, bytes]:
         """Every file the session's stores hold, byte for byte, but the
         session lock's own fence record, which every locked call leaves (a
-        decision refused ``approval_not_pending`` leaves it the same)."""
+        decision refused ``approval_not_pending`` leaves it the same). That
+        record is left out only by its exact key, and it holds exactly one
+        ``token`` string and nothing else."""
+        lease = f"{self.session().key()}:lease"
         found: dict[str, bytes] = {}
         for root, _dirs, files in os.walk(self.directory):
             for name in files:
                 path = Path(root) / name
                 content = path.read_bytes()
-                if json.loads(content).get("key", "").endswith(":lease"):
+                record = json.loads(content)
+                if record.get("key") == lease:
+                    payload = record.get("payload")
+                    assert type(payload) is dict
+                    assert list(payload) == ["token"]
+                    assert type(payload["token"]) is str
                     continue
                 found[str(path.relative_to(self.directory))] = content
         return found
