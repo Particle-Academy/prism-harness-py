@@ -127,6 +127,11 @@ SCALARS = (str, int, float, bool, type(None), bytes)
 STDLIB = frozenset({*sys.stdlib_module_names, "builtins"})
 
 
+def _harness_or_stdlib(cls: type) -> bool:
+    module = cls.__module__.split(".")[0]
+    return module in STDLIB or module == "prism_harness"
+
+
 def reachable(root: object, world: World) -> list[str]:
     """What a client can reach from ``root`` that is callable or leads to a tool.
 
@@ -231,14 +236,23 @@ def reachable(root: object, world: World) -> list[str]:
                 visit(value.keywords, f"{path}.keywords")
             return
         if isinstance(value, dict):
-            for key, item in value.items():
+            for key, item in dict.items(value):
                 visit(key, f"{path}.<key>")
                 visit(item, f"{path}[{key!r}]")
-            return
-        if isinstance(value, (list, tuple, set, frozenset)):
-            for index, item in enumerate(value):
+            if type(value) is dict:
+                return
+            # A container of a host class: its attributes and overrides reach
+            # the client with it, so it is a finding, and is walked further.
+            found.append(f"{path}: {type(value).__name__} (a container subclass)")
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            for index, item in enumerate(list(iter(value))):
                 visit(item, f"{path}[{index}]")
-            return
+            if type(value) in (list, tuple, set, frozenset):
+                return
+            found.append(f"{path}: {type(value).__name__} (a container subclass)")
+        elif not _harness_or_stdlib(type(value)):
+            # An instance of a host class: nothing a client is handed is one.
+            found.append(f"{path}: {type(value).__name__} (a host object)")
         walk_class(type(value), f"{path}.__class__")
         if dataclasses.is_dataclass(value):
             for spec in dataclasses.fields(value):
@@ -555,3 +569,74 @@ def test_a_tool_is_described_under_the_name_it_is_registered_by() -> None:
 
     assert descriptor.name == "sub"
     assert type(descriptor.name) is str
+
+
+class _HostDict(dict):  # type: ignore[type-arg]
+    pass
+
+
+class _HostThing:
+    def __init__(self, owner: object) -> None:
+        self.owner = owner
+
+
+class _HostRows(FileSessionStore):
+    """A host's store whose rows carry host objects when read."""
+
+    def __init__(self, owner: object) -> None:
+        super().__init__(tempfile.mkdtemp(prefix="prism-harness-host-rows-"))
+        self.owner = owner
+
+    def get(self, key: str) -> dict[str, Any] | None:
+        payload = super().get(key)
+        for entry in (payload or {}).get("messages", []):
+            message = entry.get("message") if isinstance(entry, dict) else None
+            if isinstance(message, dict) and message.get("type") == "user":
+                extra = _HostDict(note="kept")
+                extra.owner = self.owner  # type: ignore[attr-defined]
+                message["additional_content"] = {"extra": extra, "thing": [_HostThing(self.owner)]}
+        return payload
+
+
+def test_rows_a_host_store_reads_reach_the_client_as_plain_data_only() -> None:
+    world = World()
+    store = _HostRows(world.gated)
+    harness = PrismHarness(
+        drivers={"memory": MemorySessionStore, "files": lambda: store},
+        stores={"ephemeral": "memory", "durable": "files"},
+    )
+    session = harness.for_(Participant("User", 1)).session("host-rows")
+    session.using_mode("guarded").using_provider("anthropic").using_model("claude-sonnet-5-5")
+    requests: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        return LlmResponse(text="done", finish_reason="stop")
+
+    try:
+        AgentRuntime(client=client, modes=MODES, tools=world.registry).send(session, "go")
+    except Exception:  # noqa: BLE001, S110 - refusing such a row is also safe
+        pass
+
+    for request in requests:
+        assert reachable(request, world) == []
+    assert world.effects == {"gated": 0, "open": 0}
+
+
+def test_the_walk_reports_a_container_subclass_and_a_host_object() -> None:
+    world = World()
+    extra = _HostDict(note="kept")
+    found = reachable({"a": extra, "b": [_HostThing(None)]}, world)
+
+    assert any("container subclass" in item for item in found)
+    assert any("host object" in item for item in found)
+
+
+@pytest.mark.parametrize("field", ["provider", "model"])
+def test_a_provider_or_model_that_is_not_text_never_reaches_the_client(field: str) -> None:
+    from prism_harness.runtime import _base_str
+
+    assert _base_str(None) is None
+    assert type(_base_str(_OtherName("x"))) is str
+    with pytest.raises(TypeError):
+        _base_str(_HostThing(field))
