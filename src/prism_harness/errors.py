@@ -51,9 +51,9 @@ class ErrorCode(str, Enum):
     #: A call under a cost cap reported no cost, so the cap cannot be enforced.
     BUDGET_UNPRICED = "budget_unpriced"
     #: Call input (a media part, a config key, a base) has no justified token
-    #: bound (G-391.1, ``media_input_bound``). The same code as PHP's call budget.
+    #: bound (see ``media_input_bound``). The same code as PHP's call budget.
     BUDGET_INPUT_UNBOUNDED = "budget_input_unbounded"
-    #: A media part this provider does not accept at all (G-391.1).
+    #: A media part this provider does not accept at all.
     MEDIA_UNSUPPORTED = "media_unsupported"
     #: A failed model step is terminal and cannot authorize tool execution.
     MODEL_STEP_FAILED = "model_step_failed"

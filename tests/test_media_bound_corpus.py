@@ -1,4 +1,4 @@
-"""The cross-language media-bound corpus (G-391.1, suite harness-media-bound).
+"""The cross-language media-bound corpus (suite harness-media-bound).
 
 Ports prism-harness's tests/Unit/MediaBoundCorpusTest.php: every row runs its
 parts through ``media_input_bound`` and the result, or the refusal code, is

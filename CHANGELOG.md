@@ -4,7 +4,7 @@
 
 ### Added
 
-- `media_input_bound()`, the media input cost bound (G-391.1): a pure function
+- `media_input_bound()`, the media input cost bound: a pure function
   that reserves each document, audio or video part at the smallest justified
   upper bound (inspector units, inline bytes at a host byte rate, the provider
   cap), caps the call at the model's context window, and refuses with
