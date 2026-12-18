@@ -114,67 +114,82 @@ class Rig:
         ]
 
 
-@pytest.mark.parametrize(
-    ("first", "second"),
-    [(False, True), (True, False), (True, True), (False, False)],
-    ids=["deny-then-approve", "approve-then-deny", "approve-twice", "deny-twice"],
-)
-def test_two_concurrent_decisions_on_one_id_are_serialised(
-    monkeypatch: pytest.MonkeyPatch, first: bool, second: bool
-) -> None:
-    """Two decisions on one id at once, in a FORCED order: the first holds the
-    session lock at its pending check until the second is waiting on it. The
-    second is judged on what the first wrote: refused, unless it is a deny
-    after an approve, which is recorded and revokes it (denial wins). Either
-    way the call runs only when the one standing decision approves it.
-
-    (The order used to be left to the scheduler, and the test assumed the deny
-    went first; a runner where the approve won read the revoking deny as a
-    double decision.)"""
-    rig = Rig()
-    approval = rig.pause()
+def _race(
+    rig: Rig, approval: str, first: bool, second: bool, monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
+    """Two concurrent decisions on one approval id, in a FORCED order: ``first``
+    takes the session lock and is held inside it, after its pending check,
+    until ``second`` has started and is blocked on that lock. Proves the two are
+    serialised; never relies on which thread the scheduler runs first (the decision-order fix:
+    a hosted macOS runner let the approve win, which the old test read as a
+    double record)."""
+    inside, release = threading.Event(), threading.Event()
     original = pending_approval_ids
-    entered = threading.Event()
-    release = threading.Event()
+    calls = [0]
 
     def held(rows: Sequence[Any]) -> list[str]:
         pending = original(rows)
-        if not entered.is_set():
-            entered.set()
-            release.wait(5)
+        calls[0] += 1
+        if calls[0] == 1:
+            inside.set()
+            release.wait(10)
         return pending
 
     monkeypatch.setattr("prism_harness.runtime.pending_approval_ids", held)
-    outcomes: list[tuple[bool, str]] = []
+    outcomes: dict[str, str] = {}
 
-    def decide(approved: bool) -> None:
+    def decide(label: str, approved: bool) -> None:
         try:
             record_approval(rig.session, approval, approved, None if approved else "no")
-            outcomes.append((approved, "recorded"))
+            outcomes[label] = "recorded"
         except HarnessError as error:
-            outcomes.append((approved, error.code))
+            outcomes[label] = error.code
 
-    one = threading.Thread(target=decide, args=(first,))
-    one.start()
-    assert entered.wait(5)
-    two = threading.Thread(target=decide, args=(second,))
-    two.start()
-    # The second is now waiting on the session lock (or about to): let the
-    # first write.
+    leader = threading.Thread(target=decide, args=("first", first))
+    leader.start()
+    assert inside.wait(10)
+    follower = threading.Thread(target=decide, args=("second", second))
+    follower.start()
+    follower.join(0.3)
+    # Still waiting on the session lock: the two are serialised.
+    assert follower.is_alive()
     release.set()
-    one.join(10)
-    two.join(10)
-
-    revokes = first is True and second is False
-    assert outcomes == [
-        (first, "recorded"),
-        (second, "recorded" if revokes else "approval_not_pending"),
-    ]
-    assert [d["approved"] for d in rig.decisions()] == ([True, False] if revokes else [first])
-
+    leader.join(10)
+    follower.join(10)
     monkeypatch.setattr("prism_harness.runtime.pending_approval_ids", original)
+    return [outcomes["first"], outcomes["second"]]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "outcomes", "recorded", "ran"),
+    [
+        # The same answer twice: exactly one is recorded, the other refused.
+        (True, True, ["recorded", "approval_not_pending"], [True], ["x"]),
+        (False, False, ["recorded", "approval_not_pending"], [False], []),
+        # A deny first: the approve finds nothing pending.
+        (False, True, ["recorded", "approval_not_pending"], [False], []),
+        # An approve first: the deny still revokes it, as ANY DENY IS FINAL
+        # requires, so both are recorded and the call never runs.
+        (True, False, ["recorded", "recorded"], [True, False], []),
+    ],
+    ids=["approve-approve", "deny-deny", "deny-then-approve", "approve-then-deny"],
+)
+def test_two_concurrent_decisions_on_one_id_are_serialised_and_a_deny_wins(
+    first: bool,
+    second: bool,
+    outcomes: list[str],
+    recorded: list[bool],
+    ran: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig()
+    approval = rig.pause()
+
+    assert _race(rig, approval, first, second, monkeypatch) == outcomes
+    assert [decision["approved"] for decision in rig.decisions()] == recorded
+
     rig.agent.send(rig.session, "")
-    assert rig.ran == (["x"] if first and second else [])
+    assert rig.ran == ran
 
 
 def _record(rig: Rig, decisions: list[dict[str, Any]], separate: bool) -> None:

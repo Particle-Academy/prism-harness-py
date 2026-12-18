@@ -4,6 +4,111 @@
 
 ### Added
 
+- Sequential provider fallback: a mode's `fallback` list,
+  `step_retries`, `fallback_backoff_ms`, `pricing` and `provider_urls` config,
+  `ProviderUnavailable`, `LimitWindows`, `RunContext.with_fallback()`, and the
+  `run.fell_back` / `run.fallback_skipped` events. Only availability failures
+  fall back; every attempt is a counted model step; a chain must be priced at
+  start (`budget_unpriced`); a binding is never sent another binding's own
+  content, with or without a chain, while every call keeps its `call_id`
+  pairing; the wait between attempts is at most 5000 ms.
+- Tools that outlast their turn: `pending_tool()`,
+  `AgentRuntime.complete_tool()`, `expire_pending_tools()`,
+  `pending_tools()`, the `awaiting_tool` run status
+  and refusal, the `run.awaiting_tool` event, `run.cancel_requested` /
+  `run.cancelled` for a cancelled waiting run, `run.held_tools_cancelled` for
+  the held tools of a run that had already ended (decided under the session
+  lock so a completion or new turn that lands first wins; marked only after
+  the settle, in a key of its own, bounded to the last 20 runs),
+  `AgentResponse.awaiting_tool`,
+  and the `held` task state. Capabilities are stored only as SHA-256 and
+  compared in constant time.
+- One cancel for a run waiting on tools that outlast its turn: the durable
+  cancel (`session.cancel()` / `runtime.cancel()`) settles its pending calls
+  as interrupted, records its held step and ends it `cancelled`; for a run
+  that had already ended with its step held it cancels the held tools only
+  (`ok`, the run keeping its status). A busy session, or a session no runtime
+  serves, keeps the flag and leaves the settle to the next completion, expiry
+  or request, which settles the calls as cancelled, never as the job's output.
+  A cancel that lands while the step runs ends the run `cancelled` once it
+  holds its calls. Whether a waiting run has ended is read from its stored
+  status. The pending-call record, the held step, the run's status and the
+  held-cancel mark are written only while the run still holds the session's
+  lease (`session_lock_lost` otherwise, nothing written).
+- A waiting run is cancelled once: `run.cancelled` is announced exactly once
+  however many instances or workers cancel it, complete or expire its calls
+  at the same moment. Its held calls are settled and its end written in one
+  section under the session's cancel lock, so it never reads ended with its
+  calls unsettled; another instance holding that lock makes the section wait
+  and then see the run done, or, past the wait, refuses it
+  (`session_locked`) with nothing written, and the next caller to reach the
+  run finishes it.
+- A waiting run cancelled directly announces `run.cancel_requested` and then
+  `run.cancelled` from the cancel itself, even when its calls must wait for a
+  busy session to settle; the settle that later ends it announces nothing
+  more. The one announcement is claimed in a durable record beside the
+  cancel flags, `<sessionKey>:cancel-announced` =
+  `{"runs": {"<runId>": "<iso8601>"}}`, newest 20 kept, so the events match
+  the other language ports.
+- New event `run.pending_tool_settled` (`PendingToolSettled`): one per held
+  call once its step is recorded, with `tool_call_id`, `tool_name`, `status`
+  (`done`, `expired` or `cancelled`) and `completed_by`. It comes after
+  `run.cancel_requested` and before `run.cancelled`,
+  `run.held_tools_cancelled` and a resumed turn's own events, the same place
+  as in the other language ports.
+- `AgentRuntime.complete_tool()` and `expire_pending_tools()` take a
+  keyword-only `actor` (default `"host"`): who completed or expired the call,
+  as the host authenticated it. It is stamped on the call and announced as
+  `completed_by`. A completion after the deadline, a call a cancel settled
+  and an expiry anything else finds are the host's. An actor that is not a
+  non-empty plain `str` is refused before anything is written (a `str`
+  subclass with `inconsistent_host_value`).
+- `AgentRuntime.send()` takes a keyword-only `actor` (default None: nobody),
+  who the turn runs as, refused the same way when it is not a non-empty plain
+  `str`. A turn resumed after its pending tools settle runs as the `actor`
+  passed to the `complete_tool()` or `expire_pending_tools()` call that
+  settled its last call, and as nobody when that actor is `"host"` (the
+  default, or the same string passed explicitly) or when that
+  `complete_tool()` found its call, or another call of the step, already past
+  its deadline. A held step's
+  resume record
+  keeps who its turn ran as under `actor` (never read back) and the named
+  agent it spends as under `agent` (renamed from `actor`; still checked
+  against the session's agent before a resume).
+
+- A durable, cross-process cancel: `session.cancel(run_id)` and
+  `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
+  `not-running`, `no-turn`, `unsupported`, `refused`). The flag is written to
+  the session's durable store and read before every model step and
+  immediately before every tool call; a running call finishes, the next is
+  refused with "Not run: the run was cancelled.", and the run ends
+  `cancelled` with `run.cancelled` instead of `run.finished` or `run.failed`.
+  `run.cancel_requested` is emitted by the process that wrote the flag. A
+  cancel that lands during the last step still ends the run cancelled (the
+  run's end is written under a cancel lock). The run id must be this
+  session's current run or one of its last 20, matched exactly.
+- A run parked on a person, including one whose approval was decided but not
+  yet acted on, is settled at once: its approvals read `cancelled`
+  (`session.approval_status()`), deciding one raises `approval_not_pending`,
+  and an empty-prompt resume raises `run_cancelled` with no provider call.
+- An empty-prompt resume of any cancelled run (parked, stopped while running,
+  or in a tree cancelled later) is refused before it begins: no run, no row,
+  no event. `session.run()` reads `failure: "cancelled"` wherever it reads
+  `status: "cancelled"`. A turn refused for continuing a cancelled run tree
+  ends `cancelled` with `run.cancelled` and no `run.started`.
+- Cancelling a run marks the run tree it began in: every run of that tree
+  (children, a subagent child parked on an approval, a root parked on its own
+  approval) stops, and no later turn continues it. A plan whose step turn was
+  cancelled, or whose step is held on approvals of a cancelled run, blocks
+  with `run_cancelled`.
+- `HarnessError` code `run_cancelled`.
+- Upgrading: drain every process on an earlier prism-harness-py release before
+  relying on cancel. Until every older harness process is drained, cancel does
+  not stop runs on those processes: their tools keep running to the run's own
+  end. An earlier build does not read the cancel flag, so during a mixed deploy
+  its run continues to its own end and announces it after the cancel. `session.run()` keeps reading `cancelled` for that run, because the
+  cancel was recorded first; listeners should treat the first terminal event
+  for a run id as final.
 - `AgentResponse.decided_awaiting_resume` (and on `StructuredAgentResponse`):
   true when a turn is `awaiting_approval` with an empty `pending_approvals`,
   because every approval its step asked for was decided before it returned.

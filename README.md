@@ -420,6 +420,186 @@ sent to the provider once. Return a call's provider ids on `LlmToolCall`
 turn as `LlmResponse.additional_content`: they are recorded and come back in
 `messages`.
 
+## Sequential provider fallback
+
+A mode may list the bindings a step falls back to when its provider is not
+available. Explicit lists only: no list, no fallback, and such a run is
+exactly the run it was before.
+
+```python
+modes = ModeRegistry(
+    {
+        "default": "chat",
+        "modes": {
+            "chat": {
+                "tools": ["search"],
+                "fallback": [
+                    {"provider": "openai", "model": "gpt-a"},
+                    {"provider": "mistral", "model": "mistral-large", "account": "team-b"},
+                ],
+            }
+        },
+    }
+)
+runtime = AgentRuntime(
+    client=client,
+    modes=modes,
+    tools=tools,
+    config={
+        "pricing": {
+            "anthropic": {"claude-a": {"inputPerMTok": 3.0, "outputPerMTok": 15.0}},
+            "openai": {"gpt-a": {"inputPerMTok": 1.0, "outputPerMTok": 2.0}},
+            "mistral": {"mistral-large": {"inputPerMTok": 2.0, "outputPerMTok": 6.0}},
+        },
+        "step_retries": 2,  # attempts per step beyond the first (default 2)
+        "fallback_backoff_ms": 0,  # waited between attempts (default 0, at most 5000)
+        "provider_urls": {"openai": "https://api.openai.com/v1"},
+    },
+)
+```
+
+- **Only availability failures fall back**: a rate limit (429), an overloaded
+  provider (529), a 5xx, or a connection failure. A 4xx, a refusal, a timeout
+  or deadline, a harness error, or a cancelled run never does; the original
+  failure is raised.
+- **Your client tells the harness which failure it was.** Raise
+  `ProviderUnavailable(kind=..., status=..., retry_after=..., rate_limits=...)`
+  (`kind` is `rate_limited`, `overloaded`, `server_error` or `connection`), or
+  any exception with an integer `status` or `status_code` attribute, which is
+  read by the same status rule. The exception's `__cause__` / `__context__`
+  chain is read too. `TimeoutError`, a message saying "timed out", and a
+  `code` of `response_refused` or a deadline code never fall back.
+- **Every attempt is a model step**: admitted, counted and charged, so a
+  fallback never resets a budget. A run with a chain refuses to start
+  (`budget_unpriced`) unless every binding, the primary included, is priced in
+  `pricing`.
+- The run stays on the binding that answered; the next run starts on the
+  primary. A step answered by a fallback binding is marked
+  `additional_content.harness_answered_by`, and a binding is never sent another
+  binding's own content (reasoning, signatures, provider options), with or
+  without a chain. A call's result id and its output's (OpenAI's `call_id`)
+  are kept: they pair the call with its result on the wire.
+- Limit windows are read from 429s and from `LlmResponse.rate_limits`, per
+  account, provider and base URL (`provider_urls`). A window never read is
+  unknown, never full; an empty one with no reset holds for 60 seconds.
+- `run.fell_back` and `run.fallback_skipped` say what happened.
+- A host context may narrow the chain for one run: `context.with_fallback([...])`.
+
+## Tools that outlast their turn
+
+A tool whose work takes longer than a turn returns `pending_tool(start,
+deadline_seconds, handle)`. The harness records the call durably, then calls
+`start(capability)` once with a fresh capability (`phc_` and 64 hex digits).
+Only its SHA-256 is stored; the capability is never logged, evented or kept.
+If the run was cancelled by then (by this tool's own handler or a call before
+it in the step), `start` is not called, nothing is recorded, and the result
+reads "Not run: the run was cancelled.". If `start` raises, the result reads
+"Tool call was interrupted, it may have run", because it may have dispatched
+the job first; the error's text is never used.
+
+```python
+from prism_harness import CompleteOutcome, pending_tool
+
+
+class WriteDoc:
+    name = "write_doc"
+
+    def handle(self, args):
+        return pending_tool(lambda capability: queue.push("write", args, capability), 1800)
+
+
+response = runtime.send(session, "Write the report.")
+response.finish_reason  # "awaiting_tool"
+response.awaiting_tool  # [{"tool_call_id", "tool_name", "deadline_at", "handle"}]
+
+# Later, from the job:
+runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
+```
+
+- `complete_tool` returns `ok`, `expired` (past its deadline: the result is the
+  deadline error), `already_done`, or `unknown` (malformed, forged, another
+  session's, or not yet parked: send it again). Who may complete is your
+  decision: the capability is the only proof the harness asks for.
+- Once no call is pending, the step is recorded and the turn resumes as an
+  empty-prompt send, offered only the tools the run was offered and counting
+  against the same step cap. A turn sent under your own `RunContext` is
+  settled but never resumed automatically: resume it with your context. A
+  run with no steps left is settled and not resumed.
+- A turn runs as the `actor` you name on `send(..., actor=...)` (a non-empty
+  plain `str`; None, the default, is nobody). The turn that resumes after its
+  tools settle runs as whoever settled the last call: the `actor` named on
+  `complete_tool()` or `expire_pending_tools()`, and nobody when that was the
+  host, a completion after the deadline or an expiry anything else found.
+  The record of a held step keeps `resume.actor` (who the held turn ran as,
+  for you to read; never read back) and `resume.agent` (the named agent it
+  spends as, which must still be the session's for it to resume).
+- `expire_pending_tools(session)` settles calls past their deadline.
+- A waiting run is cancelled with the one durable cancel,
+  `runtime.cancel(session, run_id)` (or `session.cancel(run_id)` from any
+  process): its flag is written, its pending calls end "Tool call was
+  interrupted, it may have run" (each had started), its held step is
+  recorded, and it ends `cancelled` with `run.cancel_requested` (state
+  `awaiting_tool`) then `run.cancelled`, never resuming. While another request
+  holds the session lock, or when no runtime serves the session, the flag
+  stands and whoever reaches the run next (a completion, an expiry, a new
+  request) settles it as cancelled first: once a cancel reached a run, its
+  calls never settle as the job's output, and a late completion reads
+  `already_done`. A cancel that lands while the run's step is still running
+  ends it `cancelled` once it holds its calls, never parked. A run cancelled
+  through its run tree is settled the same way when something reaches it.
+  `run.cancelled` is announced once per run. A direct cancel announces it
+  itself, after `run.cancel_requested` and after trying to settle the calls,
+  even when the session is busy and the settle is left for later; a run
+  cancelled through its run tree is announced by whichever caller's write
+  ended it. The claim is kept in the session's durable store
+  (`<sessionKey>:cancel-announced`, newest 20 runs). The held calls are settled and the end written in one section
+  under the session's cancel lock, so the run never reads ended with its
+  calls unsettled, and a caller refused that lock (`session_locked`) has
+  written nothing. Whether a waiting run has ended is read from its stored status,
+  never from the cancel reading `session.run()` applies.
+- Each held call is announced `run.pending_tool_settled` once its step is
+  recorded (`session_key`, `run_id`, `parent_run_id`, `root_run_id`,
+  `turn_id`, `tool_call_id`, `tool_name`, `status` = `done`, `expired` or
+  `cancelled`, `completed_by`, `at`): after `run.cancel_requested`, before
+  `run.cancelled` or `run.held_tools_cancelled`, and before a resumed turn's
+  own events, whatever an earlier listener does. `completed_by` is the
+  `actor` the host named on `complete_tool()` or `expire_pending_tools()`
+  (keyword-only, default `"host"`; a non-empty plain `str`, anything else
+  refused before anything is written), and `host` for a completion after the
+  deadline, a call a cancel settled or an expiry anything else found. Nothing
+  the model, the tool's output, the job or the stored record says is read as
+  an actor. `turn_id` is always `None` here.
+- A run that ended (`failed` or `completed`) while its step was held still
+  blocks the session; cancel it the same way. Then it is the HELD TOOLS that
+  are cancelled, not the run: it keeps the status it ended with and gains
+  `held_cancelled: True`, the outcome is `ok`, and `run.cancel_requested`
+  (state `ended_holding`) is followed by `run.held_tools_cancelled
+  {tool_call_ids}`, never `run.cancelled`, with its settled calls'
+  `run.pending_tool_settled` between the two. The calls are settled under the
+  session lock and, only once that returned, the mark is written to its own
+  durable key (`<session>:held-cancel:<run_id>`, indexed under
+  `<session>:held-cancel` and bounded to the last 20 runs), never the run
+  row; the two events follow. A settle that raises leaves no mark and emits
+  nothing, and a run id begun again never inherits an earlier run's mark: the
+  mark is bound to the run it was written for, and is cleared when a run with
+  that id begins (a runner start: once confirmed). The cancel decides on what
+  it re-reads inside that lock: if a completion or a new turn landed first it
+  returns `not-running`, writes nothing and emits nothing. While another
+  request holds the session lock it raises `HarnessError` (code
+  `session_locked`) having written nothing; call it again. A second cancel
+  returns `not-running`.
+- Every write such a run makes (its pending-call record, its held step, its
+  status, its held-cancel mark) is fenced by the session's lease: once another
+  worker has taken the session, it writes none of them
+  (`session_lock_lost`). `pending_tools(session)` lists the calls, never with
+  a hash.
+- While a call is pending, a new message, a decision and clearing the thread
+  are refused (`awaiting_tool`). Deadlines are 1 second to 1 day (default one
+  hour).
+- Tasks claimed by a worker the run's `complete_task` tool acts as are `held`
+  while the call runs: never reclaimed or lease-expired, and back to the same
+  worker when it settles.
+
 ## Structured turns
 
 When the answer is a document rather than prose, hand the turn a schema:
@@ -766,6 +946,89 @@ one whose arguments it matches exactly.
 
 `runtime.decide(session, approval_id, approved, reason=None)` records the same
 decision and also lets an agent plan read it before the run resumes.
+
+## Cancelling a run
+
+A run executing in one process can be stopped from another: a web request
+stopping a run in a queue worker.
+
+```python
+from prism_harness import CancelOutcome
+
+# In the web request, after YOUR authorization check:
+outcome = runtime.cancel(session, run_id)
+# CancelOutcome.OK, NOT_RUNNING, NO_TURN, UNSUPPORTED or REFUSED
+# ("ok", "not-running", "no-turn", "unsupported", "refused")
+```
+
+`runtime.cancel()` is `session.cancel(run_id, events)` with the runtime's own
+events; `session.cancel(run_id)` alone cancels the same way and announces
+nothing.
+
+- **The flag is durable.** `cancel()` writes it to the session's durable
+  store, so the process running the run reads it at its next check. Nothing in
+  memory is shared.
+- **Where it is checked.** Before every model step and immediately before
+  every tool call. A tool call that is already running is **not
+  interrupted**: it finishes, its result is recorded, and the next tool or
+  step is refused with `Not run: the run was cancelled.` The run then ends
+  `cancelled`, and `send()` and `send_structured()` raise `HarnessError` with
+  code `run_cancelled`. A cancel that lands during the run's last model call
+  still ends the run `cancelled`; the answer that call produced is kept in the
+  thread.
+- **Events.** `RunCancelRequested` (`run.cancel_requested`) is emitted the
+  moment the flag is written, in the process that wrote it. `RunCancelled`
+  (`run.cancelled`) is emitted when the run stops, instead of `RunFinished` or
+  `RunFailed`. Both carry the run's `run_id`, `parent_run_id`, `root_run_id`
+  and `harness_agent`.
+- **The first terminal event is final.** `run.finished`, `run.failed` and
+  `run.cancelled` each end a run. A listener should treat the first one it
+  receives for a `run_id` as final and ignore any later one for the same id.
+  During a deploy that mixes this release with an earlier one, an old process
+  does not read the cancel flag: its run continues to its own end and
+  announces it. `session.run()` keeps reading `cancelled` for that run,
+  because the cancel was recorded first. Drain every process on an earlier
+  release before relying on cancel. Until every older harness process is
+  drained, cancel does not stop runs on those processes: their tools keep
+  running to the run's own end.
+- **A run parked on an approval** is cancelled at once. Its approvals read
+  `session.approval_status(approval_id) == "cancelled"`, never `pending`, and
+  `record_approval()` and `runtime.decide()` raise `approval_not_pending` for
+  them. A cancelled run never resumes: an empty-prompt turn that would
+  continue it raises `run_cancelled`. A run whose approvals a person already
+  decided, but that no resume has acted on yet, is still parked, and is
+  cancelled the same way: the approved call never runs, and its approval reads
+  `cancelled`, because it never ran.
+- **The whole tree stops.** Cancelling a run stops the run tree it began in:
+  its subagents' child runs, and the runs of that tree in other sessions. A
+  subagent child parked on an approval, in its own session, is cancelled with
+  the tree: its approvals read `cancelled` and cannot be decided, and no later
+  turn on the child continues that tree. A plan whose step turn was
+  cancelled, or whose step is held on an approval of a cancelled run, is
+  blocked with `run_cancelled`, and `resume()` continues it with a new run.
+- **A cancelled run is never continued.** An empty-prompt turn on a session
+  whose current run was cancelled (parked, stopped while running, or in a
+  tree cancelled later) raises `run_cancelled` before anything begins: no
+  run, no thread row, no event, no provider call. A new message is a new turn
+  and runs. A turn that would continue a cancelled run tree is recorded as a
+  run that ended `cancelled`, with `run.cancelled` and no `run.started`.
+  Wherever `session.run()` reads `status == "cancelled"`, it also reads
+  `failure == "cancelled"`.
+- **The outcome.** `ok`: the flag is set (a repeat cancel of a run still
+  running is `ok` again, and announces nothing). `not-running`: one of this
+  session's runs (its current one or one of its last 20) that has already
+  ended, or a parked run already cancelled; nothing changed. `no-turn`: the
+  session has no run. `unsupported`: the stores' lock does not reach every
+  process they are shared with (a process-local lock over a shared store), so
+  a cancel could not be serialised with the run's end. `refused`: the id is
+  not one of this session's runs, whether malformed, padded, upper-cased, made
+  up or another session's. Nothing in a thread row or a tool result can make
+  an id this session's, or set the flag: only `cancel()` writes it.
+
+**Who may cancel is your decision.** The session is scoped to a participant,
+so nobody can cancel another participant's run through it, but whether this
+user may stop THIS run is a question only your application can answer.
+Authorize before calling, as for `record_approval()`.
 
 ## Agent plans
 

@@ -231,9 +231,11 @@ class Thread:
         store: SessionStore,
         key: str,
         offer_probe: Callable[[], frozenset[str]] | None = None,
+        before_clear: Callable[[], None] | None = None,
     ) -> None:
         self._store = store
         self._key = key
+        self._before_clear = before_clear
         # What the session's offer holds now (G-387 round 18, G-493): asked
         # by a write that parks a step. Set by the session that hands the
         # thread out, when a runtime serves it.
@@ -445,6 +447,9 @@ class Thread:
         ephemeral half. Losing a thread is not a cache miss and must never be a
         side effect of clearing session state.
         """
+
+        if self._before_clear is not None:
+            self._before_clear()
 
         def empty() -> None:
             stored = self._store.get(self._key) or {}

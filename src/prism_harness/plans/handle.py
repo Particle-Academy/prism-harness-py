@@ -150,8 +150,13 @@ class PlanHandle:
             try:
                 response = self._runtime.send(self._session, _prompt(step), context=context)
             except HarnessError as error:
+                # A turn a person cancelled stops the plan: prepare
+                # settles the step back to todo and blocks the plan with
+                # run_cancelled, so the next advance does not start it again.
                 stopped = (
-                    self._stopped_on_budget()
+                    self._prepare()[0]
+                    if error.code == "run_cancelled"
+                    else self._stopped_on_budget()
                     if error.code in ("run_not_permitted", budget.EXHAUSTED)
                     else None
                 )
@@ -239,6 +244,8 @@ class PlanHandle:
             return AdvanceOutcome("not_active", None), None
         run = self._session.run()
         run_failed = isinstance(run, dict) and run.get("status") == "failed"
+        # A run a person cancelled, in this process or another.
+        run_cancelled = isinstance(run, dict) and run.get("status") == "cancelled"
         now = self._plans.now()
         spent = (
             self._plans.budget_exhaustion(self._session, plan["id"], self._lock_ttl())
@@ -246,7 +253,14 @@ class PlanHandle:
             else None
         )
         following, (kind, value) = machine.prepare(
-            plan, run_failed, self._plans.limits(), now, None, spent is not None
+            plan,
+            run_failed,
+            self._plans.limits(),
+            now,
+            None,
+            spent is not None,
+            run_cancelled,
+            self._held_on_cancelled_run(plan),
         )
         if following != plan:
             self._plans.write(self._session, following, plan["revision"])
@@ -273,6 +287,20 @@ class PlanHandle:
             if step["id"] == value:
                 return AdvanceOutcome("ran", "active", value), step
         raise PlanRefused("plan.conflict")
+
+    def _held_on_cancelled_run(self, plan: dict[str, Any]) -> bool:
+        """Whether the plan's head step is held on approvals that all belong
+        to a run a person cancelled: they read ``cancelled`` and
+        nobody can answer them."""
+        head = machine.head_index(plan) if plan["status"] == "active" else None
+        step = plan["steps"][head] if head is not None else None
+        ids = step.get("approvalIds") if step is not None else None
+        if step is None or step["state"] != "held" or not isinstance(ids, list) or not ids:
+            return False
+        return all(
+            isinstance(approval, str) and self._session.approval_status(approval) == "cancelled"
+            for approval in ids
+        )
 
     def _stopped_on_budget(self) -> AdvanceOutcome | None:
         """A turn refused because the plan's shared budget is spent stops the

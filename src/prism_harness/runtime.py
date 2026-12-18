@@ -6,12 +6,13 @@ import functools
 import json
 import logging
 import math
+import time
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict, TypeVar
 
 from prism_harness.address import validate_agent
 from prism_harness.attachments import admit_attachments
@@ -19,6 +20,11 @@ from prism_harness.errors import HarnessError
 from prism_harness.events import (
     HarnessEvent,
     HarnessEvents,
+    HeldToolsCancelled,
+    PendingToolSettled,
+    RunAwaitingTool,
+    RunCancelled,
+    RunCancelRequested,
     RunFailed,
     RunFinished,
     RunStarted,
@@ -29,7 +35,35 @@ from prism_harness.events import (
     ToolDenied,
 )
 from prism_harness.failures import class_label, failure_of, harness_code
+from prism_harness.fallback import (
+    ANSWERED_BY,
+    MAX_BACKOFF_MS,
+    FallbackBinding,
+    FallbackPlan,
+    FallbackTimer,
+    LimitWindows,
+    assert_priced,
+    default_timer,
+    narrowed,
+    portable_for,
+)
 from prism_harness.modes import AgentMode, ModeRegistry
+from prism_harness.pending_tools import (
+    CANCELLED_TEXT,
+    EXPIRED_TEXT,
+    MARKER,
+    NOT_HERE,
+    RUN_CANCELLED,
+    CompleteOutcome,
+    PendingTool,
+    call_for,
+    calls_of,
+    deadline_of,
+    mint,
+    refusal_of,
+    well_formed,
+)
+from prism_harness.pending_tools import view as pending_view
 from prism_harness.plain import (
     DECISION,
     TOOL_CALL,
@@ -45,16 +79,24 @@ from prism_harness.plans.refusal import PlanRefused
 from prism_harness.plans.service import Plans
 from prism_harness.run_budgets import allowance, fail_closed, steps_used
 from prism_harness.run_starts import StartRefused, gate
-from prism_harness.run_trees import RunTrees, kept_refs, saved_refs
-from prism_harness.session import CHILD_TURN_LIVE, Session, outside_any_start, renew_turn_leases
+from prism_harness.run_trees import RunTrees, kept_refs, saved_refs, tree_cancelled
+from prism_harness.session import (
+    CHILD_TURN_LIVE,
+    CancelOutcome,
+    Session,
+    outside_any_start,
+    renew_turn_leases,
+)
 from prism_harness.structured import schema_name, schema_problems
 from prism_harness.subagents import (
+    CANCELLED,
     MAX_DEPTH,
     ChildBinding,
     RunBudget,
     RunContext,
     binding_route,
 )
+from prism_harness.tasks import TaskCompletionTool
 from prism_harness.thread import Thread, ThreadMessage, _record_in_run, _without_copied_rows
 from prism_harness.thread_rows import (
     ARGUMENTS_AS_SENT,
@@ -199,6 +241,11 @@ class LlmResponse:
     #: a fence that never closed. The harness tells that case apart from a
     #: document with the wrong shape, because the caller's next move differs.
     structured: Any = None
+    #: The rate-limit windows the provider reported with this answer
+    #:, as :class:`~prism_harness.fallback.RateLimit` values or maps
+    #: with ``name``, ``limit``, ``remaining`` and ``resets_at`` (unix
+    #: seconds). Read only by a run with a fallback chain.
+    rate_limits: list[Any] = field(default_factory=list)
 
 
 LlmClient = Callable[[LlmRequest], LlmResponse]
@@ -231,6 +278,10 @@ class AgentResponse:
     #: cancelled. What a model is told about a stop is chosen from this code,
     #: never from ``stopped_because`` (G-387).
     stopped_code: str | None = None
+    #: Set when the run parked on tools that outlast its turn:
+    #: ``tool_call_id``, ``tool_name``, ``deadline_at``, ``handle`` of each
+    #: call it waits on. Never a capability or its hash.
+    awaiting_tool: list[dict[str, Any]] = field(default_factory=list)
     #: True when the run is ``awaiting_approval`` with NO pending approval
     #: listed: its own step is still the paused one, and every approval it
     #: asked for was decided meanwhile (G-387 round 17 decision 8; round 18,
@@ -253,6 +304,9 @@ class StructuredAgentResponse(AgentResponse):
     #: produce one raised.
     structured: Any = None
 
+
+#: What a tool call the cancel check refused records as its result.
+CANCEL_REFUSAL = "Not run: the run was cancelled."
 
 #: How long resolving approvals may hold the session lock: long enough for a tool to run.
 _RESOLUTION_LOCK_SECONDS = 300
@@ -318,6 +372,21 @@ class RuntimeConfig(TypedDict, total=False):
     #: Positive finite USD this NAMED agent may spend per root run tree, against
     #: the tree's own ledger. Read only from ``agents=``; no per-day window.
     spend_ceiling: float | None
+    #: One cap per model step for its retries and fallbacks together
+    #: (shared with liveness): at most ``1 + step_retries`` calls.
+    step_retries: int
+    #: Waited between two attempts of one step, through the injected timer.
+    fallback_backoff_ms: int
+    #: Trusted per-provider/model prices, the reference's shape
+    #: (``{provider: {model: {inputPerMTok, outputPerMTok, ...}}}``). A run
+    #: with a fallback chain refuses to start (``budget_unpriced``) unless
+    #: every binding it may be answered by, the primary included, is priced.
+    pricing: dict[str, Any]
+    #: The base URL the host's client uses for each provider
+    #: (``{provider: url}``). Limit windows are kept per account, provider AND
+    #: base URL, so two endpoints under one provider name never
+    #: share a window. Unlisted: the empty URL.
+    provider_urls: dict[str, str]
 
 
 class AgentRuntime:
@@ -350,6 +419,9 @@ class AgentRuntime:
         allow_legacy_tool_list_widening: bool = False,
         tool_policy: ToolPolicy | None = None,
         plans: Plans | Mapping[str, Any] | None = None,
+        limit_windows: LimitWindows | None = None,
+        fallback_timer: FallbackTimer | None = None,
+        pending_clock: Callable[[], int] | None = None,
     ) -> None:
         if narrow_requested_tools is not None and not isinstance(narrow_requested_tools, bool):
             raise TypeError("narrow_requested_tools must be a boolean")
@@ -384,6 +456,30 @@ class AgentRuntime:
         # The durable half of run tree budgets, for children resumed outside
         # the runner.
         self._trees = RunTrees()
+        # Sequential provider fallback: what this process has read
+        # of each (account, provider)'s limit windows, and the timer every
+        # wait between attempts goes through. Both injectable.
+        self._windows = limit_windows if limit_windows is not None else LimitWindows()
+        self._timer = fallback_timer if fallback_timer is not None else default_timer()
+        # The clock pending tool deadlines are read from, unix
+        # seconds. Injectable so a test moves it deterministically.
+        self._pending_clock = pending_clock
+
+    @property
+    def limit_windows(self) -> LimitWindows:
+        """The limit windows this runtime's fallback reads."""
+        return self._windows
+
+    def step_retries(self, session: Session) -> int:
+        """The retries and fallbacks one model step may take."""
+        value = self._settings(session).get("step_retries", 2)
+        return value if isinstance(value, int) and not isinstance(value, bool) else 2
+
+    def fallback_backoff_ms(self, session: Session) -> int:
+        """Milliseconds waited between two attempts of one step."""
+        value = self._settings(session).get("fallback_backoff_ms", 0)
+        wait = value if isinstance(value, int) and not isinstance(value, bool) else 0
+        return min(MAX_BACKOFF_MS, max(0, wait))
 
     @property
     def plans(self) -> Plans:
@@ -420,8 +516,19 @@ class AgentRuntime:
             None if reason is None else checked_form(reason, DECISION),
             options.get("lock_ttl", _RESOLUTION_LOCK_SECONDS),
             options.get("lock_wait", _RESOLUTION_WAIT_SECONDS),
+            self._pending_now(),
         )
         self._plans.decided(session)
+
+    def cancel(self, session: Session, run_id: str) -> CancelOutcome:
+        """Ask a run of this session to stop, from any process, with
+        ``run.cancel_requested`` (and, for a run parked on a person,
+        ``run.cancelled``) emitted on this runtime's events. See
+        :meth:`Session.cancel` for the contract.
+
+        Who may cancel is the application's decision: authorize before calling.
+        """
+        return session.cancel(run_id, self._events, self)
 
     def lock_ttl(self, session: Session) -> int:
         """How long a held session lock lasts for this session's agent."""
@@ -528,6 +635,7 @@ class AgentRuntime:
             run.agent,
             run.spend_ceiling,
             run.binding,
+            run.fallback,
         )
 
     def _labelled(self, session: Session, run: RunContext) -> RunContext:
@@ -548,6 +656,7 @@ class AgentRuntime:
             session.agent,
             ceiling,
             run.binding,
+            run.fallback,
         )
 
     def _binding(self, session: Session, mode: AgentMode, run: RunContext) -> tuple[str, str]:
@@ -633,6 +742,8 @@ class AgentRuntime:
         tool_names: Sequence[str] | None = None,
         context: RunContext | None = None,
         additional_content: Sequence[object] = (),
+        *,
+        actor: str | None = None,
     ) -> AgentResponse:
         """Run a turn.
 
@@ -644,8 +755,18 @@ class AgentRuntime:
 
         ``additional_content`` is media sent with the prompt. See
         :func:`prism_harness.attachments.admit_attachments` for what is refused.
+
+        ``actor`` is WHO THE TURN RUNS AS, as the host authenticated it (None:
+        nobody). A turn that goes pending on a tool that outlasts it keeps it
+        in its resume record (``actor``; the agent it spends as is
+        ``agent``), never read back: the turn resumed once its tools settle
+        runs as whoever settled the last call. An actor that is not a
+        non-empty plain ``str`` is refused before anything is written.
         """
-        return self._turn(session, prompt, tool_names, context, additional_content)
+        run_actor = None if actor is None else _plain_actor(actor, "run actor")
+        return self._turn(
+            session, prompt, tool_names, context, additional_content, run_actor=run_actor
+        )
 
     def send_structured(
         self,
@@ -692,6 +813,29 @@ class AgentRuntime:
         context: RunContext | None = None,
         additional_content: Sequence[object] = (),
         schema: dict[str, Any] | None = None,
+        resume: Mapping[str, Any] | None = None,
+        run_actor: str | None = None,
+    ) -> AgentResponse:
+        """A turn, run as ``run_actor`` (None: nobody). Every turn sets its
+        own: a send made from inside another turn never runs as that turn's
+        actor."""
+        token = _RUN_ACTOR.set(run_actor)
+        try:
+            return self._turn_as_actor(
+                session, prompt, tool_names, context, additional_content, schema, resume
+            )
+        finally:
+            _RUN_ACTOR.reset(token)
+
+    def _turn_as_actor(
+        self,
+        session: Session,
+        prompt: str,
+        tool_names: Sequence[str] | None = None,
+        context: RunContext | None = None,
+        additional_content: Sequence[object] = (),
+        schema: dict[str, Any] | None = None,
+        resume: Mapping[str, Any] | None = None,
     ) -> AgentResponse:
         # A turn is never a runner start's OWN run, even one entered from
         # inside one (a hook or a host callback sending on a session): every
@@ -712,7 +856,9 @@ class AgentRuntime:
         if isinstance(prompt, str):
             prompt = stored_form(prompt)
         with outside_any_start(), session.run_lease(self.lock_ttl(session), prompt != ""):
-            return self._run_turn(session, prompt, tool_names, context, additional_content, schema)
+            return self._run_turn(
+                session, prompt, tool_names, context, additional_content, schema, resume
+            )
 
     def offers_now(self, session: Session) -> frozenset[str]:
         """The names of the tools ``session``'s offer holds now, as a turn
@@ -738,10 +884,33 @@ class AgentRuntime:
         context: RunContext | None,
         additional_content: Sequence[object],
         schema: dict[str, Any] | None,
+        resume: Mapping[str, Any] | None = None,
     ) -> AgentResponse:
         # Refused before a run exists: a bad attachment is a mistake in the call,
         # and it should not cost a run, events or budget.
         attachments = admit_attachments(prompt, additional_content)
+        # A turn waiting on a tool that outlasts it takes no new message, no
+        # resume and no runner start: refused before any run row.
+        # Calls past their deadline settle as expired first; once none is
+        # pending the held step is recorded and this turn proceeds.
+        entry = self._settings(session)
+        _settle_at_entry(
+            session,
+            self._pending_now(),
+            entry.get("lock_ttl", _RESOLUTION_LOCK_SECONDS),
+            entry.get("lock_wait", _RESOLUTION_WAIT_SECONDS),
+            self._announce_cancelled,
+            self._emit,
+        )
+        # A cancelled run never resumes: refused before it begins,
+        # with no run, no event and no provider call.
+        if session.resumes_cancelled_run(prompt):
+            raise HarnessError.run_cancelled()
+        # The parked run an empty-prompt turn continues, read before this run
+        # begins: a cancel written for it while this turn starts stops this
+        # turn too.
+        resumed = session.run() if prompt == "" else None
+        resumed_from = resumed.get("id") if isinstance(resumed, dict) else None
         kind = self._trees.context_kind(context)
         # A runner start names the child's mode on its context: the session's
         # mode is written only once the start is committed (G-387 start gate).
@@ -838,6 +1007,8 @@ class AgentRuntime:
                 tree=member["tree"],
                 depth=member["depth"],
                 provisional=started is not None,
+                parent_run_id=run.parent_run_id,
+                root_run_id=run.root_run_id,
             )
         except BaseException:
             # Every exception, a BaseException included (G-387 round 10):
@@ -854,6 +1025,19 @@ class AgentRuntime:
             raise
 
         turn_token = None
+        # Every check this run's tree makes reads this run's durable cancel
+        # flag (and the parked run it resumes), for as long as the run
+        # executes here.
+        unwatch = run.ledger.watch_cancel(
+            lambda: (
+                session.cancel_requested_for(run_id)
+                or (
+                    isinstance(resumed_from, str)
+                    and resumed_from != run_id
+                    and session.cancel_requested_for(resumed_from)
+                )
+            )
+        )
         # Set at the task-row write itself: the in-memory fact that the
         # start's task row is in the thread (G-387 round 13). Read before any
         # undo, never a store read.
@@ -867,6 +1051,11 @@ class AgentRuntime:
             # Recorded before any tool can run, so a child started from this
             # turn finds it; dropped when the run finishes.
             self._trees.record(session, run_id, member, run)
+            # A turn continuing a run tree a person cancelled began (it is in
+            # the record), but never starts: it is closed cancelled with its
+            # own run.cancelled and no run.started (hrc-0014).
+            if self._trees.continues_cancelled(session, run_id, member):
+                raise HarnessError.run_cancelled()
             self._emit(
                 RunStarted(
                     run_id=run_id,
@@ -880,6 +1069,9 @@ class AgentRuntime:
                     harness_agent=session.agent,
                 )
             )
+            # Its sequential fallback, every binding priced before the first
+            # call or any decision is acted on.
+            fallback = self._fallback_plan(session, mode, provider, model, run, run_id)
             # The plan context (G-360), computed once per run and never stored:
             # a system prompt contribution, not a message. A turn with a new
             # user message reads the plan as if nothing were pending.
@@ -902,6 +1094,12 @@ class AgentRuntime:
                 offered = self._offer(session, mode, tool_names)[0]
             stored = thread.rows()
             scope = approval_tool_scope(stored)
+            if scope is None and resume is not None:
+                # The turn a settled pending tool resumes offers no tool the
+                # run that went pending was not offered (F1): its
+                # stored offer, after narrowing and authorization, is
+                # intersected with what this turn would offer.
+                scope = ([str(name) for name in resume["offer"]], False)
             # A resume is judged ONLY by what its step recorded when it
             # parked (G-387 round 18, G-493): the record of the calls no
             # source supplied and, on the harness's own row, the tool
@@ -937,6 +1135,14 @@ class AgentRuntime:
                 facts, forged = self._allowance_facts(
                     session, mode, kind, context, prompt, stored, saved_binding
                 )
+                if resume is not None:
+                    # The run that went pending is the SAME run (F1): what it
+                    # had used counts against the same cap, and what its
+                    # agent had spent against the same ceiling.
+                    facts["used"] = max(int(facts["used"]), int(resume["steps_used"]))
+                    spend = resume.get("agent_spend")
+                    if run.agent is not None and spend is not None:
+                        run.ledger.carry_agent_spend(run.agent, *carried_agent_spend(spend))
             claimed = started is not None
             if kind != "runner" and facts["saved_ceiling"] is not None and not forged:
                 # A child's saved ceiling is its DELEGATION's budget: the
@@ -965,6 +1171,7 @@ class AgentRuntime:
             # spent on the context since then count against the child.
             begin_steps = run.ledger.steps if started is None else int(started["base"])
             self._trees.members[run_id]["begin_steps"] = begin_steps
+            self._trees.members[run_id]["context_kind"] = kind
             self._trees.members[run_id]["child_claim"] = claimed
             # A root run opens a tree; any turn on a child session the runner
             # did not start (an answer, a new message, or a host context)
@@ -1012,6 +1219,23 @@ class AgentRuntime:
             # Narrowed ONCE, and recorded beside the membership: the loop's
             # step gate, the paused row, a runner start's gate and a child's
             # tree hold all read this and nothing else.
+            if resume is not None:
+                # Never more than the run that went pending had left (R1).
+                allowed = {
+                    **allowed,
+                    "allowance": min(int(allowed["allowance"]), int(resume["steps_left"])),
+                }
+                if resume["cost_left"] is not None:
+                    # Only ever narrows the configured cap (the min of both).
+                    configured = run.budget.max_cost_usd
+                    capped = float(resume["cost_left"])
+                    run = replace(
+                        run,
+                        budget=replace(
+                            run.budget,
+                            max_cost_usd=capped if configured is None else min(configured, capped),
+                        ),
+                    )
             run = replace(
                 run, budget=replace(run.budget, max_steps=begin_steps + allowed["allowance"])
             )
@@ -1093,7 +1317,9 @@ class AgentRuntime:
 
             called: list[str] = []
 
-            if started is None and (run.ledger.cancelled or _time_spent(run)):
+            if started is None and (
+                run.ledger.cancel_requested() or run.ledger.cancelled or _time_spent(run)
+            ):
                 # A cancelled tree, or a context whose time is spent, acts on
                 # no decision (an approval or a denial) and records no new
                 # prompt: an approved call never runs after its tree was
@@ -1114,6 +1340,7 @@ class AgentRuntime:
                     schema,
                     system_prompt,
                     plan_gates,
+                    fallback=fallback,
                     person_gated=person_gated,
                 )
 
@@ -1158,6 +1385,7 @@ class AgentRuntime:
                     stored if prompt == "" else None,
                     unsupplied_in,
                     _judged_step(stored) if prompt == "" else None,
+                    run,
                 )
 
             ended: list[ToolCallInput] = []
@@ -1198,6 +1426,7 @@ class AgentRuntime:
                 system_prompt,
                 plan_gates,
                 read_rows=len(stored),
+                fallback=fallback,
                 person_gated=person_gated,
             )
         except Exception as error:
@@ -1228,25 +1457,14 @@ class AgentRuntime:
                 # Housekeeping: the start's writes are provisional.
                 self._undo_start(session, member, run_id, started)
             failure = _failure(error)
-            _quietly(lambda: session.fail_run(run_id, failure))
+            ending = _end_failed(session, run_id, run, error, failure)
             _quietly(lambda: self._plans.after_turn(session))
             # The holds released BEFORE RunFailed (G-387 round 12): a
             # listener never observes, or races, a hold about to go, and its
             # own BaseException cannot skip the release.
             _quietly(lambda: self._settle_child(session, run_id))
             _quietly(lambda: self._trees.finished(session, run_id))
-            _quietly(
-                lambda: self._emit(
-                    RunFailed(
-                        run_id=run_id,
-                        session_key=session.key(),
-                        failure=failure,
-                        steps=run.ledger.steps,
-                        at=_now(),
-                        harness_agent=session.agent,
-                    )
-                )
-            )
+            _quietly(lambda: self._announce_end(session, run_id, run, failure, ending))
             raise
         except BaseException as error:
             # Not an Exception (G-387 round 10): host code stopping the
@@ -1263,30 +1481,55 @@ class AgentRuntime:
             if started is not None:
                 self._undo_start(session, member, run_id, started)
             failure = _failure(error)
-            _quietly(lambda: session.fail_run(run_id, failure))
+            ending = _end_failed(session, run_id, run, error, failure)
             # The plan reads the thread the run left, as on every other exit
             # (G-387 round 13).
             _quietly(lambda: self._plans.after_turn(session))
             _quietly(lambda: self._settle_child(session, run_id))
             _quietly(lambda: self._trees.finished(session, run_id))
             # Last: a listener's own BaseException cannot skip the holds.
-            _quietly(
-                lambda: self._emit(
-                    RunFailed(
-                        run_id=run_id,
-                        session_key=session.key(),
-                        failure=failure,
-                        steps=run.ledger.steps,
-                        at=_now(),
-                        harness_agent=session.agent,
-                    )
-                )
-            )
+            _quietly(lambda: self._announce_end(session, run_id, run, failure, ending))
             raise
         finally:
+            unwatch()
             if turn_token is not None:
                 _TURN_RUN.reset(turn_token)
             leave_own()
+
+    def _announce_end(
+        self,
+        session: Session,
+        run_id: str,
+        run: RunContext,
+        failure: str,
+        ending: tuple[str, bool] | None,
+    ) -> None:
+        """The failed run's terminal event: ``run.cancelled`` INSTEAD of
+        ``run.failed`` when it ended cancelled, and nothing when the
+        cancel that settled it already announced its end."""
+        if ending is not None and ending[0] == "cancelled":
+            if ending[1]:
+                self._emit(
+                    RunCancelled(
+                        run_id=run_id,
+                        session_key=session.key(),
+                        parent_run_id=run.parent_run_id,
+                        root_run_id=run.root_run_id,
+                        harness_agent=session.agent,
+                        at=_now(),
+                    )
+                )
+            return
+        self._emit(
+            RunFailed(
+                run_id=run_id,
+                session_key=session.key(),
+                failure=failure,
+                steps=run.ledger.steps,
+                at=_now(),
+                harness_agent=session.agent,
+            )
+        )
 
     def _start_child(
         self,
@@ -1341,13 +1584,20 @@ class AgentRuntime:
             self._plans.ledger_of(spends) if isinstance(spends, str) else None,
             saved_tree,
             saved_plan_ledger,
-            False,
+            # A tree a person cancelled is not kept: starting the child again
+            # is a new delegation, not a run of the cancelled tree.
+            saved_tree is not None and tree_cancelled(session, saved_tree),
         )
         decided = gate(
             {
                 "task": start.get("task", prompt),
                 "too_deep": context.too_deep() or run.too_deep(),
-                "cancelled": any(bool(each.ledger.cancelled) for each in contexts),
+                # A person's durable cancel of any run on these trees reads as
+                # a cancel here too.
+                "cancelled": any(
+                    each.ledger.cancel_requested() or bool(each.ledger.cancelled)
+                    for each in contexts
+                ),
                 "time_spent": any(_time_spent_closed(each) for each in contexts),
                 "steps_left": first["own_left"],
                 "cost": _cost_fact(contexts, run),
@@ -1645,6 +1895,7 @@ class AgentRuntime:
         system_prompt: str | None = None,
         plan_gates: Mapping[str, PlanTool] | None = None,
         read_rows: int | None = None,
+        fallback: FallbackPlan | None = None,
         person_gated: frozenset[str] = frozenset(),
     ) -> AgentResponse:
         """``read_rows``: how many rows the thread held when the run read its
@@ -1659,6 +1910,11 @@ class AgentRuntime:
             # BEFORE the step, never after. Checking afterwards means the step
             # that broke the limit has already been paid for.
             stop_code = run.ledger.exhaustion_code(run.budget)
+
+            # A person cancelled this run or its tree: no next step.
+            # It ends cancelled, never as a spent budget.
+            if stop_code == "cancelled" and run.ledger.cancel_reason == CANCELLED:
+                raise HarnessError.run_cancelled()
 
             if stop_code is not None:
                 exhausted = run.ledger.exhaustion(run.budget) or stop_code
@@ -1683,17 +1939,7 @@ class AgentRuntime:
             # on approval. Another model step here would answer past it and
             # replace the step its caller was just told is waiting, so the
             # run stops instead, before the provider is asked anything.
-            # Waiting counts a DECIDED approval whose call has not run yet
-            # (G-387 round 18, A18): answering past it would void the
-            # person's decision as replaced.
-            if read_rows is not None and _awaiting(rows):
-                newest = requested_step(rows)
-                if (
-                    newest is not None
-                    and newest >= read_rows
-                    and not self._own_step(entries, newest, run_id)
-                ):
-                    raise HarnessError.parked_elsewhere()
+            self._assert_not_parked_elsewhere(thread, read_rows, run_id, rows, entries)
 
             renew_turn_leases(run_id)  # before each model step (A10)
             request = LlmRequest(
@@ -1709,12 +1955,22 @@ class AgentRuntime:
                 object.__setattr__(
                     request, "_max_output_tokens", run.budget.max_output_tokens_per_call
                 )
-            # The client's calls, copied once to plain data: every check, the
-            # run and the write use only the copy (round 18).
-            response = _plain_response(self._client(request))
-
-            run.ledger.record_steps(1)
-            run.ledger.record_cost(response.cost_usd, run.agent)
+            answered_by: FallbackBinding | None = None
+            if fallback is None:
+                # With no plan, history another binding answered still goes
+                # out stripped of its own content.
+                request = replace(request, messages=portable_for(request.messages, provider, model))
+                if run.budget.max_output_tokens_per_call is not None:
+                    object.__setattr__(
+                        request, "_max_output_tokens", run.budget.max_output_tokens_per_call
+                    )
+                response = _plain_response(self._client(request))
+                run.ledger.record_steps(1)
+                run.ledger.record_cost(response.cost_usd, run.agent)
+            else:
+                response, answered_by = self._attempts(
+                    run, run_id, thread, read_rows, request, fallback
+                )
             text = response.text
             finish_reason = response.finish_reason
 
@@ -1788,6 +2044,10 @@ class AgentRuntime:
                 if answering
                 else sealed["additional_content"]
             )
+            if answered_by is not None:
+                # Which binding answered: only a run with a chain
+                # writes it, so no other run's rows change.
+                metadata = {**metadata, ANSWERED_BY: answered_by.to_dict()}
 
             row = assistant_row(response.text, calls, metadata, requests)
             # The calls and items exactly as sealed above, the ones every
@@ -1800,13 +2060,8 @@ class AgentRuntime:
                 # from the allowance recorded when it began and what its
                 # ledger gained since. harness_steps_used is what decides the
                 # resume; harness_steps_left is reported, never read.
-                parked_as = self._trees.member(run_id)
-                allotted = parked_as.get("allowance") if parked_as is not None else None
-                if parked_as is not None and isinstance(allotted, dict):
-                    took = run.ledger.steps - int(parked_as["begin_steps"])
-                    at_park = _allowance(
-                        {**allotted["facts"], "took": took}, bool(allotted["forged"])
-                    )
+                at_park = self._at_park(run, run_id)
+                if at_park is not None:
                     row["harness_steps_used"] = at_park["used_at_park"]
                     row["harness_steps_left"] = at_park["left_at_park"]
                 # What a resume needs to continue this run as the same run.
@@ -1916,7 +2171,12 @@ class AgentRuntime:
             else:
                 allowed = set()
 
-            for call in calls:
+            # The tools that outlast this turn: only a call run
+            # here, inside the model step, may go pending.
+            opened: list[dict[str, Any]] = []
+            opener = functools.partial(self._open_pending, session, run, run_id, opened)
+            indexes: list[int] = []
+            for index, call in enumerate(calls):
                 if call in gated:
                     continue
 
@@ -1934,12 +2194,20 @@ class AgentRuntime:
                     # outcome while it is running.
                     continue
 
+                indexes.append(index)
                 if call.id in unusable:
                     results.append(
                         tool_result_entry(
                             call, f"Not run: the arguments for {call.name} are not a JSON object."
                         )
                     )
+                    continue
+
+                # Checked immediately before each call, so a cancel
+                # that lands while an earlier call of this step runs refuses
+                # the rest. A call already running is never interrupted.
+                if run.ledger.cancel_requested():
+                    results.append(tool_result_entry(call, CANCEL_REFUSAL))
                     continue
 
                 if call in auto_allowed:
@@ -1958,7 +2226,26 @@ class AgentRuntime:
                     self._tool_decision(ToolAutoAllowed, session, run_id, call, declared, "policy")
 
                 called.append(call.name)
-                results.append(self._invoke(offered, call))
+                results.append(self._invoke(offered, call, opener))
+
+            if opened:
+                # The step is HELD, not written: its results wait for the
+                # calls that outlast the turn, and the run parks.
+                return self._hold(
+                    session,
+                    run,
+                    run_id,
+                    step_position,
+                    results,
+                    indexes,
+                    opened,
+                    offered,
+                    requests,
+                    gated,
+                    called,
+                    text,
+                    schema,
+                )
 
             if results:
                 _record_in_run(
@@ -1966,6 +2253,10 @@ class AgentRuntime:
                 )
 
             if requests:
+                # A cancel that landed during this step's calls ends the run
+                # here instead of parking it.
+                if run.ledger.cancel_requested():
+                    raise HarnessError.run_cancelled()
                 # FAILS CLOSED. The gated calls have not run, and the requests are
                 # in the thread, so a different process can resume after a person
                 # answers.
@@ -2008,7 +2299,12 @@ class AgentRuntime:
                     # "parked_elsewhere" whenever another step's approval is
                     # UNRESOLVED, decided or not (G-387 round 18, A17).
                     why = "parked_elsewhere" if _awaiting(now) else "replaced"
-                    session.complete_run(run_id, why, called)
+                    ended_as, _ = session.end_run(
+                        run_id, "completed", {"finish_reason": why, "tool_calls": list(called)}
+                    )
+                    # A cancel that landed meanwhile ends it cancelled.
+                    if ended_as == "cancelled":
+                        raise HarnessError.run_cancelled()
                     ended = AgentResponse(
                         run_id=run_id,
                         text=text,
@@ -2040,6 +2336,147 @@ class AgentRuntime:
                 # A structured turn that parks answers in the structured shape,
                 # with no document yet, as a spent one does.
                 return parked if schema is None else _structured(parked, None)
+
+    def _at_park(self, run: RunContext, run_id: str) -> dict[str, Any] | None:
+        """The run's allowance as it parks: the steps it has used,
+        children included, and what it leaves. None when the run has no
+        recorded allowance."""
+        parked_as = self._trees.member(run_id)
+        allotted = parked_as.get("allowance") if parked_as is not None else None
+        if parked_as is None or not isinstance(allotted, dict):
+            return None
+        took = run.ledger.steps - int(parked_as["begin_steps"])
+        return _allowance({**allotted["facts"], "took": took}, bool(allotted["forged"]))
+
+    def _assert_not_parked_elsewhere(
+        self,
+        thread: Thread,
+        read_rows: int | None,
+        run_id: str,
+        rows: Sequence[Mapping[str, Any]] | None = None,
+        entries: Sequence[ThreadMessage] | None = None,
+    ) -> None:
+        """The nested-park stop before a model call."""
+        if read_rows is None:
+            return
+        if rows is None or entries is None:
+            rows, entries = thread.snapshot()
+        # Waiting counts a DECIDED approval whose call has not run yet
+        # (A18): answering past it would void the
+        # person's decision as replaced.
+        if _awaiting(rows):
+            newest = requested_step(rows)
+            if (
+                newest is not None
+                and newest >= read_rows
+                and not self._own_step(entries, newest, run_id)
+            ):
+                raise HarnessError.parked_elsewhere()
+
+    def _fallback_plan(
+        self,
+        session: Session,
+        mode: AgentMode,
+        provider: str,
+        model: str,
+        run: RunContext,
+        run_id: str,
+    ) -> FallbackPlan | None:
+        """The run's sequential provider fallback, or None when its
+        mode lists none or the run narrowed it to none: such a run is exactly
+        the run it was before fallback existed.
+
+        Every binding, the primary included, is priced HERE, before the first
+        call: an unpriced one refuses the run (``budget_unpriced``) now, never
+        at failover."""
+        if not mode.fallback:
+            return None
+        primary = FallbackBinding(provider, model)
+        chain = narrowed(mode.fallback, run.fallback, primary)
+        if not chain:
+            return None
+        pricing = self._settings(session).get("pricing")
+        for binding in (primary, *chain):
+            assert_priced(pricing, binding.provider, binding.model)
+        return FallbackPlan(
+            primary,
+            chain,
+            mode.provider_options,
+            self.step_retries(session),
+            self.fallback_backoff_ms(session),
+            self._windows,
+            self._timer,
+            self._emit,
+            {
+                "session_key": session.key(),
+                "run_id": run_id,
+                "parent_run_id": run.parent_run_id,
+                "root_run_id": run.root_run_id,
+                "harness_agent": session.agent,
+            },
+            self._settings(session).get("provider_urls"),
+        )
+
+    def _attempts(
+        self,
+        run: RunContext,
+        run_id: str,
+        thread: Thread,
+        read_rows: int | None,
+        request: LlmRequest,
+        fallback: FallbackPlan,
+    ) -> tuple[LlmResponse, FallbackBinding]:
+        """One model step, attempted on the run's binding and then, on an
+        availability failure, on the next binding the host listed.
+
+        SEQUENTIAL. Every attempt is a model step to the ledger: admitted
+        (the run's step, cost, time and cancel gate, the agent's ceiling and
+        the nested-park stop, the first attempt's by the loop), counted, and
+        charged what its client reported, so a fallback never resets a
+        budget. A step falls back only when the failure is an availability
+        failure, the run was not cancelled, and the step's cap
+        (``step_retries``) is not reached. The harness runs no tool during an
+        attempt (the step's calls run after its answer); that no CLIENT can
+        either is the descriptor-only tools work (``request.tools`` carries descriptors only).
+        Otherwise the ORIGINAL failure is raised."""
+        attempted: list[FallbackBinding] = []
+        while True:
+            if attempted:
+                stop = run.ledger.exhaustion_code(run.budget)
+                if stop is not None:
+                    reason = (
+                        "it was cancelled"
+                        if stop == "cancelled"
+                        else run.ledger.exhaustion(run.budget) or stop
+                    )
+                    raise HarnessError.run_not_permitted(f"This run may not proceed: {reason}.")
+                refused = run.agent_stop()
+                if refused is not None:
+                    raise refused
+                self._assert_not_parked_elsewhere(thread, read_rows, run_id)
+            binding = fallback.current
+            attempted.append(binding)
+            sent = fallback.request_for(request, binding)
+            if request.max_output_tokens is not None:
+                object.__setattr__(sent, "_max_output_tokens", request.max_output_tokens)
+            run.ledger.record_steps(1)
+            try:
+                response = _plain_response(self._client(sent))
+            except Exception as failure:
+                if (
+                    fallback.next(
+                        failure,
+                        request.messages,
+                        attempted,
+                        run.ledger.cancelled,
+                    )
+                    is None
+                ):
+                    raise
+                continue
+            run.ledger.record_cost(response.cost_usd, run.agent)
+            fallback.answered(binding, response.rate_limits)
+            return response, binding
 
     @staticmethod
     def _own_step(entries: Sequence[ThreadMessage], index: int, run_id: str) -> bool:
@@ -2176,6 +2613,7 @@ class AgentRuntime:
         history: list[dict[str, Any]] | None = None,
         unsupplied_in: Callable[[list[dict[str, Any]]], Unsupplied] | None = None,
         judged: tuple[int | None, dict[str, Any] | None] | None = None,
+        run: RunContext | None = None,
     ) -> list[HarnessTool]:
         """Act on the decisions recorded for the last turn that stopped for a person.
 
@@ -2345,6 +2783,15 @@ class AgentRuntime:
                     resolved.append(
                         (index, tool_result_entry(cleared, _approval_expired(call.name)))
                     )
+                elif (
+                    decision is not None
+                    and decision["approved"]
+                    and run is not None
+                    and run.ledger.cancel_requested()
+                ):
+                    # A person cancelled the run before this call started
+                    #: never run, and the refusal is its one outcome.
+                    resolved.append((index, tool_result_entry(call, CANCEL_REFUSAL)))
                 elif decision is not None and decision["approved"]:
                     # WRITE-AHEAD (G-387 round 15): the started row first, in
                     # one write with the check that the call is still open. A
@@ -2603,7 +3050,14 @@ class AgentRuntime:
             raise
 
     @staticmethod
-    def _invoke(offered: Sequence[HarnessTool], call: ToolCallInput) -> dict[str, Any]:
+    def _invoke(
+        offered: Sequence[HarnessTool],
+        call: ToolCallInput,
+        opener: Callable[[ToolCallInput, PendingTool], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Run one call. ``opener`` is given only inside a model step: a tool
+        that returns :func:`~prism_harness.pending_tools.pending_tool` anywhere
+        else is refused with a fixed text, and its ``start`` never runs."""
         tool = next((candidate for candidate in offered if candidate.name == call.name), None)
 
         if tool is None:
@@ -2626,6 +3080,8 @@ class AgentRuntime:
             # recover, and losing the whole turn to one bad call is worse.
             return tool_result_entry(call, f"The tool failed: {_text_of(error)}")
 
+        if isinstance(result, PendingTool):
+            return tool_result_entry(call, NOT_HERE) if opener is None else opener(call, result)
         # A result that cannot be recorded is the tool's failure too, written
         # down as exactly the refusal (the value never kept). Escaping here
         # would leave every call resolved before it unrecorded, to run again
@@ -2635,6 +3091,563 @@ class AgentRuntime:
         except _ResultRefused as refused:
             return tool_result_entry(call, refused.text)
         return tool_result_entry(call, text)
+
+    # -- tools that outlast their turn -------------------------------
+
+    def _pending_now(self) -> int:
+        return int(self._pending_clock()) if self._pending_clock is not None else int(time.time())
+
+    def _locks(self, session: Session, wait: float | None = None) -> tuple[float, float]:
+        options = self._settings(session)
+        return (
+            options.get("lock_ttl", _RESOLUTION_LOCK_SECONDS),
+            options.get("lock_wait", _RESOLUTION_WAIT_SECONDS) if wait is None else wait,
+        )
+
+    def _open_pending(
+        self,
+        session: Session,
+        run: RunContext,
+        run_id: str,
+        opened: list[dict[str, Any]],
+        call: ToolCallInput,
+        pending: PendingTool,
+    ) -> dict[str, Any]:
+        """A call of run ``run_id`` returned a pending value: record it
+        DURABLY, then start it with a fresh capability, once. The capability
+        lives only in this frame and ``start``'s argument; the record keeps
+        its hash. Returns the call's marked result (the nonce only)."""
+        refusal = refusal_of(pending)
+        if refusal is not None:
+            return tool_result_entry(call, refusal)
+        # A run cancelled by now (a tool earlier in the step, or this tool's
+        # own handler; by the host, or by a person's durable cancel from any
+        # process) starts no job and keeps no record (round 3, F1).
+        if _stopped(run):
+            return tool_result_entry(call, RUN_CANCELLED)
+        deadline = pending.deadline_seconds
+        assert isinstance(deadline, int)
+        # The capability lives in ONE place, a list cleared on every exit of
+        # this frame (F2): a traceback taken later, frame locals included,
+        # reads an empty list.
+        nonce, secret, hashed = _minted()
+        entry: dict[str, Any] = {
+            "id": nonce,
+            "hash": hashed,
+            "tool_call_id": None,
+            "tool_name": call.name,
+            "deadline_at": self._pending_now() + deadline,
+            "handle": pending.handle,
+            "status": "starting",
+            "output": None,
+        }
+
+        def write(live: Session) -> bool:
+            record = live.pending_tool_record()
+            if record is not None and record.get("run_id") != run_id:
+                if record.get("held"):
+                    return False
+                record = None  # a run that died before holding its step
+            record = record or {"run_id": run_id, "held": [], "calls": []}
+            record["calls"] = [*calls_of(record), dict(entry)]
+            live.put_pending_tool_record(record)
+            return True
+
+        forget = functools.partial(_forget_pending, session, nonce, *self._locks(session))
+        try:
+            # DURABLE BEFORE THE JOB STARTS.
+            if not session.lock(write, *self._locks(session)):
+                return tool_result_entry(call, NOT_HERE)
+            # Again right before the job starts: a cancel between the write
+            # and here starts nothing, and the entry is dropped.
+            if _stopped(run):
+                secret.clear()
+                _quietly(forget)
+                return tool_result_entry(call, RUN_CANCELLED)
+            pending.start(secret[0])
+        except Exception:  # noqa: BLE001 - its text is never read: it may carry the capability
+            # start may have dispatched the job before it raised (round 3,
+            # F4): the interrupted text, never "Not run".
+            secret.clear()
+            _quietly(forget)
+            return tool_result_entry(call, INTERRUPTED_RESULT)
+        except BaseException as stop:  # noqa: BLE001 - re-raised, stripped
+            # Host code stopping the process: it propagates, but stripped of
+            # anything start put in it (its message, its frames, its chain).
+            secret.clear()
+            _quietly(forget)
+            raise _stripped_stop(stop) from None
+        finally:
+            secret.clear()
+        opened.append(entry)
+        return tool_result_entry(call, MARKER + nonce)
+
+    def _hold(
+        self,
+        session: Session,
+        run: RunContext,
+        run_id: str,
+        position: int,
+        results: list[dict[str, Any]],
+        indexes: list[int],
+        opened: list[dict[str, Any]],
+        offered: Sequence[HarnessTool],
+        requests: list[dict[str, Any]],
+        gated: list[ToolCallInput],
+        called: list[str],
+        text: str,
+        schema: dict[str, Any] | None,
+    ) -> AgentResponse:
+        """Park the run on the step's pending calls: the step's
+        results, marked where a call is pending, are HELD in the record
+        rather than written; the claimed tasks are held; the run's status is
+        ``awaiting_tool``; ``run.awaiting_tool`` is emitted, never
+        ``run.finished``."""
+        by_nonce = {entry["id"]: entry for entry in opened}
+        marked = [
+            (str(result["result"])[len(MARKER) :], str(result["tool_call_id"]))
+            for result in results
+            if isinstance(result.get("result"), str)
+            and result["result"].startswith(MARKER)
+            and result["result"][len(MARKER) :] in by_nonce
+        ]
+
+        resume = self._resume_facts(run, run_id)
+
+        def change(live: Session) -> list[dict[str, Any]]:
+            record = live.pending_tool_record()
+            if record is None or record.get("run_id") != run_id:
+                record = {"run_id": run_id, "held": [], "calls": []}
+            calls = calls_of(record)
+            stored = {call.get("id"): call for call in calls}
+            held: list[dict[str, Any]] = []
+            for nonce, call_id in marked:
+                found = stored.get(nonce)
+                if found is None:
+                    # Its entry was dropped meanwhile: written again from what
+                    # this run recorded (the hash only).
+                    found = dict(by_nonce[nonce])
+                    calls.append(found)
+                found["tool_call_id"] = call_id
+                if found.get("status") == "starting":
+                    found["status"] = "pending"
+                held.append(dict(found))
+            record.update(
+                {
+                    "calls": calls,
+                    "held": [answering_step(tool_result_row(results), position)],
+                    "step_position": position,
+                    "call_indexes": list(indexes),
+                    "asks": bool(requests),
+                    "child": run.parent_run_id is not None,
+                    "tool_names": [tool.name for tool in offered],
+                    "resume": resume,
+                }
+            )
+            live.put_pending_tool_record(record)
+            return held
+
+        held = session.lock(change, *self._locks(session))
+        deadlines = [deadline_of(call) for call in held] or [self._pending_now()]
+        call_ids = [str(call.get("tool_call_id")) for call in held]
+        # The session's claimed tasks wait with the turn: never reclaimed or
+        # lease-expired while their tool runs outside it.
+        # Only claims this run can answer for (F11): those held by a worker
+        # its own complete_task tool acts as. Until the latest deadline.
+        workers = {tool.worker for tool in offered if isinstance(tool, TaskCompletionTool)}
+        session.tasks().hold_claimed(
+            run_id, call_ids[0] if call_ids else None, max(deadlines), workers
+        )
+        if not session.await_tool(run_id, called):
+            # A cancel reached the run while its step ran: it never
+            # parks. Its held calls settle as cancelled first (each started,
+            # so each may have run), then the run ends cancelled as any
+            # cancelled run does.
+            events: list[PendingToolSettled] = []
+            try:
+                _collecting_settled(
+                    lambda: session.lock(
+                        functools.partial(_cancel_held_of, run_id=run_id),
+                        *self._locks(session),
+                    ),
+                    events,
+                )
+            finally:
+                for event in events:
+                    self._emit(event)
+            raise HarnessError.run_cancelled()
+        self._plans.after_turn(session)
+        self._settle_child(session, run_id)
+        self._trees.finished(session, run_id)
+        self._emit(
+            RunAwaitingTool(
+                session_key=session.key(),
+                run_id=run_id,
+                parent_run_id=run.parent_run_id,
+                root_run_id=run.root_run_id,
+                tool_call_ids=tuple(call_ids),
+                deadline_at=min(deadlines),
+                at=_now(),
+                harness_agent=session.agent,
+            )
+        )
+        still = set(pending_approval_ids(session.thread().rows()))
+        parked = AgentResponse(
+            run_id=run_id,
+            text=text,
+            steps=run.ledger.steps,
+            tool_calls=called,
+            finish_reason="awaiting_tool",
+            pending_approvals=[
+                PendingApproval(
+                    id=request["approval_id"],
+                    tool=call.name,
+                    arguments=dict(call.arguments),
+                    tool_call_id=call.id,
+                )
+                for call, request in zip(gated, requests, strict=True)
+                if request["approval_id"] in still
+            ],
+            awaiting_tool=[
+                {key: view[key] for key in ("tool_call_id", "tool_name", "deadline_at", "handle")}
+                for view in pending_view({"calls": held})
+            ],
+        )
+        return parked if schema is None else _structured(parked, None)
+
+    def _resume_facts(self, run: RunContext, run_id: str) -> dict[str, Any] | None:
+        """What an automatic resume needs to continue this run as the SAME
+        run (R1): the named agent it spends as (``agent``), the steps and
+        cost it has left (the offer is the record's ``tool_names``), and,
+        for this port's allowance, the steps it used and its agent's spend.
+        ``actor`` is who the turn ran as, kept for the host to read and never
+        read back: a resumed turn runs as whoever settled its last call. None when the run's context is
+        not the runtime's own (a host context, a child, a fallback
+        narrowing) or it has no recorded allowance: such a turn is settled
+        and the resume left to the host."""
+        member = self._trees.member(run_id)
+        at_park = self._at_park(run, run_id)
+        if (
+            member is None
+            or member.get("context_kind") != "none"
+            or run.parent_run_id is not None
+            or run.fallback is not None
+            or at_park is None
+        ):
+            return None
+        cost = run.ledger.remaining_cost(run.budget)
+        return {
+            "agent": run.agent,
+            "actor": _RUN_ACTOR.get(),
+            "steps_left": max(0, int(at_park["left_at_park"])),
+            "cost_left": cost,
+            "steps_used": int(at_park["used_at_park"]),
+            "agent_spend": (
+                {
+                    "cost_usd": run.ledger.agent_cost_usd(run.agent),
+                    "unmetered_runs": run.ledger.agent_unmetered_runs(run.agent),
+                }
+                if run.agent is not None
+                else None
+            ),
+        }
+
+    def complete_tool(
+        self, session: Session, capability: str, output: object, *, actor: str = "host"
+    ) -> CompleteOutcome:
+        """Complete a tool that outlasted its turn, with the capability its
+        ``start`` was handed and the job's output (a string, or anything
+        JSON-encodable).
+
+        ``unknown`` for a malformed, forged, guessed or another session's
+        capability (nothing is written); ``already_done`` for a call settled
+        before; ``expired`` when its deadline had passed (its result is then
+        the deadline error); ``ok`` otherwise. Once every pending call of the
+        step is settled the step is recorded, the held tasks return to their
+        worker, and the turn resumes as an empty-prompt send (unless the step
+        also asks a person, or the run is a subagent child's). A resume that
+        fails is reported by class and swallowed: the result stays recorded.
+
+        Who may complete is the application's decision: the capability is the
+        only proof this package asks for.
+
+        WHO COMPLETED THE CALL is ``actor``, and only that: the host
+        authenticates whoever calls this and names them here (``host``, the
+        default, names nobody). It is stamped on the call and announced as
+        ``run.pending_tool_settled``'s ``completed_by``; a completion after
+        the deadline completed nothing and is the host's, as is a call a
+        cancel settled. Never a value the output, the job or the stored
+        record asserts. An actor that is not a non-empty plain ``str`` is
+        refused before anything is read or written."""
+        by = _completing_actor(actor)
+        # Who the resumed turn runs as: the completer, unless the call this
+        # completion settled last expired (then nobody).
+        resumer: list[str | None] = [None if by == _HOST_ACTOR else by]
+        if not well_formed(capability):
+            return CompleteOutcome.UNKNOWN
+        if isinstance(output, PendingTool):
+            raise TypeError("A pending tool's output cannot itself be pending.")
+        text = output if isinstance(output, str) else json.dumps(output)
+        now = self._pending_now()
+
+        closed: list[str] = []
+
+        def change(live: Session) -> tuple[CompleteOutcome, dict[str, Any] | None]:
+            record = live.pending_tool_record()
+            index = call_for(record, capability) if record is not None else None
+            if record is None or index is None:
+                return CompleteOutcome.UNKNOWN, None
+            # A cancel reached its run (its own, or its run tree's): every
+            # call settles as cancelled, never as this output.
+            settled_cancelled = _settle_if_cancelled(live, record, closed)
+            if settled_cancelled is not None:
+                return (
+                    CompleteOutcome.ALREADY_DONE
+                    if call_for(settled_cancelled, capability) is not None
+                    else CompleteOutcome.UNKNOWN
+                ), None
+            calls = calls_of(record)
+            call = calls[index]
+            status = call.get("status")
+            if status in ("done", "expired", "cancelled"):
+                return CompleteOutcome.ALREADY_DONE, None
+            if status != "pending":
+                return CompleteOutcome.UNKNOWN, None
+            if deadline_of(call) <= now:
+                call["status"], call["output"] = "expired", EXPIRED_TEXT
+                # It completed nothing: the host's.
+                call["completed_by"] = _HOST_ACTOR
+                outcome = CompleteOutcome.EXPIRED
+                resumer[0] = None
+            else:
+                call["status"], call["output"] = "done", text
+                call["completed_by"] = by
+                outcome = CompleteOutcome.OK
+            # Any other call found past its deadline here is the host's, and
+            # a turn it settled last resumes as nobody.
+            if _expire_overdue(record, now) > 0:
+                resumer[0] = None
+            return outcome, _settle_or_keep(live, record)
+
+        events: list[PendingToolSettled] = []
+        try:
+            outcome, settled = _collecting_settled(
+                lambda: session.lock(change, *self._locks(session, self._completion_wait(session))),
+                events,
+            )
+        finally:
+            self._announce_settled(session, events, closed)
+        if settled is not None:
+            self._resume(session, settled, resumer[0])
+        return outcome
+
+    def expire_pending_tools(self, session: Session, *, actor: str = "host") -> int:
+        """Settle every pending call whose deadline has passed with the
+        deadline error, and resume the turn once none is left. How many it
+        settled. The calls it settles are attributed as :meth:`complete_tool`'s
+        are: to ``actor`` (the host by default); an actor that is not a
+        non-empty plain ``str`` is refused before anything is written."""
+        by = _completing_actor(actor)
+        now = self._pending_now()
+        closed: list[str] = []
+
+        def change(live: Session) -> tuple[int, dict[str, Any] | None]:
+            record = live.pending_tool_record()
+            if record is None:
+                return 0, None
+            # A cancel reached its run: nothing expires as such, every call
+            # settles as cancelled.
+            if _settle_if_cancelled(live, record, closed) is not None or not record.get("held"):
+                return 0, None
+            count = _expire_overdue(record, now, by)
+            return count, _settle_or_keep(live, record)
+
+        events: list[PendingToolSettled] = []
+        try:
+            count, settled = _collecting_settled(
+                lambda: session.lock(change, *self._locks(session, self._completion_wait(session))),
+                events,
+            )
+        finally:
+            self._announce_settled(session, events, closed)
+        if settled is not None:
+            self._resume(session, settled, None if by == _HOST_ACTOR else by)
+        return count
+
+    def settle_cancelled_tools(self, session: Session, run_id: str) -> None:
+        """Settle the held tools of a run WAITING on them (``awaiting_tool``)
+        that a cancel reached, under the session lock:
+        every pending call settles "Tool call was interrupted, it may have
+        run", the held step is recorded, held tasks return to their worker,
+        and the run ends ``cancelled``, announced with ``run.cancelled`` by
+        whichever caller's write ended it, unless its own cancel already
+        announced it. It never resumes; only the hashes
+        stay, so a late completion reads ``already_done``. A run that is not
+        waiting, or not cancelled, is left alone. While another request holds
+        the session lock it raises ``session_locked`` having written nothing.
+
+        Internal: called by :meth:`Session.cancel`."""
+        closed: list[str] = []
+
+        def change(live: Session) -> None:
+            if live.run_status(run_id) != "awaiting_tool" or not live.cancel_requested_for(run_id):
+                return
+            record = live.pending_tool_record()
+            if record is not None and record.get("run_id") == run_id:
+                _settle_if_cancelled(live, record, closed)
+            elif live.close_cancelled_awaiting(run_id) is True:
+                closed.append(run_id)
+
+        events: list[PendingToolSettled] = []
+        try:
+            _collecting_settled(
+                lambda: session.lock(change, *self._locks(session, self._completion_wait(session))),
+                events,
+            )
+        finally:
+            self._announce_settled(session, events, closed)
+
+    def cancel_held_tools(self, session: Session, run_id: str) -> bool:
+        """Cancel the held tools of run ``run_id``, which had already ENDED
+                (``failed`` or ``completed``, as stored) while its step was held
+        . Decided and done under the session lock,
+                re-reading the state inside it: a completion or a new turn that
+                landed first wins, and this returns False with nothing written and
+                no event. Its HELD TOOLS are cancelled, not the run, which keeps its
+                status: the calls are settled and, only once that returned, the
+                ``held_cancelled`` mark is written to the session's own held-cancel
+                key (bounded to the last 20 runs), all in the lock; then
+                ``run.cancel_requested`` (``ended_holding``) and
+                ``run.held_tools_cancelled``. Never ``run.cancelled``. A settle that
+                raises leaves no mark and emits nothing. While another request holds
+                the session lock it raises ``session_locked`` having written nothing.
+
+                Internal: called by :meth:`Session.cancel`."""
+        identity: dict[str, str | None] = {}
+
+        def change(live: Session) -> list[str] | None:
+            first = live.pending_tool_record()
+            if first is None or first.get("run_id") != run_id or not first.get("held"):
+                return None
+            # Re-read INSIDE: whatever landed since the first read (a
+            # completion, a new turn) is what this decides on.
+            live._cached_state = None
+            record = live.pending_tool_record()
+            if record != first or record is None:
+                return None
+            # The status AS STORED, never the cancel reading of run().
+            if live.run_status(run_id) not in ("failed", "completed"):
+                return None
+            if live.cancel_requested_for(run_id):
+                return None
+            parent_id, root_id = live._stored_run_tags(run_id)
+            identity.update(parent=parent_id, root=root_id)
+            still = _cancel_calls(live, record)
+            # Only once the settle has returned: a settle that raised
+            # leaves no mark, and no event is emitted.
+            live.mark_held_cancelled(run_id)
+            return still
+
+        events: list[PendingToolSettled] = []
+        still = _collecting_settled(
+            lambda: session.lock(change, *self._locks(session, self._completion_wait(session))),
+            events,
+        )
+        if still is None:
+            return False
+        parent_id, root_id = identity.get("parent"), identity.get("root")
+        # Never run.cancelled: this run's end was already announced.
+        self._emit(
+            RunCancelRequested(
+                run_id=run_id,
+                session_key=session.key(),
+                parent_run_id=parent_id,
+                root_run_id=root_id,
+                harness_agent=session.agent,
+                state="ended_holding",
+                at=_now(),
+            )
+        )
+        try:
+            # The settled calls, between the request and the close.
+            for event in events:
+                self._emit(event)
+        finally:
+            self._emit(
+                HeldToolsCancelled(
+                    session_key=session.key(),
+                    run_id=run_id,
+                    parent_run_id=parent_id,
+                    root_run_id=root_id,
+                    harness_agent=session.agent,
+                    tool_call_ids=tuple(still),
+                    at=_now(),
+                )
+            )
+        return True
+
+    def _announce_settled(
+        self, session: Session, settled: Sequence[PendingToolSettled], closed: Sequence[str]
+    ) -> None:
+        """The settled calls first, then ``run.cancelled`` for each waiting
+        run this caller's write ended, whatever a settled listener does."""
+        try:
+            for event in settled:
+                self._emit(event)
+        finally:
+            self._announce_cancelled(session, closed)
+
+    def _announce_cancelled(self, session: Session, closed: Sequence[str]) -> None:
+        """``run.cancelled`` for each waiting run whose end this caller's
+        write moved to ``cancelled`` (:meth:`Session.close_cancelled_awaiting`):
+        exactly one caller ever does, for each run."""
+        for run_id in closed:
+            parent_id, root_id = session._stored_run_tags(run_id)
+            self._emit(
+                RunCancelled(
+                    run_id=run_id,
+                    session_key=session.key(),
+                    parent_run_id=parent_id,
+                    root_run_id=root_id,
+                    harness_agent=session.agent,
+                    at=_now(),
+                )
+            )
+
+    def pending_tools(self, session: Session) -> list[dict[str, Any]]:
+        """The calls this session's turn is waiting on. Never a capability
+        and never its hash."""
+        return session.pending_tools()
+
+    def _completion_wait(self, session: Session) -> float:
+        value = self._settings(session).get("lock_wait", 0)
+        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+    def _resume(
+        self, session: Session, settled: Mapping[str, Any], actor: str | None = None
+    ) -> None:
+        """The turn continues as exactly an empty-prompt send, run as
+        ``actor`` (whoever settled the last call; None: nobody), unless the
+        held step asks a person, the run is a subagent child's (its parent
+        decides), or the session's run is no longer that run awaiting tools."""
+        facts = _resume_facts_of(settled.get("resume"), settled.get("tool_names"), session.agent)
+        if settled.get("asks") or settled.get("child") or facts is None:
+            return
+        # The status AS STORED, never the cancel reading of run(); and a run
+        # a cancel reached never resumes.
+        run_id = settled.get("run_id")
+        if (
+            not isinstance(run_id, str)
+            or session.run_status(run_id) != "awaiting_tool"
+            or session.cancel_requested_for(run_id)
+        ):
+            return
+        try:
+            self._turn(session, "", resume=facts, run_actor=actor)
+        except Exception as failure:  # noqa: BLE001 - reported; the result stays recorded
+            logging.getLogger(__name__).warning(
+                "A turn resumed after its pending tools settled failed: %s.", class_label(failure)
+            )
 
     @staticmethod
     def _assert_document(schema: dict[str, Any], response: LlmResponse) -> None:
@@ -2663,7 +3676,14 @@ class AgentRuntime:
         stopped_because: str | None,
         stopped_code: str | None = None,
     ) -> AgentResponse:
-        session.complete_run(run_id, finish_reason, called)
+        ended_as, _ = session.end_run(
+            run_id, "completed", {"finish_reason": finish_reason, "tool_calls": list(called)}
+        )
+        # A cancel that landed during the last step still ends the run
+        # cancelled; its answer is kept in the thread. Raised, so the
+        # turn's failure path announces run.cancelled, once.
+        if ended_as == "cancelled":
+            raise HarnessError.run_cancelled()
         # G-360: when the run is over, the plan reads the thread it left.
         self._plans.after_turn(session)
         # A root run that holds part of a run tree's budget settles it, and
@@ -2728,6 +3748,382 @@ _Unresolved = tuple[
     bool,
     list[int],
 ]
+
+
+def _resume_facts_of(value: object, tool_names: object, actor: str | None) -> dict[str, Any] | None:
+    """The stored resume facts (R1), read strictly: ``agent`` (this
+    session's named agent, or None), ``steps_left`` (at least one),
+    ``cost_left`` (None or more than zero), the record's ``tool_names`` as
+    the offer, and this port's optional ``steps_used`` / ``agent_spend``.
+    Anything else, or nothing left: no automatic resume. ``actor`` (who the
+    held turn ran as) may be there and is never read: the resumed turn runs
+    as whoever settled its last call."""
+    known = {"agent", "actor", "steps_left", "cost_left", "steps_used", "agent_spend"}
+    if (
+        not isinstance(value, Mapping)
+        or not {"agent", "steps_left", "cost_left"} <= set(value)
+        or not set(value) <= known
+    ):
+        return None
+    left, cost, who = value["steps_left"], value["cost_left"], value["agent"]
+    used, spend = value.get("steps_used", 0), value.get("agent_spend")
+    if (
+        not isinstance(tool_names, list)
+        or not all(isinstance(name, str) for name in tool_names)
+        or isinstance(left, bool)
+        or not isinstance(left, int)
+        or left < 1
+        or (
+            cost is not None
+            and (
+                isinstance(cost, bool)
+                or not isinstance(cost, (int, float))
+                or not math.isfinite(cost)
+                or cost <= 0
+            )
+        )
+        or (who is not None and not isinstance(who, str))
+        or who != actor
+        or isinstance(used, bool)
+        or not isinstance(used, int)
+        or used < 0
+        or (spend is not None and not isinstance(spend, Mapping))
+    ):
+        return None
+    return {
+        "offer": list(tool_names),
+        "steps_left": left,
+        "cost_left": None if cost is None else float(cost),
+        "steps_used": used,
+        "agent_spend": spend,
+    }
+
+
+def _minted() -> tuple[str, list[str], str]:
+    """A fresh call nonce, the capability in a clearable list, and its hash."""
+    nonce, capability, hashed = mint()
+    return nonce, [capability], hashed
+
+
+def _stripped_stop(stop: BaseException) -> BaseException:
+    """``stop``'s class, with nothing ``start`` could have put in it: no
+    message, no traceback, no cause or context (F2). A ``SystemExit`` keeps a
+    numeric exit code, so the process exits as the host asked."""
+    bare: BaseException
+    if isinstance(stop, SystemExit) and (stop.code is None or isinstance(stop.code, int)):
+        bare = SystemExit(stop.code)
+    else:
+        try:
+            bare = type(stop)()
+        except Exception:  # noqa: BLE001 - a class that needs arguments
+            bare = stop
+            bare.args = ()
+    bare.__traceback__ = None
+    bare.__cause__ = None
+    bare.__context__ = None
+    bare.__suppress_context__ = True
+    return bare
+
+
+_R = TypeVar("_R")
+
+#: Who the turn running in this context runs as (None: nobody). Set by every
+#: turn for itself; kept in a held step's resume record, never read back.
+_RUN_ACTOR: ContextVar[str | None] = ContextVar("_RUN_ACTOR", default=None)
+
+#: The ``run.pending_tool_settled`` events of the held steps recorded in
+#: this context, collected under the session lock and announced by the entry
+#: point once it has made every durable decision, in the reference's order.
+_SETTLED: ContextVar[list[PendingToolSettled] | None] = ContextVar("_SETTLED", default=None)
+
+#: Who completed a call when the completing call names no actor.
+_HOST_ACTOR = "host"
+
+
+def _collecting_settled(work: Callable[[], _R], settled: list[PendingToolSettled]) -> _R:
+    """Run ``work`` with ``settled`` collecting the held calls it settles."""
+    token = _SETTLED.set(settled)
+    try:
+        return work()
+    finally:
+        _SETTLED.reset(token)
+
+
+def _settled_events(live: Session, record: Mapping[str, Any]) -> list[PendingToolSettled]:
+    """One ``run.pending_tool_settled`` per call of ``record`` that settled
+    (``done``, ``expired`` or ``cancelled``), tagged with the run as stored."""
+    run_id = str(record.get("run_id"))
+    parent_id, root_id = live._stored_run_tags(run_id)
+    at = _now()
+    out: list[PendingToolSettled] = []
+    for call in calls_of(dict(record)):
+        status = call.get("status")
+        if status not in ("done", "expired", "cancelled"):
+            continue
+        call_id, name, by = (
+            call.get("tool_call_id"),
+            call.get("tool_name"),
+            call.get("completed_by"),
+        )
+        out.append(
+            PendingToolSettled(
+                session_key=live.key(),
+                run_id=run_id,
+                parent_run_id=parent_id,
+                root_run_id=root_id,
+                harness_agent=live.agent,
+                tool_call_id=call_id if isinstance(call_id, str) else None,
+                tool_name=name if isinstance(name, str) else "",
+                status=str(status),
+                # The stamp written when the call settled; the host's for
+                # anything else.
+                completed_by=str.__str__(by) if type(by) is str and by else _HOST_ACTOR,
+                at=at,
+            )
+        )
+    return out
+
+
+def _expire_overdue(record: dict[str, Any], now: int, expirer: str = _HOST_ACTOR) -> int:
+    """Settle every pending call of ``record`` past its deadline as expired,
+    attributed to ``expirer``: the actor an explicit expiry names, the host
+    for expiry anything else finds."""
+    count = 0
+    for call in calls_of(record):
+        if call.get("status") == "pending" and deadline_of(call) <= now:
+            call["status"], call["output"] = "expired", EXPIRED_TEXT
+            call["completed_by"] = expirer
+            count += 1
+    return count
+
+
+def _completing_actor(actor: object) -> str:
+    """The actor a completing call names (:func:`_plain_actor`)."""
+    return _plain_actor(actor, "completion actor")
+
+
+def _plain_actor(actor: object, kind: str) -> str:
+    """An actor the host names, as a plain ``str`` copy: a non-empty exact
+    ``str``. A ``str`` subclass (its reads may differ from what would be
+    stored) is refused ``inconsistent_host_value``; anything else is refused
+    as an invalid argument. Names no value."""
+    if type(actor) is not str:
+        if isinstance(actor, str):
+            raise HarnessError.inconsistent_host_value(kind)
+        raise TypeError(f"A {kind} must be a non-empty string.")
+    if actor == "":
+        raise ValueError(f"A {kind} must be a non-empty string.")
+    return str.__str__(actor)
+
+
+def _settle_or_keep(live: Session, record: dict[str, Any]) -> dict[str, Any] | None:
+    """Under the session lock: record the held step when no call is pending
+    any more (returning the record), else save the record (None)."""
+    if not record.get("held") or any(
+        call.get("status") in ("pending", "starting") for call in calls_of(record)
+    ):
+        live.put_pending_tool_record(record)
+        return None
+    _record_held(live, record)
+    return record
+
+
+def _record_held(live: Session, record: Mapping[str, Any]) -> None:
+    """Write the held step's results, each marked one replaced by its call's
+    output, attributed to the run that went pending; return its tasks to
+    their worker; remove the record. A result whose call has an outcome
+    already (a row a host wrote meanwhile) is not written again."""
+    outputs = {
+        call.get("id"): call.get("output")
+        for call in calls_of(record)
+        if isinstance(call.get("id"), str)
+    }
+    run_id = str(record.get("run_id"))
+    position = record.get("step_position")
+    indexes = record.get("call_indexes")
+    rows = record.get("held")
+    held = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+    entries: list[dict[str, Any]] = []
+    for result in held.get("tool_results", []) if isinstance(held, dict) else []:
+        if not isinstance(result, dict):
+            continue
+        value = result.get("result")
+        if isinstance(value, str) and value.startswith(MARKER):
+            output = outputs.get(value[len(MARKER) :])
+            result = {**result, "result": output if isinstance(output, str) else EXPIRED_TEXT}
+        entries.append(result)
+    by_index = (
+        list(zip(indexes, entries, strict=False))
+        if isinstance(indexes, list) and len(indexes) == len(entries)
+        else list(enumerate(entries))
+    )
+
+    def rows_for(stored: list[dict[str, Any]], positions: list[int]) -> list[dict[str, Any]] | None:
+        if not isinstance(position, int):
+            return None
+        at = _at_position(stored, positions, position)
+        if at is None:
+            return None
+        done = set(call_results(step_calls(stored[at]), owned_rows(stored, at)))
+        keep = [entry for index, entry in by_index if index not in done]
+        return [answering_step(tool_result_row(keep), position)] if keep else None
+
+    _record_in_run(live.thread(), [], run_id, rows_for)
+    live.tasks().release_held(run_id)
+    live.put_pending_tool_record(None)
+    # Its calls are announced settled by the entry point, once it has made
+    # every durable decision (the run's end included).
+    collector = _SETTLED.get()
+    if collector is not None:
+        collector.extend(_settled_events(live, record))
+
+
+def _forget_pending(session: Session, nonce: str, ttl: float, wait: float) -> None:
+    """Drop the entry of a call whose start raised."""
+
+    def change(live: Session) -> None:
+        record = live.pending_tool_record()
+        if record is None:
+            return
+        record["calls"] = [call for call in calls_of(record) if call.get("id") != nonce]
+        live.put_pending_tool_record(
+            None if not record["calls"] and not record.get("held") else record
+        )
+
+    session.lock(change, ttl, wait)
+
+
+def _settle_at_entry(
+    session: Session,
+    now: int,
+    ttl: float,
+    wait: float,
+    announce: Callable[[Session, Sequence[str]], None] | None = None,
+    emit: Callable[[HarnessEvent], None] | None = None,
+) -> None:
+    """Before a new message, a resume or a decision, under the
+    session lock: a run a cancel reached has its calls settled as cancelled
+    and, if it was waiting, its end written (``announce`` is handed the run
+    whose end this wrote); a record whose run never held its step is dropped;
+    calls past their deadline expire; any still pending refuses the request
+    (``awaiting_tool``); once none is, the held step is recorded WITHOUT a
+    resume, and the request proceeds."""
+    if session.pending_tool_record() is None:
+        return
+    closed: list[str] = []
+
+    def change(live: Session) -> None:
+        record = live.pending_tool_record()
+        if record is None:
+            return
+        if _settle_if_cancelled(live, record, closed) is not None:
+            # Settled as cancelled: the request proceeds, and the record of
+            # hashes goes with it.
+            live.put_pending_tool_record(None)
+            return
+        if not record.get("held"):
+            live.put_pending_tool_record(None)
+            return
+        _expire_overdue(record, now)
+        if any(call.get("status") == "pending" for call in calls_of(record)):
+            live.put_pending_tool_record(record)
+            raise HarnessError.awaiting_tool()
+        _record_held(live, record)
+
+    settled: list[PendingToolSettled] = []
+    try:
+        _collecting_settled(lambda: session.lock(change, ttl, wait), settled)
+    finally:
+        source = session._offer_source
+        runtime = source if isinstance(source, AgentRuntime) else None
+        try:
+            if emit is None and runtime is not None:
+                emit = runtime._emit
+            if emit is not None:
+                for event in settled:
+                    emit(event)
+        finally:
+            if closed:
+                if announce is None and runtime is not None:
+                    announce = runtime._announce_cancelled
+                if announce is not None:
+                    announce(session, closed)
+
+
+def _cancel_calls(live: Session, record: Mapping[str, Any]) -> list[str]:
+    """Under the session lock: settle every call of ``record`` still pending
+    (or starting) as cancelled, "Tool call was interrupted, it may have run"
+    (each started, so each may have run), record the held step, return its
+    tasks to their worker, and keep only the hashes, so a late completion
+    reads ``already_done``. The provider ids of the calls it cancelled."""
+    calls = [dict(call) for call in calls_of(dict(record))]
+    still: list[str] = []
+    for call in calls:
+        if call.get("status") in ("pending", "starting"):
+            call["status"], call["output"] = "cancelled", CANCELLED_TEXT
+            call["completed_by"] = _HOST_ACTOR
+            if isinstance(call.get("tool_call_id"), str):
+                still.append(call["tool_call_id"])
+    _record_held(live, {**record, "calls": calls})
+    live.put_pending_tool_record(
+        {
+            "run_id": record.get("run_id"),
+            "held": [],
+            "cancelled": True,
+            "calls": [
+                {"id": call.get("id"), "hash": call.get("hash"), "status": "cancelled"}
+                for call in calls
+            ],
+        }
+    )
+    return still
+
+
+def _settle_if_cancelled(
+    live: Session, record: dict[str, Any], closed: list[str]
+) -> dict[str, Any] | None:
+    """Under the session lock: when a cancel reached the run ``record``
+    holds a step for (its own flag, or its run tree's), or settled its calls
+    already, nothing of it settles as a success. Its calls settle as
+    cancelled and, if it waits on them, its end is written ``cancelled``
+    (``closed`` gets its id when this caller's write ended it). Returns the
+    record as kept, or None when no cancel reached the run."""
+    run_id = record.get("run_id")
+    if not isinstance(run_id, str):
+        return None
+    settled = record.get("cancelled") is True and not record.get("held")
+    if not settled and not live.cancel_requested_for(run_id):
+        return None
+    holding = bool(record.get("held"))
+
+    def settle() -> None:
+        if holding:
+            _cancel_calls(live, record)
+
+    # A waiting run: its calls are settled and its end written in one
+    # cancel-lock section (refused whole, or done whole).
+    ended = live.close_cancelled_awaiting(run_id, settle)
+    if ended:
+        closed.append(run_id)
+    elif ended is None:
+        # Not a waiting run (it ended while holding, or still runs): its
+        # calls settle as cancelled, and no end is written here.
+        settle()
+    return live.pending_tool_record() or record
+
+
+def _cancel_held_of(live: Session, run_id: str) -> None:
+    """Settle the held calls of run ``run_id`` as cancelled (a cancel that
+    reached it while its step ran)."""
+    record = live.pending_tool_record()
+    if record is not None and record.get("run_id") == run_id and record.get("held"):
+        _cancel_calls(live, record)
+
+
+def _stopped(run: RunContext) -> bool:
+    """Whether the run may not start anything more: a host's own stop, or a
+    person's durable cancel, read now from every process."""
+    return run.ledger.cancel_requested() or run.ledger.cancelled
 
 
 def _dicts_of(value: object) -> list[dict[str, Any]]:
@@ -2965,6 +4361,28 @@ def _quietly(step: Callable[[], object]) -> None:
         )
 
 
+def _end_failed(
+    session: Session, run_id: str, run: RunContext, error: BaseException, failure: str
+) -> tuple[str, bool] | None:
+    """End a run that raised: ``cancelled`` when a cancel stopped it
+    (or its flag was set before it ended), ``failed`` otherwise. The status
+    written and whether this process announces ``run.cancelled``; None when
+    the write itself failed.
+
+    The error's code alone never ends a run cancelled: host code can raise a
+    ``run_cancelled`` error of its own. Only a cancel this run's tree read
+    (its ledger) or its durable flag does."""
+    try:
+        if harness_code(error) == "run_cancelled" and run.ledger.cancel_requested():
+            return "cancelled", session.cancel_run(run_id)
+        return session.end_run(run_id, "failed", {"failure": failure})
+    except Exception as problem:  # noqa: BLE001 - the run's failure is what propagates
+        logging.getLogger(__name__).warning(
+            "A failed run's cleanup step failed: %s.", class_label(problem)
+        )
+        return None
+
+
 def _nothing() -> None:
     """The leave of a turn that is not a runner start: it entered no view."""
 
@@ -3060,6 +4478,7 @@ def _structured(response: AgentResponse, document: Any) -> StructuredAgentRespon
         pending_approvals=response.pending_approvals,
         stopped_because=response.stopped_because,
         stopped_code=response.stopped_code,
+        awaiting_tool=response.awaiting_tool,
         decided_awaiting_resume=response.decided_awaiting_resume,
         structured=document,
     )
@@ -3127,6 +4546,7 @@ def _record_decision(
     reason: str | None,
     ttl_seconds: float,
     wait_seconds: float,
+    now: int | None = None,
 ) -> None:
     """The pending check and the write, together under the session lock.
 
@@ -3147,6 +4567,10 @@ def _record_decision(
         )
         if approval_id not in pending_approval_ids(rows) and not revoking:
             raise HarnessError.approval_not_pending(approval_id)
+        # Settled-cancelled, never pending: a cancelled run never resumes, and
+        # its approvals are never decided.
+        if live.approval_run_cancelled(approval_id):
+            raise HarnessError.approval_cancelled(approval_id)
         # A decision the resuming turn could not act on at all is refused
         # here, with nothing written (G-387): a linked child with no saved
         # binding, or one too deep to run.
@@ -3190,6 +4614,8 @@ def _record_decision(
     own = (_RESOLVING.get() or {}).get(session.key())
     if own is not None:
         ttl_seconds, wait_seconds = own
+    # No decision while the turn waits on a tool that outlasts it.
+    _settle_at_entry(session, int(time.time()) if now is None else now, ttl_seconds, wait_seconds)
     # A decision is never a runner start's own run: it reads the child's
     # records by the provisional rule, even from inside one (G-387 round 11).
     with outside_any_start():
@@ -3273,6 +4699,20 @@ def _validate_runtime_config(config: Mapping[str, object]) -> None:
             isinstance(value, bool) or not isinstance(value, int) or value < 1
         ):
             raise ValueError("Agent step/output ceilings must be positive integers or null.")
+    for key in ("step_retries", "fallback_backoff_ms"):
+        if key in config:
+            value = config[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"Agent {key} must be a whole number of zero or more.")
+    pricing = config.get("pricing")
+    if pricing is not None and not isinstance(pricing, Mapping):
+        raise ValueError("Agent pricing must be a map of provider to model to price.")
+    urls = config.get("provider_urls")
+    if urls is not None and (
+        not isinstance(urls, Mapping)
+        or not all(isinstance(key, str) and isinstance(url, str) for key, url in urls.items())
+    ):
+        raise ValueError("Agent provider_urls must be a map of provider name to base URL.")
     for key in ("lock_ttl", "lock_wait"):
         if key in config:
             value = config[key]

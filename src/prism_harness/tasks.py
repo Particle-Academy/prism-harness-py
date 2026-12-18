@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import math
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol
@@ -60,7 +60,7 @@ _MISSING = object()
 
 
 class TaskState(str, Enum):
-    """The four states a task may be in. THERE ARE NO OTHERS.
+    """The five states a task may be in. THERE ARE NO OTHERS.
 
     ::
 
@@ -75,12 +75,18 @@ class TaskState(str, Enum):
     An expired lease returns a task to :attr:`TODO`, NEVER to :attr:`FAILED`. A
     worker dying is not the task failing, and conflating them burns a retry that
     never ran.
+
+    :attr:`HELD`: a claimed task whose turn is waiting on a tool
+    that outlasts it. Never claimed, never lease-expired, never released or
+    extended by a worker: it returns to :attr:`CLAIMED` (same worker) when
+    the tool call settles, or once its ``held_until`` passes.
     """
 
     TODO = "todo"
     CLAIMED = "claimed"
     DONE = "done"
     FAILED = "failed"
+    HELD = "held"
 
     def is_terminal(self) -> bool:
         """``done`` and ``failed`` are terminal. Re-releasing one is an error."""
@@ -246,12 +252,27 @@ class StoredTask:
     #: formatting is exactly where three languages produce three strings from
     #: one instant.
     claimed_until: int | None = None
+    #: Set only while :attr:`TaskState.HELD`: the run waiting on a
+    #: tool that outlasts its turn, that call's id, and the unix second after
+    #: which the task reads as claimed again.
+    held_run: str | None = None
+    held_call: str | None = None
+    held_until: int | None = None
+
+    def _held(self) -> dict[str, Any] | None:
+        if self.state is not TaskState.HELD:
+            return None
+        return {
+            "held_call": self.held_call,
+            "held_run": self.held_run,
+            "held_until": self.held_until,
+        }
 
     def to_dict(self) -> dict[str, Any]:
-        return task_record(self, self.claimed_by, self.claimed_until)
+        return task_record(self, self.claimed_by, self.claimed_until, self._held())
 
     def to_canonical_json(self) -> str:
-        return canonical_task_json(self, self.claimed_by, self.claimed_until)
+        return canonical_task_json(self, self.claimed_by, self.claimed_until, self._held())
 
 
 class AgentTaskMixin:
@@ -308,11 +329,22 @@ class AgentTaskMixin:
 
     @property
     def state(self) -> TaskState:
-        return self.agent_task_state()
+        state = TaskState(self.agent_task_state())
+        if state is TaskState.HELD:
+            # Held is the harness's own source's state: a host
+            # record has nowhere to keep whose run holds it, so it refuses it.
+            raise HarnessError.unmappable_content(
+                f"the task [{self.agent_task_id()}] reports the state [held], which only "
+                "the harness's own task list keeps"
+            )
+        return state
 
 
 def task_record(
-    task: AgentTask, claimed_by: str | None, claimed_until: int | None
+    task: AgentTask,
+    claimed_by: str | None,
+    claimed_until: int | None,
+    held: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The canonical dict for one task record.
 
@@ -326,19 +358,29 @@ def task_record(
     granted it, and a consumer's own record may keep it in columns this package
     has never heard of.
     """
-    return {
+    record = {
         "claimed_by": claimed_by,
         "claimed_until": claimed_until,
         "id": task.id,
         "instruction": task.instruction,
         # Coerced rather than trusted: a consumer's adapter can hand back a raw
-        # column value, and a fifth state reaching the store would break the
+        # column value, and a sixth state reaching the store would break the
         # machine everywhere downstream of it.
         "state": TaskState(task.state).value,
     }
+    if held is not None:
+        # A held task's fields, absent unless it is held.
+        for key in ("held_call", "held_run", "held_until"):
+            record[key] = held.get(key)
+    return dict(sorted(record.items()))
 
 
-def canonical_task_json(task: AgentTask, claimed_by: str | None, claimed_until: int | None) -> str:
+def canonical_task_json(
+    task: AgentTask,
+    claimed_by: str | None,
+    claimed_until: int | None,
+    held: Mapping[str, Any] | None = None,
+) -> str:
     """One task record as canonical JSON -- the same bytes in all three languages.
 
     ``json.dumps`` DEFAULTS ARE WRONG HERE, in two separate ways, and neither is
@@ -355,7 +397,7 @@ def canonical_task_json(task: AgentTask, claimed_by: str | None, claimed_until: 
     that reorders it a no-op rather than a divergence.
     """
     return json.dumps(
-        task_record(task, claimed_by, claimed_until),
+        task_record(task, claimed_by, claimed_until, held),
         ensure_ascii=False,
         separators=(",", ":"),
         sort_keys=True,
@@ -483,7 +525,7 @@ class StoreTaskSource:
         def take() -> StoredTask | None:
             stored, records = self._read()
             now = self._clock()
-            expired = _expire(records, now)
+            expired = _expire(records, now, self._lease_seconds)
 
             target = next(
                 (record for record in records if record.get("state") == TaskState.TODO.value),
@@ -547,7 +589,7 @@ class StoreTaskSource:
 
         def settle() -> None:
             stored, records = self._read()
-            _expire(records, self._clock())
+            _expire(records, self._clock(), self._lease_seconds)
             record = self._locate(records, task_id)
             state = _state_of(record)
 
@@ -592,7 +634,7 @@ class StoreTaskSource:
         work would spin while another worker held it.
         """
         _stored, records = self._read()
-        _expire(records, self._clock())
+        _expire(records, self._clock(), self._lease_seconds)
 
         return sum(1 for record in records if record.get("state") == TaskState.TODO.value)
 
@@ -680,7 +722,7 @@ class StoreTaskSource:
         def hold() -> StoredTask:
             stored, records = self._read()
             now = self._clock()
-            _expire(records, now)
+            _expire(records, now, self._lease_seconds)
             record = self._locate(records, task_id)
             state = _state_of(record)
 
@@ -704,6 +746,61 @@ class StoreTaskSource:
 
         return self._locked(hold)
 
+    def hold_claimed(
+        self, run_id: str, call_id: str | None, until: int, workers: Iterable[str] = ()
+    ) -> list[str]:
+        """Hold the tasks this list has CLAIMED with a live lease by one of
+        ``workers`` (F11: only claims the run can answer for): the
+        run ``run_id`` is waiting on tool call ``call_id``, until unix second
+        ``until``. Internal: the runtime calls it when a turn goes pending,
+        naming the workers its own complete_task tools act as. The ids it
+        held."""
+        holders = set(workers)
+        if not holders:
+            return []
+
+        def hold() -> list[str]:
+            stored, records = self._read()
+            _expire(records, self._clock(), self._lease_seconds)
+            held: list[str] = []
+            for record in records:
+                if (
+                    record.get("state") != TaskState.CLAIMED.value
+                    or record.get("claimed_by") not in holders
+                ):
+                    continue
+                record["state"] = TaskState.HELD.value
+                record["held_run"] = run_id
+                record["held_call"] = call_id
+                record["held_until"] = int(until)
+                held.append(str(record.get("id", "")))
+            if held:
+                self._write(stored, records)
+            return held
+
+        return self._locked(hold)
+
+    def release_held(self, run_id: str) -> list[str]:
+        """Return the tasks run ``run_id`` held to :attr:`TaskState.CLAIMED`,
+        by the same worker, for one lease from now. Internal: the
+        runtime calls it when the held tool calls settle. The ids it moved."""
+
+        def release() -> list[str]:
+            stored, records = self._read()
+            now = self._clock()
+            _expire(records, now, self._lease_seconds)
+            moved: list[str] = []
+            for record in records:
+                if record.get("state") != TaskState.HELD.value or record.get("held_run") != run_id:
+                    continue
+                _unhold(record, _timestamp(now + self._lease_seconds))
+                moved.append(str(record.get("id", "")))
+            if moved:
+                self._write(stored, records)
+            return moved
+
+        return self._locked(release)
+
     def records(self) -> list[StoredTask]:
         """Every task, in insertion order, with expired claims shown as ``todo``.
 
@@ -714,7 +811,7 @@ class StoreTaskSource:
         invites every source to materialise everything on every pass.
         """
         _stored, records = self._read()
-        _expire(records, self._clock())
+        _expire(records, self._clock(), self._lease_seconds)
 
         return [_to_task(record) for record in records]
 
@@ -806,6 +903,12 @@ class TaskCompletionTool:
     def name(self) -> str:
         return "complete_task"
 
+    @property
+    def worker(self) -> str:
+        """The worker identity this tool releases tasks as. A run that offers
+        it answers for that worker's claims."""
+        return self._worker
+
     def handle(self, args: dict[str, Any]) -> Any:
         task_id = args.get("task_id")
 
@@ -879,8 +982,19 @@ class TaskCompletionTool:
         return TaskOutcome.parse(supplied)
 
 
-def _expire(records: Iterable[dict[str, Any]], now: float) -> bool:
+def _unhold(record: dict[str, Any], claimed_until: int) -> None:
+    record["state"] = TaskState.CLAIMED.value
+    record["claimed_until"] = claimed_until
+    for key in ("held_run", "held_call", "held_until"):
+        record.pop(key, None)
+
+
+def _expire(records: Iterable[dict[str, Any]], now: float, lease: float | None = None) -> bool:
     """Return every lapsed claim to ``todo``. Reports whether anything moved.
+
+    A HELD task is never lease-expired: past its ``held_until``
+    it reads as claimed by the same worker until ``held_until + lease``,
+    and that claim then lapses like any other.
 
     ``todo`` and never ``failed``: a worker dying is not the task failing, and
     marking it failed would burn a retry that never ran while also telling the
@@ -892,6 +1006,18 @@ def _expire(records: Iterable[dict[str, Any]], now: float) -> bool:
     moved = False
 
     for record in records:
+        if record.get("state") == TaskState.HELD.value:
+            held_until = record.get("held_until")
+            if (
+                lease is None
+                or isinstance(held_until, bool)
+                or not isinstance(held_until, (int, float))
+                or held_until > now
+            ):
+                continue
+            _unhold(record, _timestamp(held_until + lease))
+            moved = True
+
         if record.get("state") != TaskState.CLAIMED.value:
             continue
 
@@ -912,6 +1038,23 @@ def _expire(records: Iterable[dict[str, Any]], now: float) -> bool:
 def _to_task(record: dict[str, Any]) -> StoredTask:
     claimed_by = record.get("claimed_by")
     claimed_until = record.get("claimed_until")
+    held_run, held_call, held_until = (
+        record.get("held_run"),
+        record.get("held_call"),
+        record.get("held_until"),
+    )
+    if record.get("state") == TaskState.HELD.value and (
+        not isinstance(held_run, str)
+        or not isinstance(held_call, str)
+        or isinstance(held_until, bool)
+        or not isinstance(held_until, int)
+        or not isinstance(claimed_by, str)
+    ):
+        # A held task that does not say whose run holds it, for which call,
+        # until when and for which worker is not one to guess at.
+        raise HarnessError.unmappable_content(
+            f"the stored task [{record.get('id')}] is held without a complete hold"
+        )
 
     return StoredTask(
         id=str(record.get("id", "")),
@@ -921,6 +1064,13 @@ def _to_task(record: dict[str, Any]) -> StoredTask:
         claimed_until=(
             int(claimed_until)
             if isinstance(claimed_until, (int, float)) and not isinstance(claimed_until, bool)
+            else None
+        ),
+        held_run=held_run if isinstance(held_run, str) else None,
+        held_call=held_call if isinstance(held_call, str) else None,
+        held_until=(
+            int(held_until)
+            if isinstance(held_until, (int, float)) and not isinstance(held_until, bool)
             else None
         ),
     )
