@@ -2946,9 +2946,11 @@ def _storage_copy(value: Any) -> Any:
                 if len(order) != len(pairs) or len({id(name) for name in order}) != len(pairs):
                     raise TypeError("a pair outside its own order")
                 pairs = [(name, by_key[id(name)]) for name in order]
+            text += sum(str.__len__(name) for name, _ in pairs)  # before any copy
+            if text > MAX_RESULT_TEXT:
+                raise TypeError("more text than a result may hold")
             copy = {}
             children = [(str.__str__(name), stored) for name, stored in pairs]
-            text += sum(len(name) for name, _ in children)
         elif issubclass(kind, list | tuple):
             _within(counted, list.__len__(item) if issubclass(kind, list) else tuple.__len__(item))
             stored_items = (
