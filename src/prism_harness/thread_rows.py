@@ -670,42 +670,71 @@ _SEALED_KEYS = frozenset(("arguments", "input", "partial_json", "args", "paramet
 _OWN_ID_KEYS = ("id", "toolUseId")
 
 
-def _sealed_at_depth(value: Any, marked: Collection[str]) -> Any:
-    """``value`` with every object in it, at any depth, that names a refused
-    call (one of ``marked``) stored in its sealed form (:func:`_sealed_form`).
-    An object names a call when any text in it outside its argument keys,
-    nested objects included but not a nested item of its own, is one of the
-    call's identities. Everything else is kept; a value with nothing to seal
-    is returned as the same object."""
+def _sealed_at_depth(value: Any, marked: Collection[str], sealed: bool = False) -> Any:
+    """``value`` with every object in it, at any depth, sealed where it
+    names a refused call (one of ``marked``):
+
+    - an object whose own id fields (:data:`_DIRECT_ID_KEYS`) name one is
+      an item of that call, stored in its sealed form (:func:`_sealed_form`);
+    - any other object that names one (any text in it outside its argument
+      keys, nested objects included but not a nested item of its own, is one
+      of the call's identities) keeps its keys, with every argument key
+      (:data:`_SEALED_KEYS`) as the marker, and so does everything inside it
+      but a nested item of its own, which is judged by itself.
+
+    Everything else is kept; a value with nothing to seal is returned as the
+    same object."""
     if isinstance(value, list):
-        out = [_sealed_at_depth(entry, marked) for entry in value]
+        out = [_sealed_at_depth(entry, marked, sealed) for entry in value]
         return value if all(a is b for a, b in zip(out, value, strict=True)) else out
     if not isinstance(value, dict):
         return value
-    if any(text in marked for text in _links(value)):
+    if any(isinstance(value.get(key), str) and value[key] in marked for key in _DIRECT_ID_KEYS):
         form = _sealed_form(value)
         return value if form == value else form
-    inner = {key: _sealed_at_depth(entry, marked) for key, entry in value.items()}
+    if _is_own_item(value) or not sealed:
+        sealed = any(text in marked for text in _links(value))
+    inner: dict[str, Any] = {}
+    for key, entry in value.items():
+        if key in _SEALED_KEYS and sealed:
+            inner[key] = UNUSABLE_ARGUMENTS_RECORD
+        elif key in _SEALED_KEYS:
+            inner[key] = _sealed_at_depth(entry, marked)
+        else:
+            own = isinstance(entry, dict) and _is_own_item(entry)
+            inner[key] = _sealed_at_depth(entry, marked, sealed and not own)
     return value if all(inner[key] is value[key] for key in value) else inner
 
 
 def _sealed_form(value: dict[str, Any]) -> dict[str, Any]:
-    """An item naming a refused call as it is stored: its identity keys
-    (:data:`_IDENTITY_KEYS`) as given, its ``input`` (an Anthropic tool use)
-    or ``arguments`` (a Responses function call) as the marker TEXT, never
-    an object, and nothing else, at any depth."""
+    """An item of a refused call as it is stored: its identity keys
+    (:data:`_IDENTITY_KEYS`) as given, the one argument key its type carries
+    the call in (:data:`_ARGUMENT_KEY_OF`, by its EXACT type) as the marker
+    TEXT, never an object, and nothing else, at any depth. An item of any
+    other type keeps its identity keys alone."""
+    kind = value.get("type")
+    marked = _ARGUMENT_KEY_OF.get(kind) if isinstance(kind, str) else None
     return {
         key: entry if key in _IDENTITY_KEYS else UNUSABLE_ARGUMENTS_RECORD
         for key, entry in value.items()
-        if key in _IDENTITY_KEYS or key in _MARKED_KEYS
+        if key in _IDENTITY_KEYS or key == marked
     }
 
 
-#: The keys an item naming a refused call keeps as given.
+#: The keys an item of a refused call keeps as given.
 _IDENTITY_KEYS = frozenset(("type", "id", "call_id", "name", "status", "tool_use_id"))
 
-#: The keys an item naming a refused call keeps as the marker text.
-_MARKED_KEYS = frozenset(("input", "arguments"))
+#: The key each provider item type carries a call's arguments in, kept as the
+#: marker text on an item of a refused call whose type is exactly this.
+_ARGUMENT_KEY_OF = {
+    "tool_use": "input",
+    "server_tool_use": "input",
+    "mcp_tool_use": "input",
+    "function_call": "arguments",
+}
+
+#: The fields by which an item names the call it is.
+_DIRECT_ID_KEYS = ("id", "toolUseId", "call_id", "tool_use_id", "tool_call_id")
 
 
 def _is_own_item(value: Mapping[str, Any]) -> bool:

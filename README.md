@@ -406,9 +406,10 @@ marker.
 An object at any depth of `additional_content` (inside an item, inside a
 wrapper item, or under any other key) that names a malformed call, by any
 text in it outside its argument fields, keeps only its identity keys
-(`type`, `id`, `call_id`, `name`, `status`, `tool_use_id`) and its `input`
-or `arguments`, as the marker text; every other key of it is dropped, and
-every call it names is refused with it. Everything else in
+(`type`, `id`, `call_id`, `name`, `status`, `tool_use_id`) and, on a type
+exactly `tool_use`, `server_tool_use` or `mcp_tool_use`, its `input`, or on
+a type exactly `function_call`, its `arguments`, as the marker text; every
+other key of it is dropped, and every call it names is refused with it. Everything else in
 `additional_content` beyond `output_items`, `content_blocks` and
 `tool_calls` is persisted exactly as supplied, free text included. Do not put raw provider responses there;
 text outside an argument field is kept as it came. Your model client
