@@ -1887,6 +1887,21 @@ def _as_history(decision: dict[str, Any]) -> dict[str, Any]:
     return {**decision, "approved": False, "reason": HISTORY_APPROVAL_RESULT}
 
 
+def run_decisions(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """``rows`` (as :meth:`~prism_harness.thread.Thread.rows` reads them) as
+    the RUN DECISION reads their decisions: on every row the harness did not
+    write (no ``harness: true``), each approval reads as a denial giving
+    :data:`HISTORY_APPROVAL_RESULT` (:func:`decisions_as_history`). Only a
+    decision the harness recorded lets a call run.
+
+    For the readers that decide what runs, and only for them: the rows a
+    reader returns and the history a provider is sent keep every decision as
+    it was recorded."""
+    return [
+        dict(row) if row.get(HARNESS) is True else decisions_as_history(dict(row)) for row in rows
+    ]
+
+
 def is_decision_row(row: Mapping[str, Any]) -> bool:
     """Whether ``row`` is a row of decisions and nothing else, the shape the
     harness's own decision write records: a tool result row with no results

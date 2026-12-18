@@ -93,6 +93,7 @@ from prism_harness.thread_rows import (
     replaced_earlier_steps,
     replaced_step_row,
     requested_step,
+    run_decisions,
     standing_decisions,
     started_calls,
     started_row,
@@ -2404,7 +2405,17 @@ class AgentRuntime:
                         )
                     )
                 entries = new_results(rows, at, every) if at is not None else every
-                row = tool_result_row(entries, list(decisions.values()))
+                # The decisions restated as they were RECORDED, never as the
+                # run judged them: an approval only the host recorded keeps
+                # its own row, and its call's outcome alone says it did not
+                # run.
+                recorded = first_decisions(rows)
+                restated = [
+                    decision
+                    for approval, decision in decisions.items()
+                    if recorded.get(approval) == decision
+                ]
+                row = tool_result_row(entries, restated)
                 if superseded:
                     row[SUPERSEDED] = {
                         "approval_ids": list(
@@ -2466,7 +2477,9 @@ class AgentRuntime:
             # recorded by any channel since the resolver read its decisions
             # (a host's raw row while an earlier call ran) refuses it here,
             # in the same write as the started row, so it never runs.
-            standing = standing_decisions(rows).get(approval_id or "")
+            # Read as the run decision reads it: an approval only the host
+            # recorded is history, and lets nothing run.
+            standing = standing_decisions(run_decisions(rows)).get(approval_id or "")
             if approval_id is not None and (standing is None or standing["approved"] is not True):
                 if standing is not None:
                     denied.append(START_DENIED)
@@ -2520,7 +2533,9 @@ class AgentRuntime:
         # selected by the one rule every decision reader uses (G-397): when
         # the step this resolves is not that step (a row recorded after the
         # park ended it), none of its calls is acted on as decided.
-        decisions = first_decisions(rows) if requested_step(rows) == at else {}
+        # An approval only the host recorded is history: here, and only here
+        # (the run decision), it reads as a denial (run_decisions).
+        decisions = first_decisions(run_decisions(rows)) if requested_step(rows) == at else {}
         # Each request paired with its own call by position, never through a
         # map keyed by call id, where the last request under a repeated id
         # would answer every call carrying it (G-392); and never with a call
@@ -3143,7 +3158,7 @@ def _record_decision(
         revoking = (
             not approved
             and approval_id in decided_unresolved_ids(rows)
-            and first_decisions(rows).get(approval_id, {}).get("approved") is True
+            and first_decisions(run_decisions(rows)).get(approval_id, {}).get("approved") is True
         )
         if approval_id not in pending_approval_ids(rows) and not revoking:
             raise HarnessError.approval_not_pending(approval_id)

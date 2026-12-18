@@ -543,7 +543,9 @@ a call run. An approval inside a row you record yourself with
 row's single `tool_approval_response` field, or a `tool_approval_response` row)
 is kept as history: on resume the call it answers is not run, and reads "Not
 run: this call's approval was recorded as history, not decided through the
-harness.". A denial in such a row still denies.
+harness.". A denial in such a row still denies. Your row itself is kept
+exactly as you recorded it: `thread().rows()` returns it, and the model is
+sent it, unchanged.
 
 Only a resume (an empty prompt) acts on decisions. A step is SUPERSEDED by a
 new message, by a later assistant step with tool calls, or by an assistant or

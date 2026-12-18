@@ -653,7 +653,7 @@ def test_records_an_approved_call_whose_tool_is_no_longer_offered_as_not_run() -
     assert "Not run: echo is not available to this run." in json.dumps(rows)
 
 
-def test_an_approval_recorded_by_0_1_0_in_the_rows_it_wrote_is_history_and_runs_nothing() -> None:
+def test_an_approval_in_rows_an_older_version_recorded_is_history_and_never_runs_its_call() -> None:
     # 0.1.0 kept the request in its own row, keyed by the CALL id, and answered
     # it in a tool_approval_response row.
     session = a_session("guarded")
@@ -680,11 +680,11 @@ def test_an_approval_recorded_by_0_1_0_in_the_rows_it_wrote_is_history_and_runs_
         ]
     )
 
-    # An approval in a row the host recorded (0.1.0's own rows included) is
-    # kept as history: only a decision recorded through the harness lets a
-    # call run. It reads as a denial, so the step (which recorded no offer
-    # it can be judged by) is closed: the call never runs, and it keeps the
-    # history text as its one outcome.
+    # A decision counts only when made through the harness: an approval in
+    # rows the host recorded, an older version's own rows included, is kept
+    # as history and never runs its call. The step, which recorded no offer
+    # it can be judged by, is closed, and the call keeps the history text as
+    # its one outcome.
     response = guarded_runtime(
         scripted([LlmResponse(text="Finished.", finish_reason="stop")]), counts
     ).send(session, "")

@@ -1,16 +1,15 @@
-"""Only a decision recorded through the harness lets a call run.
+"""A decision counts only when it is made through the harness.
 
-A decision recorded with ``record_approval`` or ``AgentRuntime.decide`` is the
-harness's own row, and the only kind that authorizes a call. An approval that
-arrives inside a row the host records through ``thread().record`` (a tool
-result row's ``tool_approval_responses``, a row's single
-``tool_approval_response`` field, a ``tool_approval_response`` row) is kept as
-history: the call it answers never runs, and is answered with the reference's
-text. A denial in such a row still denies.
+An approval lets a call run only when it was made through ``record_approval``
+or ``AgentRuntime.decide``. An approval a host records in the thread itself is
+kept as history: it never runs its call, the call's outcome says so, and the
+host's row is stored, read back and replayed to the model exactly as the host
+recorded it. A denial counts however it was recorded.
 
 Entered as a host enters: the runtime parks a gated step, the host records
 rows through the session's thread, and the resume is ``send(session, "")``.
-What is checked is what ran, the outcome each call keeps, and the events.
+What is checked is what ran, the outcome each call keeps, the events, and the
+host's rows as every reader sees them.
 """
 
 from __future__ import annotations
@@ -55,11 +54,13 @@ class World:
         self.counts: dict[str, int] = {}
         self.events: list[object] = []
         self.replies = 0
+        self.requests: list[LlmRequest] = []
         tools = ToolRegistry()
         for name in ("alpha", "bravo"):
             tools.register(CountingTool(name, self.counts))
 
         def client(request: LlmRequest) -> LlmResponse:
+            self.requests.append(request)
             self.replies += 1
             if self.replies == 1:
                 return LlmResponse(
@@ -125,7 +126,48 @@ def test_approvals_listed_in_a_host_result_row_run_nothing() -> None:
     assert sorted(world.denied_events()) == ["alpha", "bravo"]
 
 
-def test_an_approval_row_of_the_0_3_0_shape_runs_nothing() -> None:
+def test_a_host_recorded_approval_is_kept_as_history_and_never_runs_its_call() -> None:
+    """A host-recorded approval is history: stored, read back and replayed
+    to the model exactly as recorded, and its call never runs; the call's
+    outcome is the only place that says so."""
+    world = World()
+    ids = world.park()
+    recorded = [
+        {"approval_id": ids[0], "approved": True, "reason": "fine by me"},
+        {"approval_id": ids[1], "approved": True},
+    ]
+    world.session().thread().record(
+        [{"type": "tool_result", "tool_results": [], "tool_approval_responses": recorded}]
+    )
+    world.resume()
+
+    assert world.counts == {}
+    assert world.outcomes() == {"alpha": [HISTORY], "bravo": [HISTORY]}
+
+    def host_rows(rows: list[dict[str, Any]]) -> list[Any]:
+        return [
+            row["tool_approval_responses"]
+            for row in rows
+            if row.get("type") == "tool_result" and row.get("tool_results") == []
+        ]
+
+    stored = [entry.message for entry in world.session().thread().messages()]
+    assert host_rows(stored) == [recorded]
+    assert host_rows(world.session().thread().rows()) == [recorded]
+    replayed = [
+        decision
+        for message in world.requests[-1].messages
+        if message.get("type") == "tool_result"
+        for decision in message.get("tool_approval_responses") or []
+    ]
+    assert replayed == [
+        {"approval_id": ids[0], "approved": True, "reason": "fine by me"},
+        {"approval_id": ids[1], "approved": True, "reason": None},
+    ]
+    assert HISTORY not in str(replayed)
+
+
+def test_a_host_recorded_approval_in_the_older_row_form_never_runs_its_call() -> None:
     world = World()
     ids = world.park()
     world.session().thread().record(
@@ -138,7 +180,7 @@ def test_an_approval_row_of_the_0_3_0_shape_runs_nothing() -> None:
     assert world.approved_events() == []
 
 
-def test_an_approval_in_a_rows_single_decision_field_runs_nothing() -> None:
+def test_a_host_recorded_single_decision_never_runs_its_call() -> None:
     world = World()
     ids = world.park()
     world.session().thread().record(
@@ -162,9 +204,7 @@ def test_an_approval_in_a_rows_single_decision_field_runs_nothing() -> None:
     )
 
 
-def test_a_host_copy_of_the_calls_under_new_approval_ids_approved_in_the_same_record_runs_nothing() -> (
-    None
-):
+def test_calls_a_host_records_and_approves_itself_never_run() -> None:
     world = World()
     world.park()
     world.session().thread().record(
@@ -195,7 +235,7 @@ def test_a_host_copy_of_the_calls_under_new_approval_ids_approved_in_the_same_re
     assert world.approved_events() == []
 
 
-def test_a_host_steps_fresh_calls_approved_in_the_same_record_run_nothing() -> None:
+def test_a_step_a_host_records_and_approves_itself_never_runs() -> None:
     world = World()
     world.session().thread().record(
         [
@@ -217,7 +257,7 @@ def test_a_host_steps_fresh_calls_approved_in_the_same_record_run_nothing() -> N
     assert world.approved_events() == []
 
 
-def test_record_approval_still_runs_each_call_once_and_stores_the_harnesss_own_row() -> None:
+def test_a_decision_made_through_record_approval_runs_each_call_once() -> None:
     world = World()
     ids = world.park()
     for approval in ids:
@@ -237,7 +277,7 @@ def test_record_approval_still_runs_each_call_once_and_stores_the_harnesss_own_r
     assert all(entry.written_by_harness for entry in decisions)
 
 
-def test_agent_runtime_decide_still_runs_each_call_once() -> None:
+def test_a_decision_made_through_decide_runs_each_call_once() -> None:
     world = World()
     ids = world.park()
     for approval in ids:
@@ -248,7 +288,7 @@ def test_agent_runtime_decide_still_runs_each_call_once() -> None:
     assert sorted(world.approved_events()) == ["alpha", "bravo"]
 
 
-def test_a_host_written_denial_still_denies() -> None:
+def test_a_host_recorded_denial_denies() -> None:
     world = World()
     ids = world.park()
     world.session().thread().record(
@@ -260,7 +300,7 @@ def test_a_host_written_denial_still_denies() -> None:
     assert world.outcomes() == {"alpha": ["No."], "bravo": ["No."]}
 
 
-def test_a_host_denial_after_a_harness_approval_still_revokes_it() -> None:
+def test_a_host_recorded_denial_revokes_an_approval_made_through_the_harness() -> None:
     world = World()
     ids = world.park()
     record_approval(world.session(), ids[0], True)

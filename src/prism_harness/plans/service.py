@@ -28,7 +28,7 @@ from prism_harness.plans.refusal import PlanRefused, PlansDisabled
 from prism_harness.plans.thread_facts import approval_decisions, pending_approval_calls
 from prism_harness.run_trees import saved_refs
 from prism_harness.stores.base import SessionStore
-from prism_harness.thread_rows import paused_approval_row
+from prism_harness.thread_rows import paused_approval_row, run_decisions
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from prism_harness.modes import ModeRegistry
@@ -190,7 +190,9 @@ class Plans:
             return plan
         rows = session.thread().rows()
         pending = [] if superseding else pending_approval_calls(rows)
-        decided = approval_decisions(rows)
+        # What a plan acts on is the run decision: an approval only the host
+        # recorded is history (run_decisions).
+        decided = approval_decisions(run_decisions(rows))
         return self.mutate(
             session,
             lambda current: machine.reconcile(

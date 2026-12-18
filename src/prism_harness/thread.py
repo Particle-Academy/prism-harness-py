@@ -21,7 +21,6 @@ from prism_harness.thread_rows import (
     UNSUPPLIED_AT_PARK,
     as_ran,
     bound_step,
-    decisions_as_history,
     is_decision_row,
     is_only_a_copy,
     is_tool_step,
@@ -538,18 +537,13 @@ def _readable(listed: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     the harness did not write, its own keys (:data:`_STEP_MARKS` and each
     request's binding,
     :data:`~prism_harness.thread_rows.CALL_BINDING`) read as absent: a request
-    with no binding binds its own step's call by position. On every row the
-    harness did not write, each approval reads as a denial giving
-    :data:`~prism_harness.thread_rows.HISTORY_APPROVAL_RESULT`
-    (:func:`~prism_harness.thread_rows.decisions_as_history`): only a
-    decision the harness recorded lets a call run."""
+    with no binding binds its own step's call by position. Every decision is
+    read as it was recorded: which of them may let a call run is the run's
+    judgement (:func:`~prism_harness.thread_rows.run_decisions`), never a
+    change to the rows a reader or a replay is given."""
     rows = _indexed([entry["message"] for entry in listed], [_position(e) for e in listed])
     flagged = [
-        _flagged(row, True)
-        if entry.get(WRITTEN_BY_HARNESS) is True
-        # Only a decision the harness recorded authorizes a call: an approval
-        # in any row it did not write is kept as history, read as a denial.
-        else decisions_as_history(_flagged(row, False))
+        _flagged(row, entry.get(WRITTEN_BY_HARNESS) is True)
         for row, entry in zip(rows, listed, strict=True)
     ]
     # A host's exact copy of a call is no call, for every reader (G-418).
