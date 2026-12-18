@@ -13,6 +13,7 @@ __all__ = [
     "HarnessEvents",
     "HarnessListener",
     "PlanUpdated",
+    "ProviderCacheMarksDropped",
     "RunFailed",
     "RunFinished",
     "RunStarted",
@@ -199,6 +200,44 @@ class CacheMarksDropped:
     harness_agent: str | None = None
 
 
+@dataclass(frozen=True)
+class ProviderCacheMarksDropped:
+    """Prism core left cache marks out of a request it was about to send for a
+    run: marks in tool output, which are data and never a breakpoint, and
+    Anthropic breakpoints its budget gave up. Core's report, passed on as it is.
+    Codes only, never prompt text or tool output.
+
+    Emitted once per core report, so once per request that dropped anything,
+    and never with an empty list. A model client built on prism-ai-core passes
+    :attr:`LlmRequest.on_cache_marks_dropped` to the pending request's
+    ``with_on_cache_marks_dropped()``; a client that does not, emits nothing.
+
+    ``marks`` is core's ``to_dict()`` of each mark, in core's order:
+    ``{origin: tool_output, reason, type, id, step}`` for a mark removed from a
+    tool result (``type`` is the result block's type, ``id`` its tool call id),
+    or ``{origin: derived|automatic, location, reason, step}`` for a breakpoint
+    the budget dropped. ``step`` is the request the marks were dropped from
+    within the provider call: 0 for its first request; the event's ``step`` is
+    the lowest of its marks'.
+
+    CODES ONLY: a code is letters, digits and ``_ . : -``, 1 to 128 of them.
+    A ``type``, ``id`` or ``location`` that is not one is None, and a mark
+    whose ``origin`` or ``reason`` is not one is left out.
+
+    OBSERVATION ONLY: a listener that raises is warned about like any other,
+    and the request is still sent.
+    """
+
+    type: str = field(default="provider.cache_marks_dropped", init=False)
+    run_id: str = ""
+    session_key: str = ""
+    provider: str = ""
+    model: str = ""
+    step: int = 0
+    marks: list[dict[str, Any]] = field(default_factory=list)
+    harness_agent: str | None = None
+
+
 HarnessEvent = (
     RunStarted
     | RunFinished
@@ -211,6 +250,7 @@ HarnessEvent = (
     | PlanUpdated
     | PlanBudgetExhausted
     | CacheMarksDropped
+    | ProviderCacheMarksDropped
 )
 HarnessListener = Callable[[HarnessEvent], None]
 
@@ -264,11 +304,16 @@ class HarnessEvents:
                 failures.append(error)
 
         for failure in failures:
-            warnings.warn(
-                "A prism-harness event listener raised while handling "
-                f"[{event.type}]: {class_label(failure)}",
-                stacklevel=2,
-            )
+            # Warnings turned into errors must not break the run either: the
+            # emit that warns may be inside a request that is about to be sent.
+            try:
+                warnings.warn(
+                    "A prism-harness event listener raised while handling "
+                    f"[{event.type}]: {class_label(failure)}",
+                    stacklevel=2,
+                )
+            except Exception:  # noqa: BLE001, S110 - the warning was the report
+                pass
 
     @staticmethod
     def to_dict(event: HarnessEvent) -> dict[str, Any]:

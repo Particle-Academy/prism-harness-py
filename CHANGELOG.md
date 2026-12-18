@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added: what core drops from a request reaches the host
+
+- A `provider.cache_marks_dropped` event (`ProviderCacheMarksDropped`): what
+  Prism core left out of a request it was about to send (marks in tool output,
+  breakpoints a provider's budget gave up), once per request that dropped
+  anything and never for an empty report. It carries `session_key`, `run_id`,
+  `provider`, `model`, `step`, `marks` and, for a named agent, `harness_agent`.
+- Codes only: a `type`, `id` or `location` on a dropped mark that is not a
+  code is None, and a mark whose `origin` or `reason` is not one is left out.
+  The event's `step` is the lowest step among its marks.
+- Every request the harness sends carries `on_cache_marks_dropped` (it
+  defaults to None, so a hand-built request still works); a client built on
+  prism-py hands it to `with_on_cache_marks_dropped()`, and must decode
+  JSON-string tool output before core can see, and report, its marks. Each
+  mark keeps core's keys only, so no tool output reaches a listener whatever a
+  client passes on.
+- A listener that raises is warned about like any other, and the request is
+  still sent.
+
 ### Added: prompt caching as intent (G-391.2)
 
 - `CachePolicy` and the mode keys `cache`, `sensitive` and `context_position`.
