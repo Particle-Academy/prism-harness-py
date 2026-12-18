@@ -4,6 +4,27 @@
 
 ### Added
 
+- A blank end_turn: a step that ends cleanly with no visible text,
+  no tool call and no document is no longer a clean stop. The run records
+  the mode's `continuation_text` (default `Please continue.`) and asks again,
+  at most `blank_continuations` times (0 to 3, default 1; a session may
+  lower it with `using_blank_continuations()`, never raise it), within its
+  step budget and after a cancel check. Otherwise it ends `empty`.
+- `outcome`, `stop_reason`, `provider_stop_reason` and `blank_continuations`
+  on every response and on `RunFinished`; `is_empty` and `is_error` on the
+  response. `provider_stop_reason` is None in this port. A cancelled run
+  (`stopped_code` `cancelled`) reads `outcome` and `stop_reason`
+  `cancelled`, never `max_steps`.
+- A blank turn is sent to the provider as one assistant message, `(no reply)`
+  (`blank_turns.PLACEHOLDER`, chosen by measurement), with no
+  tool call, additional content or thinking, live and on every replay. It is
+  never stored: the thread keeps the blank turn empty and flagged. Only a
+  row the runtime wrote is projected, and the row marks are never sent.
+- `RunContinued` (`run.continued`): reason, attempt and max, before each
+  continuation. It carries no text.
+- `prism_harness.blank_turns` (`INVISIBLE`, `visibly_empty`, `is_blank`)
+  and `prism_harness.run_outcome` (`provider_stop_reason` and the outcome
+  mapping).
 - `AgentResponse.decided_awaiting_resume` (and on `StructuredAgentResponse`):
   true when a turn is `awaiting_approval` with an empty `pending_approvals`,
   because every approval its step asked for was decided before it returned.
@@ -96,6 +117,18 @@
   is left open; every request still answers it.
 
 ### Changed
+
+- A run that ends on a blank end_turn reads `finish_reason == "empty"` on
+  the response, `RunFinished` and the run row, never `stop`. A structured
+  run that ends empty returns no document and is not checked against its
+  schema.
+- The marks `harness_blank`, `harness_origin` and `harness_reason` are read
+  as absent on any row the harness did not write itself.
+- The continuation is written in one guarded write, only while the blank
+  step is still the thread's last row: it never follows, or supersedes, a
+  row another writer recorded meanwhile.
+- A mode declaring a malformed `blank_continuations` or `continuation_text`
+  is refused when it is resolved.
 
 - A mode, or a send's own tool list, that names a tool no source supplies
   now offers the tools that are supplied, as the reference does. It raised

@@ -142,6 +142,11 @@ def test_a_parked_structured_response_carries_no_raw_steps() -> None:
         # G-387 round 18 (A20): a flag, the reference's decidedAwaitingResume.
         "decided_awaiting_resume",
         "structured",
+        # How the run ended, as scalars; still no raw step list.
+        "outcome",
+        "stop_reason",
+        "provider_stop_reason",
+        "blank_continuations",
     }
     session = a_session()
     response = runtime(scripted([anthropic_step(LlmToolCall("c1", "echo", {}))])).send_structured(

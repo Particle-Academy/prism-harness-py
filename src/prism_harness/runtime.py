@@ -13,12 +13,14 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from prism_harness import blank_turns, run_outcome
 from prism_harness.address import validate_agent
 from prism_harness.attachments import admit_attachments
 from prism_harness.errors import HarnessError
 from prism_harness.events import (
     HarnessEvent,
     HarnessEvents,
+    RunContinued,
     RunFailed,
     RunFinished,
     RunStarted,
@@ -231,6 +233,29 @@ class AgentResponse:
     #: cancelled. What a model is told about a stop is chosen from this code,
     #: never from ``stopped_because`` (G-387).
     stopped_code: str | None = None
+    #: How the run ended: ``completed``, ``empty`` (a blank
+    #: end_turn the bounded continuations did not recover: the person got
+    #: nothing), ``awaiting_approval``, ``max_steps``, ``max_tokens``,
+    #: ``refusal`` or ``failed``. See :mod:`prism_harness.run_outcome`.
+    outcome: str = "completed"
+    #: The normalised stop: ``end_turn``, ``max_tokens``,
+    #: ``max_turn_requests``, ``refusal``, or None.
+    stop_reason: str | None = None
+    #: The provider's own stop reason when it is a short token. Always None
+    #: from this port's client contract, which carries no raw response.
+    provider_stop_reason: str | None = None
+    #: Continuations the run took after a blank end_turn.
+    blank_continuations: int = 0
+
+    @property
+    def is_empty(self) -> bool:
+        """The run ended on a blank end_turn it could not recover."""
+        return self.outcome == run_outcome.EMPTY
+
+    @property
+    def is_error(self) -> bool:
+        return self.outcome == run_outcome.FAILED
+
     #: True when the run is ``awaiting_approval`` with NO pending approval
     #: listed: its own step is still the paused one, and every approval it
     #: asked for was decided meanwhile (G-387 round 17 decision 8; round 18,
@@ -750,6 +775,10 @@ class AgentRuntime:
         mode = self._modes.for_agent(session.agent).resolve(
             start_mode if isinstance(start_mode, str) else session.mode()
         )
+        # The blank end_turn limit: the mode's, lowered (never
+        # raised) by the session. Refused here, before the run begins or any
+        # provider is asked anything.
+        blank_limit = blank_turns.limit_for(mode.blank_continuations, session.blank_continuations())
         run_id = str(uuid.uuid4())
         base = context or RunContext.root(run_id, RunBudget(mode.max_steps))
         # A resume with no context continues the run that paused (G-321 E):
@@ -1114,6 +1143,7 @@ class AgentRuntime:
                     schema,
                     system_prompt,
                     plan_gates,
+                    blank_limit=blank_limit,
                     person_gated=person_gated,
                 )
 
@@ -1198,6 +1228,7 @@ class AgentRuntime:
                 system_prompt,
                 plan_gates,
                 read_rows=len(stored),
+                blank_limit=blank_limit,
                 person_gated=person_gated,
             )
         except Exception as error:
@@ -1645,15 +1676,22 @@ class AgentRuntime:
         system_prompt: str | None = None,
         plan_gates: Mapping[str, PlanTool] | None = None,
         read_rows: int | None = None,
+        blank_limit: int | None = None,
         person_gated: frozenset[str] = frozenset(),
     ) -> AgentResponse:
         """``read_rows``: how many rows the thread held when the run read its
         history; a step recorded at or after that index by another writer
-        that waits on approval stops the run before its next model step."""
+        that waits on approval stops the run before its next model step.
+
+        ``blank_limit``: the continuations this run may take after a blank
+        end_turn; the mode's when not given."""
         thread = session.thread()
         gates = plan_gates or {}
         text = ""
         finish_reason = "stop"
+        limit = mode.blank_continuations if blank_limit is None else blank_limit
+        # Continuations taken so far.
+        used = 0
 
         while True:
             # BEFORE the step, never after. Checking afterwards means the step
@@ -1663,7 +1701,15 @@ class AgentRuntime:
             if stop_code is not None:
                 exhausted = run.ledger.exhaustion(run.budget) or stop_code
                 spent = self._finish(
-                    session, run_id, called, "budget_exhausted", text, run, exhausted, stop_code
+                    session,
+                    run_id,
+                    called,
+                    "budget_exhausted",
+                    text,
+                    run,
+                    exhausted,
+                    stop_code,
+                    blank_continuations=used,
                 )
                 # The structured path ends a spent run exactly as send() does,
                 # in the structured shape, with no document.
@@ -1793,6 +1839,18 @@ class AgentRuntime:
             # The calls and items exactly as sealed above, the ones every
             # check read (the thread's own seal of this row is a no-op).
             row["tool_calls"] = sealed["tool_calls"]
+            # A BLANK step: a clean stop with nothing in it. Its
+            # row is KEPT, flagged for audit, beside the message content; the
+            # flag is honoured only because the runtime writes it.
+            blank = not failed_finish and blank_turns.is_blank(
+                finish_reason,
+                response.text,
+                response.tool_calls,
+                response.additional_content,
+                response.structured if schema is not None else None,
+            )
+            if blank:
+                row[blank_turns.ROW_BLANK] = True
             if requests:
                 row["harness_tool_names"] = [tool.name for tool in offered]
                 # The steps this run has used, children included, and what
@@ -1863,19 +1921,86 @@ class AgentRuntime:
                     "error" if finish_reason == "error" else "unknown"
                 )
 
+            empty = False
+            if not calls and blank:
+                # GATES, in this order. A cancel wins: the loop's
+                # own pre-step gate ends the run on it exactly as it ends any
+                # cancelled run, with no further request.
+                if run.ledger.exhaustion_code(run.budget) == "cancelled":
+                    continue
+                if used < limit and run.ledger.steps < run.budget.max_steps:
+                    used += 1
+                    # Observation only: a listener that raises is reported
+                    # by the event list and never stops the run. NO TEXT.
+                    self._emit(
+                        RunContinued(
+                            run_id=run_id,
+                            session_key=session.key(),
+                            reason=blank_turns.REASON,
+                            attempt=used,
+                            max=limit,
+                            parent_run_id=run.parent_run_id,
+                            root_run_id=run.root_run_id,
+                            at=_now(),
+                            harness_agent=session.agent,
+                        )
+                    )
+                    # The continuation: the mode's constant text, the
+                    # harness's own row (never the person's words). The next
+                    # step goes through the loop's normal gates.
+                    #
+                    # GUARDED: written only while the blank step is still the
+                    # thread's last row, in one write with that check. A row
+                    # another writer recorded since (a host, a listener)
+                    # might be a step it parked, and a user row written
+                    # after it would supersede it, denying its calls. Then
+                    # nothing is written and the loop's pre-step gates
+                    # decide (a parked step there stops the run).
+                    continuation = {
+                        "type": "user",
+                        "content": mode.continuation_text,
+                        blank_turns.ROW_ORIGIN: "harness",
+                        blank_turns.ROW_REASON: blank_turns.REASON,
+                    }
+
+                    def still_last(
+                        _rows: list[dict[str, Any]],
+                        positions: list[int],
+                        at: int = step_position,
+                        row: dict[str, Any] = continuation,
+                    ) -> list[dict[str, Any]] | None:
+                        return [row] if positions and positions[-1] == at else None
+
+                    _record_in_run(thread, [], run_id, still_last)
+                    continue
+                # Out of continuations, or of steps: the run ends EMPTY,
+                # visibly, never as a clean stop.
+                empty = True
+
             if not calls:
-                if schema is not None:
+                if schema is not None and not empty:
                     # Recorded first, then checked: the exchange happened either
                     # way, and a failure here fails the run through the caller's
-                    # except.
+                    # except. A blank document is never checked: the run is
+                    # empty, with no document.
                     self._assert_document(schema, response)
 
-                finished = self._finish(session, run_id, called, finish_reason, text, run, None)
+                finished = self._finish(
+                    session,
+                    run_id,
+                    called,
+                    run_outcome.legacy_finish(finish_reason, empty),
+                    text,
+                    run,
+                    None,
+                    empty=empty,
+                    blank_continuations=used,
+                )
 
                 if schema is None:
                     return finished
 
-                return _structured(finished, response.structured)
+                return _structured(finished, None if empty else response.structured)
 
             # The calls that need nobody run now, as in the reference, and their
             # results are recorded even when the step then stops for a person.
@@ -2016,6 +2141,7 @@ class AgentRuntime:
                         tool_calls=called,
                         finish_reason=why,
                         stopped_because=why,
+                        **_reported(why, used),
                     )
                     return ended if schema is None else _structured(ended, None)
                 listed = [
@@ -2034,6 +2160,7 @@ class AgentRuntime:
                     steps=run.ledger.steps,
                     tool_calls=called,
                     finish_reason="awaiting_approval",
+                    **_reported("awaiting_approval", used),
                     pending_approvals=listed,
                     decided_awaiting_resume=listed == [],
                 )
@@ -2662,7 +2789,13 @@ class AgentRuntime:
         run: RunContext,
         stopped_because: str | None,
         stopped_code: str | None = None,
+        *,
+        empty: bool = False,
+        blank_continuations: int = 0,
     ) -> AgentResponse:
+        """``finish_reason`` is the legacy string, already ``empty`` for a
+        run that ended on a blank end_turn."""
+        reported = _reported(finish_reason, blank_continuations, empty, stopped_code)
         session.complete_run(run_id, finish_reason, called)
         # G-360: when the run is over, the plan reads the thread it left.
         self._plans.after_turn(session)
@@ -2680,6 +2813,7 @@ class AgentRuntime:
                 cost_usd=None if run.ledger.unmetered_runs > 0 else run.ledger.cost_usd,
                 at=_now(),
                 harness_agent=session.agent,
+                **reported,
             )
         )
 
@@ -2691,6 +2825,7 @@ class AgentRuntime:
             finish_reason=finish_reason,
             stopped_because=stopped_because,
             stopped_code=stopped_code,
+            **reported,
         )
 
     def _settle_child(self, session: Session, run_id: str) -> None:
@@ -3060,9 +3195,31 @@ def _structured(response: AgentResponse, document: Any) -> StructuredAgentRespon
         pending_approvals=response.pending_approvals,
         stopped_because=response.stopped_because,
         stopped_code=response.stopped_code,
+        outcome=response.outcome,
+        stop_reason=response.stop_reason,
+        provider_stop_reason=response.provider_stop_reason,
+        blank_continuations=response.blank_continuations,
         decided_awaiting_resume=response.decided_awaiting_resume,
         structured=document,
     )
+
+
+def _reported(
+    finish_reason: str,
+    blank_continuations: int,
+    empty: bool = False,
+    stopped_code: str | None = None,
+) -> dict[str, Any]:
+    """How a run ended, as the response and ``RunFinished`` both report it
+    the same way. ``provider_stop_reason`` is None: this port's client contract
+    carries no raw provider response to read it from."""
+    outcome, stop_reason = run_outcome.report(finish_reason, empty, stopped_code)
+    return {
+        "outcome": outcome,
+        "stop_reason": stop_reason,
+        "provider_stop_reason": None,
+        "blank_continuations": blank_continuations,
+    }
 
 
 def _approval_expired(tool: str) -> str:
