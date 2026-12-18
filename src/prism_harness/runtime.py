@@ -8,6 +8,7 @@ import logging
 import math
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -740,7 +741,20 @@ class AgentRuntime:
             tool_names = stored_form(list(tool_names))
         if isinstance(prompt, str):
             prompt = stored_form(prompt)
-        with outside_any_start(), session.run_lease(self.lock_ttl(session), prompt != ""):
+        # A runner start takes the child's lease the way a resume does and
+        # never shares one: it never runs beside or inside another live run
+        # on the child, whatever the child's delegation step holds say.
+        # Refused ``child_busy`` before it writes anything or calls the model.
+        runner = self._trees.context_kind(context) == "runner"
+        with outside_any_start(), ExitStack() as held:
+            try:
+                held.enter_context(
+                    session.run_lease(self.lock_ttl(session), prompt != "", start=runner)
+                )
+            except HarnessError as error:
+                if runner and harness_code(error) == "run_live":
+                    raise StartRefused("child_busy", "denied") from None
+                raise
             return self._run_turn(session, prompt, tool_names, context, additional_content, schema)
 
     def offers_now(self, session: Session) -> frozenset[str]:

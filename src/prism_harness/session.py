@@ -1723,7 +1723,9 @@ class Session:
         return self._lock_store.with_lock(f"{self.key()}:cancel-lock", work, 10, 10)
 
     @contextmanager
-    def run_lease(self, ttl_seconds: float, new_message: bool = False) -> Iterator[None]:
+    def run_lease(
+        self, ttl_seconds: float, new_message: bool = False, start: bool = False
+    ) -> Iterator[None]:
         """Hold this session's RUN LEASE for a live turn (G-387 round 18,
         A10): ``<sessionKey>:lease`` = ``{"token", "run_id", "holder",
         "expires_at"}`` in the lock store, the key the G-414 fence and the
@@ -1741,11 +1743,19 @@ class Session:
         (:data:`~prism_harness.thread._CONCURRENT`). A nested turn on the same
         session in this context (a tool's own send) shares the outer turn's
         lease. Every write the runtime makes as its own while the lease is
-        held is fenced by it."""
+        held is fenced by it.
+
+        A subagent runner's START (``start``) takes the lease the way a resume
+        does and never shares one: another run's unexpired lease, or a turn
+        on this session in this context, refuses it ``run_live`` before it
+        writes anything."""
         held = _TURN_LEASES.get()
         if self.key() in held:
+            if start:
+                raise HarnessError.run_live()
             yield
             return
+        new_message = new_message and not start
         # The turns this one runs inside, root first: a subagent child's
         # writes need its parent's lease (and so on up) as well as its own.
         lease = _TurnLease(
