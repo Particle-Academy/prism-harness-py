@@ -56,6 +56,17 @@ _ID_FIELDS = {
     DECISION: ("approval_id",),
 }
 
+#: A row field whose values carry identifiers under other names than their
+#: kind's: a 0.1.0 request row's ``approvals`` are read by their ``id`` (as
+#: both the approval id and the call id).
+_FIELD_IDS = {
+    "approvals": ("id", "approval_id", "tool_call_id"),
+}
+
+#: A 0.1.0 result row (``type: tool_result`` with no ``tool_results`` list)
+#: carries its one result in its own fields, read by these names.
+_LEGACY_RESULT_IDS = ("tool_call_id", "name", "tool_call_result_id")
+
 
 def exact_text(value: Any, kind: str) -> str:
     """An identifier as it is accepted: exactly a ``str`` (``type(value) is
@@ -81,16 +92,30 @@ def stored_ids_exact(row: Any) -> None:
         listed = row.get(field)
         if isinstance(listed, list):
             for value in listed:
-                _exact_ids(value, kind)
+                _exact_ids(value, kind, _FIELD_IDS.get(field))
     single = row.get("tool_approval_response")
     if isinstance(single, dict):
         _exact_ids(single, DECISION)
     if row.get("type") == _DECISION_ROW:
         _exact_ids(row, DECISION)
+    if _legacy_result(row):
+        _exact_ids(row, TOOL_RESULT, _LEGACY_RESULT_IDS)
 
 
-def _exact_ids(value: Any, kind: str) -> None:
-    """Each identifier field ``value`` carries for ``kind``, as JSON reads
+def _legacy_result(row: dict[str, Any]) -> bool:
+    """Whether ``row`` is a 0.1.0 result row, as the readers take it: a
+    ``tool_result`` row with neither a ``tool_results`` nor a
+    ``tool_approval_responses`` list."""
+    return (
+        row.get("type") == "tool_result"
+        and not isinstance(row.get("tool_results"), list | tuple)
+        and not isinstance(row.get("tool_approval_responses"), list | tuple)
+    )
+
+
+def _exact_ids(value: Any, kind: str, names: tuple[str, ...] | None = None) -> None:
+    """Each identifier field ``value`` carries for ``kind`` (or the fields
+    ``names``, where its readers take them by other names), as JSON reads
     it, checked by :func:`exact_text` when present."""
     if not isinstance(value, dict):
         return
@@ -98,12 +123,12 @@ def _exact_ids(value: Any, kind: str) -> None:
         fields = dict(value) if type(value) is dict else dict(value.items())
     except (TypeError, ValueError):
         raise HarnessError.unserialisable_value() from None
-    for field in _ID_FIELDS.get(kind, ()):
+    for field in _ID_FIELDS.get(kind, ()) if names is None else names:
         if fields.get(field) is not None:
             exact_text(fields[field], kind)
 
 
-def checked_form(value: Any, kind: str) -> Any:
+def checked_form(value: Any, kind: str, names: tuple[str, ...] | None = None) -> Any:
     """``value``'s stored form (:func:`stored_form`), once its own reads are
     shown to agree with it: keys by iteration, values by ``[k]``, items by
     iteration and by index, and a scalar's ``==``, ``!=``, ``hash``, ``str``
@@ -112,7 +137,7 @@ def checked_form(value: Any, kind: str) -> Any:
     ``inconsistent_host_value`` naming ``kind``, never a value; an honest
     subclass (extra attributes, nothing overridden) passes. Its identifier
     fields are checked first: each present one must be an exact ``str``."""
-    _exact_ids(value, kind)
+    _exact_ids(value, kind, names)
     stored = entry_form(value)
     if not agrees(value, stored):
         raise HarnessError.inconsistent_host_value(kind)
@@ -135,7 +160,9 @@ def host_row(row: Any) -> Any:
     for field, kind in _ROW_VALUES:
         listed = fields.get(field)
         if isinstance(listed, list | tuple):
-            fields[field] = [checked_form(value, kind) for value in _as_json_reads(listed)]
+            fields[field] = [
+                checked_form(value, kind, _FIELD_IDS.get(field)) for value in _as_json_reads(listed)
+            ]
     # The singular decision a decision row may carry instead of the list:
     # checked as its siblings are, before it is flattened to its stored form.
     single = fields.get("tool_approval_response")
@@ -145,6 +172,9 @@ def host_row(row: Any) -> Any:
         # The row IS the decision: its approval id read as the readers read
         # it, before it is flattened to its stored form.
         _exact_ids(fields, DECISION)
+    if _legacy_result(fields):
+        # The row IS its one result: its ids read as the readers read them.
+        _exact_ids(fields, TOOL_RESULT, _LEGACY_RESULT_IDS)
     return entry_form(fields)
 
 

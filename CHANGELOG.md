@@ -71,8 +71,10 @@
   subclass that only adds attributes is taken as its plain value.
   Identifiers are stricter: each present id-like field (a tool call's id,
   name, result id and reasoning id; an approval request's approval id and
-  tool call id, also in a `tool_approval_request` row's `approvals`; a tool
-  result's tool call id, tool name and result id; a decision's approval id,
+  tool call id, also in a `tool_approval_request` row's `approvals`, read by
+  their `id` too; a tool result's tool call id, tool name and result id, also
+  a single-result `tool_result` row's own `tool_call_id`, `name` and
+  `tool_call_result_id`; a decision's approval id,
   listed, as a `tool_approval_response` row's own or as a row's single
   `tool_approval_response` field, in a row, from a model client, or passed to
   `record_approval` or `AgentRuntime.decide`) must be exactly a `str`.
