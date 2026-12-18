@@ -335,19 +335,31 @@ def test_a_host_rows_provider_tool_lists_not_for_its_own_calls_are_not_sent(case
             assert "provider_tool_calls" not in row["additional_content"], case
 
 
-def test_a_host_rows_provider_tool_lists_for_its_own_calls_are_sent() -> None:
-    own = {
+OWN_PROVIDER_TOOLS: dict[str, dict[str, Any]] = {
+    "calls and results": {
         "provider_tool_calls": [{"id": "h1", "type": "server_tool_use", "data": {}}],
         "provider_tool_results": [
             {"type": "web_fetch_tool_result", "tool_use_id": "h1", "content": {}}
         ],
-    }
+    },
+    "calls only": {"provider_tool_calls": [{"id": "h1", "type": "server_tool_use", "data": {}}]},
+    "results only": {
+        "provider_tool_results": [
+            {"type": "web_fetch_tool_result", "tool_use_id": "h1", "content": {}}
+        ]
+    },
+    "empty lists": {"provider_tool_calls": [], "provider_tool_results": []},
+}
+
+
+@pytest.mark.parametrize("case", sorted(OWN_PROVIDER_TOOLS))
+def test_a_host_rows_provider_tool_lists_are_not_sent_even_for_its_own_calls(case: str) -> None:
     rows: list[dict[str, Any]] = [
         {
             "type": "assistant",
             "content": "Checking.",
             "tool_calls": [{"id": "h1", "name": "shout", "arguments": {}}],
-            "additional_content": own,
+            "additional_content": {**OWN_PROVIDER_TOOLS[case], "note": "kept"},
         },
         {
             "type": "tool_result",
@@ -358,9 +370,12 @@ def test_a_host_rows_provider_tool_lists_for_its_own_calls_are_sent() -> None:
     ]
     requests = run_with(rows)
 
+    assert requests, case
     for sent in sent_rows(requests):
-        assert sent
-        assert all(row["additional_content"] == own for row in sent)
+        assert sent, case
+        for row in sent:
+            assert row["additional_content"] == {"note": "kept"}, case
+            assert [call["id"] for call in row["tool_calls"]] == ["h1"], case
 
 
 def test_a_row_the_harness_recorded_keeps_its_provider_tool_lists() -> None:
