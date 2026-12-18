@@ -525,6 +525,14 @@ runtime.complete_tool(session, capability, "the report")  # CompleteOutcome.OK
   against the same step cap. A turn sent under your own `RunContext` is
   settled but never resumed automatically: resume it with your context. A
   run with no steps left is settled and not resumed.
+- A turn runs as the `actor` you name on `send(..., actor=...)` (a non-empty
+  plain `str`; None, the default, is nobody). The turn that resumes after its
+  tools settle runs as whoever settled the last call: the `actor` named on
+  `complete_tool()` or `expire_pending_tools()`, and nobody when that was the
+  host, a completion after the deadline or an expiry anything else found.
+  The record of a held step keeps `resume.actor` (who the held turn ran as,
+  for you to read; never read back) and `resume.agent` (the named agent it
+  spends as, which must still be the session's for it to resume).
 - `expire_pending_tools(session)` settles calls past their deadline.
 - A waiting run is cancelled with the one durable cancel,
   `runtime.cancel(session, run_id)` (or `session.cancel(run_id)` from any
