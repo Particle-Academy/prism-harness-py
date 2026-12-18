@@ -63,6 +63,14 @@
   and an expiry anything else finds are the host's. An actor that is not a
   non-empty plain `str` is refused before anything is written (a `str`
   subclass with `inconsistent_host_value`).
+- `AgentRuntime.send()` takes a keyword-only `actor` (default None: nobody),
+  who the turn runs as, refused the same way when it is not a non-empty plain
+  `str`. A turn resumed after its pending tools settle runs as whoever
+  settled the last call through `complete_tool()` or `expire_pending_tools()`,
+  and as nobody when the host or an expiry did. A held step's resume record
+  keeps who its turn ran as under `actor` (never read back) and the named
+  agent it spends as under `agent` (renamed from `actor`; still checked
+  against the session's agent before a resume).
 
 - A durable, cross-process cancel: `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,

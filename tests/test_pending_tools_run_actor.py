@@ -169,7 +169,8 @@ def test_a_completion_that_also_expired_the_call_settled_last_resumes_as_nobody(
 
     class Two(Writer):
         def handle(self, args: dict[str, Any]) -> Any:
-            self.deadline = next(deadlines)
+            # The resumed turn's own call gets the usual deadline.
+            self.deadline = next(deadlines, 3600)
             return super().handle(args)
 
     writer = Two()
@@ -217,7 +218,7 @@ def test_a_send_actor_that_is_not_a_non_empty_plain_str_is_refused_before_anythi
     runtime, _writer, client = _twice(world)
 
     with pytest.raises((HarnessError, TypeError, ValueError)) as refused:
-        runtime.send(world.session, "go", actor=actor)  # type: ignore[arg-type]
+        runtime.send(world.session, "go", actor=actor)
 
     if isinstance(actor, _Name):
         assert isinstance(refused.value, HarnessError)

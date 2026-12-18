@@ -742,6 +742,8 @@ class AgentRuntime:
         tool_names: Sequence[str] | None = None,
         context: RunContext | None = None,
         additional_content: Sequence[object] = (),
+        *,
+        actor: str | None = None,
     ) -> AgentResponse:
         """Run a turn.
 
@@ -753,8 +755,18 @@ class AgentRuntime:
 
         ``additional_content`` is media sent with the prompt. See
         :func:`prism_harness.attachments.admit_attachments` for what is refused.
+
+        ``actor`` is WHO THE TURN RUNS AS, as the host authenticated it (None:
+        nobody). A turn that goes pending on a tool that outlasts it keeps it
+        in its resume record (``actor``; the agent it spends as is
+        ``agent``), never read back: the turn resumed once its tools settle
+        runs as whoever settled the last call. An actor that is not a
+        non-empty plain ``str`` is refused before anything is written.
         """
-        return self._turn(session, prompt, tool_names, context, additional_content)
+        run_actor = None if actor is None else _plain_actor(actor, "run actor")
+        return self._turn(
+            session, prompt, tool_names, context, additional_content, run_actor=run_actor
+        )
 
     def send_structured(
         self,
@@ -794,6 +806,28 @@ class AgentRuntime:
         return response
 
     def _turn(
+        self,
+        session: Session,
+        prompt: str,
+        tool_names: Sequence[str] | None = None,
+        context: RunContext | None = None,
+        additional_content: Sequence[object] = (),
+        schema: dict[str, Any] | None = None,
+        resume: Mapping[str, Any] | None = None,
+        run_actor: str | None = None,
+    ) -> AgentResponse:
+        """A turn, run as ``run_actor`` (None: nobody). Every turn sets its
+        own: a send made from inside another turn never runs as that turn's
+        actor."""
+        token = _RUN_ACTOR.set(run_actor)
+        try:
+            return self._turn_as_actor(
+                session, prompt, tool_names, context, additional_content, schema, resume
+            )
+        finally:
+            _RUN_ACTOR.reset(token)
+
+    def _turn_as_actor(
         self,
         session: Session,
         prompt: str,
@@ -3283,9 +3317,11 @@ class AgentRuntime:
 
     def _resume_facts(self, run: RunContext, run_id: str) -> dict[str, Any] | None:
         """What an automatic resume needs to continue this run as the SAME
-        run (R1): its actor, the steps and cost it has left (the offer is
-        the record's ``tool_names``), and, for this port's allowance, the
-        steps it used and its agent's spend. None when the run's context is
+        run (R1): the named agent it spends as (``agent``), the steps and
+        cost it has left (the offer is the record's ``tool_names``), and,
+        for this port's allowance, the steps it used and its agent's spend.
+        ``actor`` is who the turn ran as, kept for the host to read and never
+        read back: a resumed turn runs as whoever settled its last call. None when the run's context is
         not the runtime's own (a host context, a child, a fallback
         narrowing) or it has no recorded allowance: such a turn is settled
         and the resume left to the host."""
@@ -3301,7 +3337,8 @@ class AgentRuntime:
             return None
         cost = run.ledger.remaining_cost(run.budget)
         return {
-            "actor": run.agent,
+            "agent": run.agent,
+            "actor": _RUN_ACTOR.get(),
             "steps_left": max(0, int(at_park["left_at_park"])),
             "cost_left": cost,
             "steps_used": int(at_park["used_at_park"]),
@@ -3343,6 +3380,9 @@ class AgentRuntime:
         record asserts. An actor that is not a non-empty plain ``str`` is
         refused before anything is read or written."""
         by = _completing_actor(actor)
+        # Who the resumed turn runs as: the completer, unless the call this
+        # completion settled last expired (then nobody).
+        resumer: list[str | None] = [None if by == _HOST_ACTOR else by]
         if not well_formed(capability):
             return CompleteOutcome.UNKNOWN
         if isinstance(output, PendingTool):
@@ -3378,12 +3418,15 @@ class AgentRuntime:
                 # It completed nothing: the host's.
                 call["completed_by"] = _HOST_ACTOR
                 outcome = CompleteOutcome.EXPIRED
+                resumer[0] = None
             else:
                 call["status"], call["output"] = "done", text
                 call["completed_by"] = by
                 outcome = CompleteOutcome.OK
-            # Any other call found past its deadline here is the host's.
-            _expire_overdue(record, now)
+            # Any other call found past its deadline here is the host's, and
+            # a turn it settled last resumes as nobody.
+            if _expire_overdue(record, now) > 0:
+                resumer[0] = None
             return outcome, _settle_or_keep(live, record)
 
         events: list[PendingToolSettled] = []
@@ -3395,7 +3438,7 @@ class AgentRuntime:
         finally:
             self._announce_settled(session, events, closed)
         if settled is not None:
-            self._resume(session, settled)
+            self._resume(session, settled, resumer[0])
         return outcome
 
     def expire_pending_tools(self, session: Session, *, actor: str = "host") -> int:
@@ -3428,7 +3471,7 @@ class AgentRuntime:
         finally:
             self._announce_settled(session, events, closed)
         if settled is not None:
-            self._resume(session, settled)
+            self._resume(session, settled, None if by == _HOST_ACTOR else by)
         return count
 
     def settle_cancelled_tools(self, session: Session, run_id: str) -> None:
@@ -3580,8 +3623,11 @@ class AgentRuntime:
         value = self._settings(session).get("lock_wait", 0)
         return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
-    def _resume(self, session: Session, settled: Mapping[str, Any]) -> None:
-        """The turn continues as exactly an empty-prompt send, unless the
+    def _resume(
+        self, session: Session, settled: Mapping[str, Any], actor: str | None = None
+    ) -> None:
+        """The turn continues as exactly an empty-prompt send, run as
+        ``actor`` (whoever settled the last call; None: nobody), unless the
         held step asks a person, the run is a subagent child's (its parent
         decides), or the session's run is no longer that run awaiting tools."""
         facts = _resume_facts_of(settled.get("resume"), settled.get("tool_names"), session.agent)
@@ -3597,7 +3643,7 @@ class AgentRuntime:
         ):
             return
         try:
-            self._turn(session, "", resume=facts)
+            self._turn(session, "", resume=facts, run_actor=actor)
         except Exception as failure:  # noqa: BLE001 - reported; the result stays recorded
             logging.getLogger(__name__).warning(
                 "A turn resumed after its pending tools settled failed: %s.", class_label(failure)
@@ -3705,19 +3751,21 @@ _Unresolved = tuple[
 
 
 def _resume_facts_of(value: object, tool_names: object, actor: str | None) -> dict[str, Any] | None:
-    """The stored resume facts (R1), read strictly: ``actor`` (this
-    session's agent, or None), ``steps_left`` (at least one), ``cost_left``
-    (None or more than zero), the record's ``tool_names`` as the offer, and
-    this port's optional ``steps_used`` / ``agent_spend``. Anything else, or
-    nothing left: no automatic resume."""
-    known = {"actor", "steps_left", "cost_left", "steps_used", "agent_spend"}
+    """The stored resume facts (R1), read strictly: ``agent`` (this
+    session's named agent, or None), ``steps_left`` (at least one),
+    ``cost_left`` (None or more than zero), the record's ``tool_names`` as
+    the offer, and this port's optional ``steps_used`` / ``agent_spend``.
+    Anything else, or nothing left: no automatic resume. ``actor`` (who the
+    held turn ran as) may be there and is never read: the resumed turn runs
+    as whoever settled its last call."""
+    known = {"agent", "actor", "steps_left", "cost_left", "steps_used", "agent_spend"}
     if (
         not isinstance(value, Mapping)
-        or not {"actor", "steps_left", "cost_left"} <= set(value)
+        or not {"agent", "steps_left", "cost_left"} <= set(value)
         or not set(value) <= known
     ):
         return None
-    left, cost, who = value["steps_left"], value["cost_left"], value["actor"]
+    left, cost, who = value["steps_left"], value["cost_left"], value["agent"]
     used, spend = value.get("steps_used", 0), value.get("agent_spend")
     if (
         not isinstance(tool_names, list)
@@ -3778,6 +3826,10 @@ def _stripped_stop(stop: BaseException) -> BaseException:
 
 
 _R = TypeVar("_R")
+
+#: Who the turn running in this context runs as (None: nobody). Set by every
+#: turn for itself; kept in a held step's resume record, never read back.
+_RUN_ACTOR: ContextVar[str | None] = ContextVar("_RUN_ACTOR", default=None)
 
 #: The ``run.pending_tool_settled`` events of the held steps recorded in
 #: this context, collected under the session lock and announced by the entry
@@ -3846,16 +3898,21 @@ def _expire_overdue(record: dict[str, Any], now: int, expirer: str = _HOST_ACTOR
 
 
 def _completing_actor(actor: object) -> str:
-    """The actor a completing call names, as a plain ``str`` copy: a
-    non-empty exact ``str``. A ``str`` subclass (its reads may differ from
-    what would be stored) is refused ``inconsistent_host_value``; anything
-    else is refused as an invalid argument. Names no value."""
+    """The actor a completing call names (:func:`_plain_actor`)."""
+    return _plain_actor(actor, "completion actor")
+
+
+def _plain_actor(actor: object, kind: str) -> str:
+    """An actor the host names, as a plain ``str`` copy: a non-empty exact
+    ``str``. A ``str`` subclass (its reads may differ from what would be
+    stored) is refused ``inconsistent_host_value``; anything else is refused
+    as an invalid argument. Names no value."""
     if type(actor) is not str:
         if isinstance(actor, str):
-            raise HarnessError.inconsistent_host_value("completion actor")
-        raise TypeError("A completion actor must be a non-empty string.")
+            raise HarnessError.inconsistent_host_value(kind)
+        raise TypeError(f"A {kind} must be a non-empty string.")
     if actor == "":
-        raise ValueError("A completion actor must be a non-empty string.")
+        raise ValueError(f"A {kind} must be a non-empty string.")
     return str.__str__(actor)
 
 

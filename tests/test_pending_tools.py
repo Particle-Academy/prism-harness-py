@@ -1037,12 +1037,15 @@ def test_f11_a_run_with_no_task_identity_holds_no_claim() -> None:
     [
         None,
         "everything",
-        {"actor": None, "steps_left": -1, "cost_left": None},
-        {"actor": None, "steps_left": True, "cost_left": None},
-        {"actor": None, "steps_left": 0, "cost_left": None},
-        {"actor": None, "steps_left": 3, "cost_left": 0.0},
-        {"actor": 7, "steps_left": 3, "cost_left": None},
-        {"actor": "someone-else", "steps_left": 3, "cost_left": None},
+        {"agent": None, "steps_left": -1, "cost_left": None},
+        {"agent": None, "steps_left": True, "cost_left": None},
+        {"agent": None, "steps_left": 0, "cost_left": None},
+        {"agent": None, "steps_left": 3, "cost_left": 0.0},
+        {"agent": 7, "steps_left": 3, "cost_left": None},
+        {"agent": "someone-else", "steps_left": 3, "cost_left": None},
+        # The run actor is not the agent: a record naming none is refused.
+        {"actor": None, "steps_left": 3, "cost_left": None},
+        {"agent": None, "actor": None, "steps_left": 3, "cost_left": None, "extra": 1},
         {"steps_left": 3},
     ],
 )
@@ -1101,7 +1104,8 @@ def test_r1_the_resume_record_is_the_harness_shape() -> None:
     record = world.stored_record()
     assert record is not None
     assert record["tool_names"] == [DOC]
-    assert {"actor", "steps_left", "cost_left"} <= set(record["resume"])
+    assert {"agent", "actor", "steps_left", "cost_left"} <= set(record["resume"])
+    assert record["resume"]["agent"] is None
     assert record["resume"]["actor"] is None
     assert record["resume"]["steps_left"] == 1
     assert record["resume"]["cost_left"] is None
