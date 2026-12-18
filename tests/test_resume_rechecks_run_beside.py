@@ -28,6 +28,7 @@ from test_resume_rechecks_run import _turns_entered
 
 import prism_harness.runtime as runtime_module
 from prism_harness import AgentRuntime, CancelOutcome
+from prism_harness.attachments import admit_attachments
 from prism_harness.events import RunFailed, RunStarted
 
 INTERNAL = "_ResumeMovedOn"
@@ -65,7 +66,7 @@ class _TwoMessages:
         self.world, self.runtime = world, runtime
         self.n1_in, self.n1_go, self.n2_in, self.n2_go = (threading.Event() for _ in range(4))
         self.result: dict[str, Any] = {}
-        real = runtime_module.admit_attachments
+        real = admit_attachments
 
         def paused(prompt: str, content: Any) -> Any:
             if prompt == "n1":
