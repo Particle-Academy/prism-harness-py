@@ -414,7 +414,8 @@ def _ordered_with(key: Any) -> Any:
     _INNER.clear()
     _INNER.append(1)
     ordered: OrderedDict[Any, Any] = OrderedDict()
-    ordered[key] = _INNER
+    ordered[key] = _INNER  # storing it runs the key's own hash once
+    _INNER[:] = [1]
     _HashingKey.ran = _ComparingKey.ran = _NotStr.ran = 0
     return ordered
 
@@ -433,7 +434,7 @@ def test_an_ordered_mapping_is_copied_without_running_its_keys_own_code(key: Any
 def test_an_ordered_mapping_with_a_pair_outside_its_own_order_is_refused() -> None:
     from prism_harness.runtime import _storage_copy
 
-    ordered = OrderedDict(a=1)
+    ordered: OrderedDict[str, Any] = OrderedDict(a=1)
     dict.__setitem__(ordered, "secret", MARK)
     with pytest.raises(TypeError):
         _storage_copy(ordered)
@@ -447,7 +448,7 @@ def test_an_ordered_mapping_with_a_pair_outside_its_own_order_is_refused() -> No
 
 
 def _hidden_pair() -> Any:
-    ordered = OrderedDict(a=1)
+    ordered: OrderedDict[str, Any] = OrderedDict(a=1)
     dict.__setitem__(ordered, "secret", MARK)
     return ordered
 
