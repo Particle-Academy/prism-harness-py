@@ -570,6 +570,14 @@
 - Reading a long thread is linear: one index per read, and a resume reads the
   thread a bounded number of times.
 
+### Fixed
+
+- A decision applies only to the call it was recorded for. A step whose
+  approval request reuses an earlier approval id for another call is treated
+  as undecided: the turn that writes it parks, no decision can be recorded
+  for it under that id, and a resume answers it "No approval response
+  provided" without running it.
+
 ### Parity
 
 - harness-plans 0.1.9: the `step_allowance` op (hpl-0072..hpl-0083) runs
