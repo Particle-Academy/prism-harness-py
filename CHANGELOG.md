@@ -122,7 +122,9 @@
   with its call wherever the call's id (or its call id) repeats anywhere in
   the request, in another step as well as its own; replayed provider content
   that holds no call counts by its id and call id, and a result naming it is
-  compared with its stored name and arguments. Only an id that appears once
+  compared with its stored name and arguments. A call with no call id counts
+  by its own id, the call id it is sent with; ids and call ids are counted
+  apart. Only an id that appears once
   in the whole request leaves its result uncompared. A refused request sends
   nothing; a call its turn already ran (an approved call a resume acted on)
   is recorded, so a retry or a later resume never runs it again.

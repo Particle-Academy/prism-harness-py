@@ -93,7 +93,8 @@ def with_wire_ids(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     ids, call_ids = _request_counts(rows)
 
     def repeats(id_: str, result_id: str | None) -> bool:
-        return ids.get(id_, 0) > 1 or (result_id is not None and call_ids.get(result_id, 0) > 1)
+        # A call with no result id is sent with its own id as its call id.
+        return ids.get(id_, 0) > 1 or call_ids.get(id_ if result_id is None else result_id, 0) > 1
 
     used: set[str] = set()
 
@@ -262,7 +263,8 @@ def with_wire_ids(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _request_counts(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, int], dict[str, int]]:
-    """How many calls of the whole request hold each id, and each result id,
+    """How many calls of the whole request hold each id, and each result id
+    (a call with none counted by its own id, the call id it is sent with),
     every row counted; replayed content that holds no call counts as a call,
     by its id and, a Responses item, its call_id."""
     ids: dict[str, int] = {}
@@ -275,8 +277,10 @@ def _request_counts(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, int], 
             if not isinstance(call, dict) or not isinstance(call.get("id"), str):
                 continue
             ids[call["id"]] = ids.get(call["id"], 0) + 1
-            if isinstance(call.get("result_id"), str):
-                call_ids[call["result_id"]] = call_ids.get(call["result_id"], 0) + 1
+            # A call with no result id is sent with its own id as its call id
+            # (a Responses call_id); ids and call ids are counted apart.
+            result_id = call["result_id"] if isinstance(call.get("result_id"), str) else call["id"]
+            call_ids[result_id] = call_ids.get(result_id, 0) + 1
         for entry in _unheld(row):
             ids[entry.id] = ids.get(entry.id, 0) + 1
             if entry.call_id is not None:
