@@ -406,13 +406,11 @@ marker.
 An object at any depth of `additional_content` (inside an item, inside a
 wrapper item, or under any other key) that names a malformed call, by any
 text in it outside its argument fields, keeps only its identity keys
-(`type`, `id`, `call_id`, `name`, `status`) and its argument fields
-(`arguments`, `input`, `partial_json`, `args`, `parameters`, and a
-`function`'s `name` and `arguments`), each argument field as the marker
-text; every other key of it is dropped, and every call it names is refused
-with it. Everything else in `additional_content` beyond `output_items`,
-`content_blocks` and `tool_calls` is persisted exactly as
-supplied, free text included. Do not put raw provider responses there;
+(`type`, `id`, `call_id`, `name`, `status`, `tool_use_id`) and its `input`
+or `arguments`, as the marker text; every other key of it is dropped, and
+every call it names is refused with it. Everything else in
+`additional_content` beyond `output_items`, `content_blocks` and
+`tool_calls` is persisted exactly as supplied, free text included. Do not put raw provider responses there;
 text outside an argument field is kept as it came. Your model client
 builds the runtime's rows, so this applies to what it returns in
 `LlmResponse.additional_content`, as well as to what a host records.

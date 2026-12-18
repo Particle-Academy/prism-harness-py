@@ -100,12 +100,10 @@
 - A refused call's provider items are stored sealed at every depth: an
   object anywhere in a row's `additional_content` (inside an item, inside a
   wrapper item, or under any other key) that names the call keeps only its
-  identity keys (`type`, `id`, `call_id`, `name`, `status`) and its argument
-  fields (`arguments`, `input`, `partial_json`, `args`, `parameters`, and a
-  `function`'s `name` and `arguments`), each argument field as the marker
-  text `"]"`; every other key is dropped, and every call such an object
-  names is refused with it. Rows whose calls all run are stored exactly as
-  before.
+  identity keys (`type`, `id`, `call_id`, `name`, `status`, `tool_use_id`)
+  and its `input` or `arguments`, stored as the marker text `"]"`; every
+  other key is dropped, and every call such an object names is refused
+  with it. Rows whose calls all run are stored exactly as before.
 
 - A mode, or a send's own tool list, that names a tool no source supplies
   now offers the tools that are supplied, as the reference does. It raised

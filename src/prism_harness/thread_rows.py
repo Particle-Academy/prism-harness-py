@@ -691,27 +691,21 @@ def _sealed_at_depth(value: Any, marked: Collection[str]) -> Any:
 
 def _sealed_form(value: dict[str, Any]) -> dict[str, Any]:
     """An item naming a refused call as it is stored: its identity keys
-    (:data:`_IDENTITY_KEYS`) as given, each argument key as the marker (a
-    ``function`` keeps its ``name``, and its ``arguments`` as the marker),
-    and nothing else."""
-    out: dict[str, Any] = {}
-    for key, entry in value.items():
-        if key in _IDENTITY_KEYS:
-            out[key] = entry
-        elif key in _SEALED_KEYS:
-            out[key] = UNUSABLE_ARGUMENTS_RECORD
-        elif key == "function" and isinstance(entry, dict):
-            function: dict[str, Any] = {}
-            if "name" in entry:
-                function["name"] = entry["name"]
-            if "arguments" in entry:
-                function["arguments"] = UNUSABLE_ARGUMENTS_RECORD
-            out[key] = function
-    return out
+    (:data:`_IDENTITY_KEYS`) as given, its ``input`` (an Anthropic tool use)
+    or ``arguments`` (a Responses function call) as the marker TEXT, never
+    an object, and nothing else, at any depth."""
+    return {
+        key: entry if key in _IDENTITY_KEYS else UNUSABLE_ARGUMENTS_RECORD
+        for key, entry in value.items()
+        if key in _IDENTITY_KEYS or key in _MARKED_KEYS
+    }
 
 
 #: The keys an item naming a refused call keeps as given.
-_IDENTITY_KEYS = frozenset(("type", "id", "call_id", "name", "status"))
+_IDENTITY_KEYS = frozenset(("type", "id", "call_id", "name", "status", "tool_use_id"))
+
+#: The keys an item naming a refused call keeps as the marker text.
+_MARKED_KEYS = frozenset(("input", "arguments"))
 
 
 def _is_own_item(value: Mapping[str, Any]) -> bool:
