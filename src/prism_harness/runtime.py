@@ -6,9 +6,12 @@ import functools
 import json
 import logging
 import math
+import re
 import uuid
+import warnings
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -17,8 +20,10 @@ from prism_harness.address import validate_agent
 from prism_harness.attachments import admit_attachments
 from prism_harness.errors import HarnessError
 from prism_harness.events import (
+    CacheMarksDropped,
     HarnessEvent,
     HarnessEvents,
+    ProviderCacheMarksDropped,
     RunFailed,
     RunFinished,
     RunStarted,
@@ -43,6 +48,17 @@ from prism_harness.plain import (
 from prism_harness.plans import budget as plan_budget
 from prism_harness.plans.refusal import PlanRefused
 from prism_harness.plans.service import Plans
+from prism_harness.prompt_cache import (
+    build_prompt_layout,
+    context_index,
+    host_marks_from_options,
+    refuse_sensitive_marks,
+)
+from prism_harness.provider_tools import (
+    provider_tool_marks,
+    provider_tools_for_run,
+    provider_tools_within,
+)
 from prism_harness.run_budgets import allowance, fail_closed, steps_used
 from prism_harness.run_starts import StartRefused, gate
 from prism_harness.run_trees import RunTrees, kept_refs, saved_refs
@@ -170,6 +186,38 @@ class LlmRequest:
     #: what it parsed as ``structured``; the harness checks that against this
     #: same schema before the caller sees it.
     schema: dict[str, Any] | None = None
+    #: How to lay the request out for the provider's prompt cache,
+    #: the same JSON the PHP reference's ``PromptLayout::toArray()`` returns:
+    #: ``systemBlocks`` (send these as the system prompt, block #1 marked with
+    #: its ``cacheTtl`` where the provider takes marks), ``contextMessages``
+    #: (system messages to insert at ``context_index``), ``conversationMark``
+    #: (Anthropic's top-level automatic ``cache_control``), ``promptCacheKey``
+    #: (OpenAI/Mistral ``prompt_cache_key``) and ``dropped``.
+    #:
+    #: A client that reads ``layout`` sends ``systemBlocks`` INSTEAD of
+    #: ``system_prompt`` and counts any cache mark of its own against
+    #: Anthropic's four. A client that predates it reads ``system_prompt`` and
+    #: is unchanged. None only for a request built outside the runtime.
+    layout: dict[str, Any] | None = None
+    #: Where ``layout['contextMessages']`` go in ``messages``: after the last
+    #: user message. None when there are none to insert there.
+    context_index: int | None = None
+    #: What Prism core drops from this request before it is sent, heard by
+    #: the harness. A client built on prism-ai-core passes it to the pending
+    #: request's ``with_on_cache_marks_dropped()``; each report becomes one
+    #: :class:`~prism_harness.events.ProviderCacheMarksDropped`. It never
+    #: raises for a listener, so it never stops the request. A client that
+    #: ignores it is unchanged. None only for a request built outside the
+    #: runtime.
+    on_cache_marks_dropped: Callable[[Sequence[Any]], None] | None = field(
+        default=None, repr=False, compare=False
+    )
+    #: The mode's provider tools, narrowed by the session: plain
+    #: ``{"type", "name", "options"}`` maps, in the mode's order. Empty unless
+    #: the mode declares some. A client passes them to its provider call (for
+    #: prism-py, ``with_provider_tools()``), and counts no ``cache_control`` in
+    #: their options twice: the layout already did.
+    provider_tools: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def max_output_tokens(self) -> int | None:
@@ -265,6 +313,63 @@ _TURN_RUN: ContextVar[tuple[str, RunContext, str] | None] = ContextVar(
 )
 
 
+#: The session key of the turn whose tools are running in this context, and
+#: the provider tools that turn sends, whole: a subagent child it starts sends
+#: only the same tools (type, name and options) among them.
+_TURN_PROVIDER_TOOLS: ContextVar[tuple[str, list[dict[str, Any]]] | None] = ContextVar(
+    "prism_harness_turn_provider_tools", default=None
+)
+
+
+#: A code: letters, digits and ``_ . : -``, 1 to 128 of them, as a block type
+#: or a tool call id is. The same pattern in every language.
+_DROP_CODE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+
+def _drop_code(value: object) -> str | None:
+    """``value`` when it is a ``str`` that is a code, otherwise None."""
+    return value if type(value) is str and _DROP_CODE.fullmatch(value) else None
+
+
+def _core_mark(mark: object) -> dict[str, Any] | None:
+    """One mark core reported dropping, as the event carries it, or None when
+    it is not core's shape.
+
+    Core's keys only, in core's order for the kind: ``{origin, reason, type,
+    id, step}`` for a mark from tool output, ``{origin, location, reason,
+    step}`` for a breakpoint. So nothing else a client passes on, tool output
+    included, reaches a listener.
+
+    Codes only, as the reference does (:func:`_drop_code`): ``type``, ``id``
+    and ``location`` come from a replayed row, so each is kept only when it is
+    a code and is None otherwise; a mark whose ``origin`` or ``reason`` is not
+    a code is left out. ``step`` is an ``int`` of zero or more, exactly (a
+    subclass, a bool included, is not core's); a missing ``step`` is 0, as
+    core delivers it. Never raises: it runs inside core's send, where a raise
+    would stop the request.
+    """
+    try:
+        to_dict = getattr(mark, "to_dict", None)
+        if not callable(to_dict):
+            return None
+        given = to_dict()
+        if not isinstance(given, Mapping):
+            return None
+        step = given.get("step", 0)
+        origin = _drop_code(given.get("origin"))
+        reason = _drop_code(given.get("reason"))
+        if type(step) is not int or step < 0 or origin is None or reason is None:
+            return None
+        if origin == "tool_output":
+            kind = _drop_code(given.get("type"))
+            call = _drop_code(given.get("id"))
+            return {"origin": origin, "reason": reason, "type": kind, "id": call, "step": step}
+        location = _drop_code(given.get("location"))
+        return {"origin": origin, "location": location, "reason": reason, "step": step}
+    except Exception:  # noqa: BLE001 - a value whose reads raise is not core's mark
+        return None
+
+
 def current_turn_run_id(session_key: str) -> str | None:
     """The run id of the turn on that session whose tools are running now, or
     None outside one. Internal: the subagent runner marks the context it starts
@@ -273,6 +378,16 @@ def current_turn_run_id(session_key: str) -> str | None:
     if turn is None or turn[0] != session_key:
         return None
     return turn[2]
+
+
+def current_turn_provider_tools(session_key: str) -> list[dict[str, Any]] | None:
+    """The provider tools the turn on that session whose tools are running now
+    sends, as copies, or None outside one. Internal: the subagent runner hands
+    them to the child's start, which keeps the child within them."""
+    turn = _TURN_PROVIDER_TOOLS.get()
+    if turn is None or turn[0] != session_key:
+        return None
+    return deepcopy(turn[1])
 
 
 def current_turn_run(session_key: str | None = None) -> RunContext | None:
@@ -771,12 +886,14 @@ class AgentRuntime:
         # binding it states for that turn; it is never saved. The rule is
         # binding_route(), the one the harness-plans corpus pins.
         saved_binding = ChildBinding.from_row(session.child_binding())
+        paused_row_binding = False
         if saved_binding is None and not session.child_provisional():
             # A runner start's records are absent until its task row (G-387
             # round 9), and so is anything older they replaced: never read
             # back from a paused row instead.
             tail = paused_approval_row(history)
             saved_binding = ChildBinding.from_row(tail.get("harness_binding")) if tail else None
+            paused_row_binding = saved_binding is not None and session.child_binding() is None
         route = binding_route(
             self._trees.binding_context_kind(context),
             context is not None and context.binding is not None,
@@ -800,6 +917,27 @@ class AgentRuntime:
                 run.agent, *carried_agent_spend(paused["harness_agent_spend"])
             )
         provider, model = self._binding(session, mode, run)
+        # The run's provider tools, refused here when the session names one its
+        # mode does not declare: before a run row, a start or a thread row is
+        # written.
+        # A subagent's run then keeps only those the run that started it sent:
+        # given on the start when the runner starts it, else as a start saved
+        # them on the child (a new message, a resume), so no later turn on the
+        # child sends one its parent did not. Unbounded (None) only for a
+        # session the runner never started: a runner start with no calling
+        # turn, and a child whose binding is read off its paused row, with no
+        # bound saved, get none.
+        start_tools = start.get("provider_tools") if start is not None else None
+        provider_tool_bound: list[dict[str, Any]] | None = (
+            [dict(tool) for tool in start_tools]
+            if isinstance(start_tools, list)
+            else session.child_provider_tools()
+        )
+        if provider_tool_bound is None and (start is not None or paused_row_binding):
+            provider_tool_bound = []
+        provider_tools = provider_tools_within(
+            provider_tools_for_run(mode, session.provider_tools()), provider_tool_bound
+        )
         thread = session.thread()
 
         if kind != "runner" and run.too_deep():
@@ -814,7 +952,15 @@ class AgentRuntime:
         # child's records in one locked write. A refusal writes nothing.
         started = (
             self._start_child(
-                session, mode, run, run_id, member, context, prompt, start or {}, runner_binding
+                session,
+                mode,
+                run,
+                run_id,
+                member,
+                context,
+                prompt,
+                {**(start or {}), "provider_tools": provider_tool_bound},
+                runner_binding,
             )
             if kind == "runner"
             else None
@@ -854,6 +1000,7 @@ class AgentRuntime:
             raise
 
         turn_token = None
+        tools_token = None
         # Set at the task-row write itself: the in-memory fact that the
         # start's task row is in the thread (G-387 round 13). Read before any
         # undo, never a store read.
@@ -889,6 +1036,16 @@ class AgentRuntime:
                 if plan_context == ""
                 else "\n\n".join(part for part in (mode.system_prompt, plan_context) if part)
             )
+            # Refused before anything is recorded when the session
+            # asks for more caching than the mode allows.
+            cache_policy = mode.cache.narrowed_by(session.cache_policy())
+            # A ``cache_control`` in a provider tool's options is a host mark
+            # at the tools level, which renders first.
+            host_marks = [
+                *provider_tool_marks(provider_tools),
+                *host_marks_from_options(mode.provider_options),
+            ]
+            refuse_sensitive_marks(provider, mode.sensitive, host_marks)
             if session.agent is None and not self._narrow_requested_tools:
                 resolved = self._tools.resolve(
                     list(tool_names) if tool_names else mode.tools, session
@@ -1021,6 +1178,7 @@ class AgentRuntime:
             # From here every tool the turn runs, a subagent included, runs
             # under this run context (G-366).
             turn_token = _TURN_RUN.set((session.key(), run, run_id))
+            tools_token = _TURN_PROVIDER_TOOLS.set((session.key(), deepcopy(provider_tools)))
             # A step with NO trusted offer (a host's, an older worker's): every
             # tool its approval requests name is offered PERSON-GATED for the
             # whole resumed run, resolution and continuation alike (G-387
@@ -1092,6 +1250,37 @@ class AgentRuntime:
                 return unsupplied
 
             called: list[str] = []
+            # Laid out once per run, after the offer is final. The
+            # plan context is Volatile; the policy is the mode's, narrowed by
+            # the session.
+            layout = build_prompt_layout(
+                provider,
+                model,
+                mode.system_prompt,
+                [] if plan_context == "" else [{"text": plan_context, "stable": False}],
+                cache_policy,
+                [tool.name for tool in offered],
+                host_marks,
+                mode.context_position,
+                prompt != "",
+                mode.sensitive,
+            )
+            # Once per run, as the reference: the layout is laid out once per
+            # run and each request gets a copy. Codes only, never prompt text.
+            if layout["dropped"]:
+                self._emit(
+                    CacheMarksDropped(
+                        session_key=session.key(),
+                        run_id=run_id,
+                        provider=provider,
+                        model=model,
+                        dropped=[
+                            {"mark": drop["mark"], "reason": drop["reason"]}
+                            for drop in layout["dropped"]
+                        ],
+                        harness_agent=session.agent,
+                    )
+                )
 
             if started is None and (run.ledger.cancelled or _time_spent(run)):
                 # A cancelled tree, or a context whose time is spent, acts on
@@ -1114,6 +1303,8 @@ class AgentRuntime:
                     schema,
                     system_prompt,
                     plan_gates,
+                    layout=layout,
+                    provider_tools=provider_tools,
                     person_gated=person_gated,
                 )
 
@@ -1198,6 +1389,8 @@ class AgentRuntime:
                 system_prompt,
                 plan_gates,
                 read_rows=len(stored),
+                layout=layout,
+                provider_tools=provider_tools,
                 person_gated=person_gated,
             )
         except Exception as error:
@@ -1284,6 +1477,8 @@ class AgentRuntime:
             )
             raise
         finally:
+            if tools_token is not None:
+                _TURN_PROVIDER_TOOLS.reset(tools_token)
             if turn_token is not None:
                 _TURN_RUN.reset(turn_token)
             leave_own()
@@ -1392,6 +1587,7 @@ class AgentRuntime:
                     refs,
                     mode.name,
                     recheck,
+                    start.get("provider_tools"),
                 )
         except HarnessError as error:
             self._trees.release_start(session, member, run_id)
@@ -1645,6 +1841,8 @@ class AgentRuntime:
         system_prompt: str | None = None,
         plan_gates: Mapping[str, PlanTool] | None = None,
         read_rows: int | None = None,
+        layout: dict[str, Any] | None = None,
+        provider_tools: Sequence[Mapping[str, Any]] = (),
         person_gated: frozenset[str] = frozenset(),
     ) -> AgentResponse:
         """``read_rows``: how many rows the thread held when the run read its
@@ -1696,14 +1894,25 @@ class AgentRuntime:
                     raise HarnessError.parked_elsewhere()
 
             renew_turn_leases(run_id)  # before each model step (A10)
+            messages = placed_view(rows)
+            # One hook per request, closed once the model call settles: a
+            # call to it after that reports nothing.
+            dropped_marks, close_drops = self._provider_drops(session, run_id, provider, model)
             request = LlmRequest(
                 system_prompt=mode.system_prompt if system_prompt is None else system_prompt,
-                messages=placed_view(rows),
+                messages=messages,
                 tools=offered,
                 provider=provider,
                 model=model,
                 provider_options=mode.provider_options,
                 schema=schema,
+                # Each request its own copy: a client that edits the layout it
+                # was handed never changes a later step of the same run.
+                layout=None if layout is None else deepcopy(layout),
+                # Each request its own copy, as the layout.
+                provider_tools=deepcopy([dict(tool) for tool in provider_tools]),
+                context_index=None if layout is None else context_index(layout, messages),
+                on_cache_marks_dropped=dropped_marks,
             )
             if run.budget.max_output_tokens_per_call is not None:
                 object.__setattr__(
@@ -1711,7 +1920,10 @@ class AgentRuntime:
                 )
             # The client's calls, copied once to plain data: every check, the
             # run and the write use only the copy (round 18).
-            response = _plain_response(self._client(request))
+            try:
+                response = _plain_response(self._client(request))
+            finally:
+                close_drops()
 
             run.ledger.record_steps(1)
             run.ledger.record_cost(response.cost_usd, run.agent)
@@ -2708,6 +2920,58 @@ class AgentRuntime:
             logging.getLogger(__name__).warning(
                 "A child step count update failed: %s.", class_label(failure)
             )
+
+    def _provider_drops(
+        self, session: Session, run_id: str, provider: str, model: str
+    ) -> tuple[Callable[[Sequence[Any]], None], Callable[[], None]]:
+        """What core drops from one request of this run, passed on to the host
+        (:class:`ProviderCacheMarksDropped`), and the call that closes it.
+
+        Core's report, once per report: each mark of core's shape
+        (:func:`_core_mark`), the rest left out, and nothing when none is left.
+        The event's ``step`` is the lowest step among the marks passed on. Core calls this
+        before the request is sent and a hook that raises would stop the send,
+        so nothing here raises: a failure is warned about by class name only,
+        and a listener's by :meth:`HarnessEvents.emit`. Once closed, after the
+        model call settles, it reports nothing."""
+        session_key = session.key()
+        agent = session.agent
+        live = [True]
+
+        def heard(dropped: Sequence[Any]) -> None:
+            if not live[0]:
+                return
+            try:
+                if not isinstance(dropped, (list, tuple)):
+                    return
+                marks = [mark for mark in map(_core_mark, dropped) if mark is not None]
+                if not marks:
+                    return
+                self._emit(
+                    ProviderCacheMarksDropped(
+                        run_id=run_id,
+                        session_key=session_key,
+                        provider=provider,
+                        model=model,
+                        step=min(mark["step"] for mark in marks),
+                        marks=marks,
+                        harness_agent=agent,
+                    )
+                )
+            except Exception as failure:  # noqa: BLE001 - the request is still sent
+                try:
+                    warnings.warn(
+                        "prism-harness could not report the cache marks core dropped: "
+                        f"{class_label(failure)}.",
+                        stacklevel=2,
+                    )
+                except Exception:  # noqa: BLE001, S110 - warnings as errors; the request goes on
+                    pass
+
+        def close() -> None:
+            live[0] = False
+
+        return heard, close
 
     def _emit(self, event: HarnessEvent) -> None:
         if self._events is not None:

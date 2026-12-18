@@ -210,8 +210,34 @@ def host_row(row: Any) -> Any:
     if _legacy_result(fields):
         # The row IS its one result: its ids read as the readers read them.
         _exact_ids(fields, TOOL_RESULT, _LEGACY_RESULT_IDS)
+    # Read ONCE, as JSON reads it, to plain containers: the check below and
+    # the stored form both use this copy (its scalars kept as given, so an
+    # identifier that is not exactly a str is still refused).
+    extra = fields.get("additional_content")
+    if isinstance(extra, dict):
+        fields["additional_content"] = read_once(extra)
     _provider_item_ids_exact(fields)
     return entry_form(fields)
+
+
+def read_once(value: Any) -> Any:
+    """``value``'s containers copied to plain ``dict`` and ``list``, each read
+    once as JSON reads it (a ``dict`` subclass through ``items()``, a list or
+    tuple through its storage); every other value is kept as given, for
+    :func:`entry_form` to store or refuse."""
+    try:
+        return _copied(value)
+    except (TypeError, ValueError, RecursionError):
+        raise HarnessError.unserialisable_value() from None
+
+
+def _copied(value: Any) -> Any:
+    if isinstance(value, dict):
+        pairs = dict.items(value) if type(value) is dict else value.items()
+        return {key: _copied(item) for key, item in list(pairs)}
+    if isinstance(value, list | tuple):
+        return [_copied(item) for item in _as_json_reads(value)]
+    return value
 
 
 def entry_form(value: Any) -> Any:
