@@ -519,7 +519,9 @@ class HarnessError(Exception):
     @classmethod
     def duplicate_tool_call_id(cls) -> HarnessError:
         """A tool result in a request cannot be paired with exactly one call
-        (:mod:`prism_harness.wire_ids`): nothing was sent. Core's text for the
+        (:mod:`prism_harness.wire_ids`): the request was not sent. A call the
+        turn ran before the request was built (an approved call a resume acted
+        on) is recorded, so a retry never runs it again. Core's text for the
         same refusal."""
         return cls(
             ErrorCode.DUPLICATE_TOOL_CALL_ID,

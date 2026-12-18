@@ -866,3 +866,56 @@ def test_a_model_steps_replayed_block_holding_no_call_counts_at_the_seam(stated:
     else:
         rig.agent.send(rig.session, "next")
         assert len(rig.requests) == sent + 1
+
+
+def test_a_call_run_by_a_refused_turn_is_recorded_and_never_runs_again() -> None:
+    """A refused turn sends nothing, and a call it ran is recorded: the
+    approved sibling runs once, its turn is then refused (a host's result for
+    the reused id states the earlier call's arguments), and neither a second
+    resume nor a new message runs it again."""
+    booked: list[dict[str, Any]] = []
+
+    class Book:
+        name = "book"
+
+        def handle(self, args: dict[str, Any]) -> Any:
+            booked.append(dict(args))
+            return f"booked {args.get('city')}"
+
+    rig = Rig(
+        [
+            step(LlmToolCall("c1", "book", {"city": "Paris"})),
+            step(
+                LlmToolCall("c1", "book", {"city": "Rome"}),
+                LlmToolCall("b1", "book", {"city": "Oslo"}),
+            ),
+        ],
+        gated=("book",),
+        extra=(Book(),),
+    )
+    first = rig.agent.send(rig.session, "Paris, then Rome and Oslo?")
+    record_approval(rig.session, first.pending_approvals[0].id, True)
+    parked = rig.agent.send(rig.session, "")
+    assert parked.finish_reason == "awaiting_approval"
+    assert booked == [{"city": "Paris"}]
+    sibling = next(p for p in parked.pending_approvals if p.arguments == {"city": "Oslo"})
+    # A host answers the reused id with the EARLIER call's arguments.
+    rig.session.thread().record([results([("c1", "book", "Paris")])])
+    record_approval(rig.session, sibling.id, True)
+    sent = len(rig.requests)
+
+    for prompt in ("", "", "Something else."):
+        with pytest.raises(HarnessError) as refused:
+            rig.agent.send(rig.session, prompt)
+        assert refused.value.code == "duplicate_tool_call_id"
+
+    assert len(rig.requests) == sent
+    assert booked == [{"city": "Paris"}, {"city": "Oslo"}]
+    stored = [
+        result["result"]
+        for entry in rig.session.thread().messages()
+        if entry.message.get("type") == "tool_result"
+        for result in entry.message.get("tool_results") or []
+        if result.get("tool_call_id") == "b1"
+    ]
+    assert stored == ["booked Oslo"]

@@ -1270,16 +1270,48 @@ def check(case: Case) -> list[str]:
             # its tool name as stored and paired in order; where it carries
             # arguments that contradict that call, the request is refused
             # before anything is sent. Arguments never place a result, so the
-            # refusal is the expected outcome, read from the input only. The
-            # refused turn sent nothing and ran nothing.
+            # refusal is the expected outcome, read from the input only. What
+            # is claimed of a refused turn: it sent nothing, and any call it
+            # ran is recorded, so a retry never runs it again.
             if error.code != "duplicate_tool_call_id" or not forged_into_repeated_id(case):
                 raise
-            left = REFUSED_TURN.get(id(error))
-            broken = [] if left == (0, 0) else [f"refused turn left {left}: {error}"]
+            broken = refused_turn_holds(session, runtime, ran, REFUSED_TURN.get(id(error)))
             ACCEPTED_REFUSALS.append(case.seed)
     return (
         broken + replayed_twice(requests) + sent_unanswered(requests) + calls_sent_twice(requests)
     )
+
+
+def refused_turn_holds(
+    session: Session,
+    runtime: AgentRuntime,
+    ran: list[tuple[str, str]],
+    left: tuple[int, int] | None,
+) -> list[str]:
+    """What a refused turn must hold: it sent nothing, and every call it ran
+    is recorded, so one more resume (refused or not) runs none of them again."""
+    if left is None:
+        return ["refused turn not counted"]
+    broken = [] if left[0] == 0 else [f"refused turn sent {left[0]} request(s)"]
+    stored = {
+        result.get("result")
+        for entry in session.thread().messages()
+        if entry.message.get("type") == "tool_result"
+        for result in entry.message.get("tool_results") or []
+    }
+    for name, token in ran[len(ran) - left[1] :]:
+        if f"{name}:{token}" not in stored:
+            broken.append(f"refused turn ran {name}:{token} and recorded no result")
+    before = list(ran)
+    try:
+        runtime.send(session, "")
+    except HarnessError as error:
+        if error.code != "duplicate_tool_call_id":
+            broken.append(f"retry after a refused turn raised {error.code}")
+    for call in set(before):
+        if ran.count(call) > before.count(call):
+            broken.append(f"retry after a refused turn ran {call} again")
+    return broken
 
 
 #: The seeds whose expected refusal was accepted, so a guard can tell that
@@ -1287,7 +1319,8 @@ def check(case: Case) -> list[str]:
 ACCEPTED_REFUSALS: list[int] = []
 
 #: What a refused turn did before it was refused, by the error's identity:
-#: the requests it sent and the calls it ran.
+#: the requests it sent and the calls it ran (a refused turn may run a call
+#: a person approved; it must record it and send nothing).
 REFUSED_TURN: dict[int, tuple[int, int]] = {}
 
 

@@ -123,7 +123,9 @@
   the request, in another step as well as its own; replayed provider content
   that holds no call counts by its id and call id, and a result naming it is
   compared with its stored name and arguments. Only an id that appears once
-  in the whole request leaves its result uncompared.
+  in the whole request leaves its result uncompared. A refused request sends
+  nothing; a call its turn already ran (an approved call a resume acted on)
+  is recorded, so a retry or a later resume never runs it again.
 - A user row stored without additional content or attributes is sent with
   both, empty, as the reference sends it; the stored row is unchanged.
 
