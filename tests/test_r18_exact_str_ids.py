@@ -300,3 +300,128 @@ def test_a_tool_result_whose_stored_tool_name_is_an_int_is_refused() -> None:
     row = {"type": "tool_result", "tool_results": [entry], "tool_approval_responses": []}
 
     _refused(world, lambda: world.session().thread().record([row]))
+
+
+@pytest.mark.parametrize("bad", list(BAD))
+def test_a_0_1_0_request_row_approval_id_must_be_an_exact_str(bad: str) -> None:
+    # A 0.1.0 thread kept each request in its own row; the reader takes the
+    # request's ``id`` as both its approval id and its call id.
+    world = World()
+    step = {"type": "assistant", "content": "", "tool_calls": [_call()]}
+    request = {"type": "tool_approval_request", "approvals": [{"id": BAD[bad]}]}
+
+    _refused(world, lambda: world.session().thread().record([step, request]))
+
+
+@pytest.mark.parametrize("bad", list(BAD))
+@pytest.mark.parametrize("field", ["tool_call_id", "name", "tool_call_result_id"])
+def test_a_0_1_0_result_row_own_id_field_must_be_an_exact_str(field: str, bad: str) -> None:
+    # A 0.1.0 result row carries its one result in its own fields.
+    world = World()
+    step = {"type": "assistant", "content": "", "tool_calls": [_call()]}
+    result = {"type": "tool_result", "tool_call_id": "c1", "name": "x", "result": "ok"}
+    result[field] = BAD[bad]
+
+    _refused(world, lambda: world.session().thread().record([step, result]))
+
+
+def test_0_1_0_rows_with_exact_str_ids_are_accepted() -> None:
+    world = World()
+    step = {"type": "assistant", "content": "", "tool_calls": [_call()]}
+    request = {"type": "tool_approval_request", "approvals": [{"id": "c1"}]}
+    result = {"type": "tool_result", "tool_call_id": "c1", "name": "x", "result": "ok"}
+
+    world.session().thread().record([step, request, result])
+
+    assert world.counts == {}
+
+
+#: The provider items an assistant row's ``additional_content`` may carry,
+#: each naming a call by its identifiers.
+_ITEMS: dict[str, tuple[str, dict[str, Any], tuple[str, ...]]] = {
+    "output_items": (
+        "output_items",
+        {"type": "function_call", "id": "fc_1", "call_id": "r1", "name": "x", "arguments": "{}"},
+        ("id", "call_id", "name"),
+    ),
+    "content_blocks": (
+        "content_blocks",
+        {"type": "tool_use", "id": "c1", "name": "x", "input": {}},
+        ("id", "name"),
+    ),
+    "tool_calls": (
+        "tool_calls",
+        {"id": "c1", "type": "function", "function": {"name": "x", "arguments": "{}"}},
+        ("id",),
+    ),
+}
+
+_ITEM_CASES = [
+    (items, field, bad)
+    for items, (_, _, fields) in _ITEMS.items()
+    for field in fields
+    for bad in BAD
+] + [("tool_calls", "function.name", bad) for bad in BAD]
+
+
+def _item_with(items: str, field: str, value: Any) -> dict[str, Any]:
+    item = copy.deepcopy(_ITEMS[items][1])
+    if field == "function.name":
+        item["function"]["name"] = value
+    else:
+        item[field] = value
+    return item
+
+
+@pytest.mark.parametrize(("items", "field", "bad"), _ITEM_CASES)
+def test_a_host_provider_item_id_field_must_be_an_exact_str(
+    items: str, field: str, bad: str
+) -> None:
+    world = World()
+    row = {
+        "type": "assistant",
+        "content": "",
+        "tool_calls": [_call()],
+        "additional_content": {items: [_item_with(items, field, BAD[bad])]},
+    }
+
+    _refused(world, lambda: world.session().thread().record([row]))
+
+
+@pytest.mark.parametrize(("items", "field", "bad"), _ITEM_CASES)
+def test_a_model_client_provider_item_id_field_must_be_an_exact_str(
+    items: str, field: str, bad: str
+) -> None:
+    world = World(
+        [
+            LlmResponse(
+                text="",
+                finish_reason="tool_calls",
+                tool_calls=[LlmToolCall("c1", "x", {}, result_id="r1")],
+                additional_content={items: [_item_with(items, field, BAD[bad])]},
+            ),
+            LlmResponse(text="done", finish_reason="stop"),
+        ]
+    )
+
+    with pytest.raises(HarnessError) as refused:
+        world.runtime.send(world.session(), "go")
+
+    assert harness_code(refused.value) == "inconsistent_host_value"
+    assert world.counts == {}
+    stored = [entry["message"] for entry in (world.document() or {}).get("messages", [])]
+    assert not any(row.get("type") == "assistant" and row.get("tool_calls") for row in stored)
+    assert len(world.requests) == 1
+
+
+@pytest.mark.parametrize("items", list(_ITEMS))
+def test_provider_items_with_exact_str_ids_are_accepted(items: str) -> None:
+    world = World()
+    row = {
+        "type": "assistant",
+        "content": "",
+        "tool_calls": [_call()],
+        "additional_content": {items: [_item_with(items, "id", "c1")]},
+    }
+
+    world.session().thread().record([row])
