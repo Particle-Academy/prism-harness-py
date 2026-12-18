@@ -28,6 +28,11 @@
 - On an installation that reaps, a run's end is read and written under the
   session's cancel lock, the lock the reaper ends a run under, so a worker
   finishing while the reaper sweeps ends the run exactly once.
+- The run reaper ends a run only under the run lease's lock, taken without
+  waiting, and writes the run's end and the lease's new token only while the
+  token it read still holds: a run whose fenced write is in flight reads
+  `held`, and a reap whose lease another holder took meanwhile writes nothing
+  and reads `held`.
 
 - `AgentResponse.decided_awaiting_resume` (and on `StructuredAgentResponse`):
   true when a turn is `awaiting_approval` with an empty `pending_approvals`,

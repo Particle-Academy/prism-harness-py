@@ -791,9 +791,11 @@ installation's**; it is **not parked** on a person's decision (a parked run here
 reaper's clock; there is a **positive death signal** (on the reaper's own host, the recorded
 `{pid, process start}` pair is gone, so a reused pid never counts, and a pid merely hidden by a
 `/proc` mounted with `hidepid` is never read as gone; on another host, that host's
-heartbeat lapsed or your `WorkerRegistry` says the worker is gone); and the session lock can be
-taken without waiting. Anything else whose lease ended is **suspect**: `run.suspect` is
-emitted, and the run is never ended.
+heartbeat lapsed or your `WorkerRegistry` says the worker is gone); and the session lock and
+the run lease's lock can be taken without waiting. The run's end is written only while the
+run lease's token the reaper read still holds; a reap that finds either lock held, or the
+lease taken by another holder, writes nothing and reads `held`. Anything else whose lease
+ended is **suspect**: `run.suspect` is emitted, and the run is never ended.
 
 A reaped run reads status `failed`, failure `reaped`, and `run.reaped` is emitted instead of
 `run.failed`. A run whose cancel was already requested ends `cancelled` with `run.cancelled`.

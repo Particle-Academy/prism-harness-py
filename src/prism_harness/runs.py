@@ -594,6 +594,10 @@ class RunReaper:
         self, session_key: str, run_id: str, owner: dict[str, Any], reason: str, agent: str | None
     ) -> ReapDecision:
         outcome: dict[str, Any] = {"ended": "gone", "run": None}
+        # Read before the locks: the end and the bump land only while the
+        # lease is still this one, so a reaper that stalls past its lock never
+        # takes (and ends the run of) a lease another holder took meanwhile.
+        prior = self._lease_token(session_key)
 
         def under_cancel_lock() -> None:
             state = dict(self.ephemeral.get(f"{session_key}:ephemeral") or {})
@@ -617,16 +621,39 @@ class RunReaper:
                 "reaped": {"reason": reason, "at": at},
                 "finished_at": at,
             }
-            self.ephemeral.put(
-                f"{session_key}:ephemeral", {**state, "run": finished}, self.ttl_seconds
-            )
-            # Bump the fence (the round-18 lease key) in every store the session may lock in.
-            token = secrets.token_hex(16)
-            self.ephemeral.put(f"{session_key}:lease", {"token": token})
-            if self.durable is not self.ephemeral:
-                self.durable.put(f"{session_key}:lease", {"token": token})
-            outcome["ended"] = "cancelled" if cancelled else "failed"
-            outcome["run"] = finished
+            # Under the run lease's own lock, taken without waiting: a run's
+            # fenced write holds it, so a write in flight is never ended
+            # under. The end and the bump each land only while the token read
+            # here still holds; taken over meanwhile, nothing is written.
+            lock_store = self._lease_store(session_key)
+            lease_key = f"{session_key}:lease"
+
+            def under_lease_lock() -> None:
+                record = lock_store.get(lease_key)
+                read = record.get("token") if isinstance(record, dict) else None
+                if read != prior:
+                    outcome["ended"] = "stale"
+                    return
+
+                def still() -> bool:
+                    current = lock_store.get(lease_key)
+                    return (current.get("token") if isinstance(current, dict) else None) == read
+
+                if not _put_while(
+                    self.ephemeral,
+                    f"{session_key}:ephemeral",
+                    {**state, "run": finished},
+                    still,
+                    self.ttl_seconds,
+                ):
+                    outcome["ended"] = "stale"
+                    return
+                # Bump the fence (the run lease key) where the session locks.
+                _put_while(lock_store, lease_key, {"token": secrets.token_hex(16)}, still)
+                outcome["ended"] = "cancelled" if cancelled else "failed"
+                outcome["run"] = finished
+
+            lock_store.with_lock(lease_key, under_lease_lock, 10, 0)
 
         def under_locks() -> None:
             self.ephemeral.with_lock(f"{session_key}:cancel-lock", under_cancel_lock, 10, 10)
@@ -644,6 +671,9 @@ class RunReaper:
             if error.code == ErrorCode.SESSION_LOCKED:
                 return ReapDecision(session_key, run_id, "held", reason)
             raise
+        if outcome["ended"] == "stale":
+            # Another holder took the lease while this reap ran: its run.
+            return ReapDecision(session_key, run_id, "held", reason)
         RunIndex.remove(self.durable, session_key, run_id)
         if outcome["ended"] == "gone" or outcome["run"] is None:
             return ReapDecision(session_key, run_id, "gone")
@@ -656,6 +686,19 @@ class RunReaper:
             reason,
         )
         return ReapDecision(session_key, run_id, "reaped", reason)
+
+    def _lease_token(self, session_key: str) -> object:
+        """The run lease's token now; None when there is no record."""
+        record = self._lease_store(session_key).get(f"{session_key}:lease")
+        return record.get("token") if isinstance(record, dict) else None
+
+    def _lease_store(self, session_key: str) -> SessionStore:
+        """The store the session keeps its run lease in: the one holding the
+        record (the ephemeral store unless only the durable one has it)."""
+        key = f"{session_key}:lease"
+        if self.durable is self.ephemeral or self.ephemeral.get(key) is not None:
+            return self.ephemeral
+        return self.durable if self.durable.get(key) is not None else self.ephemeral
 
     def _emit(
         self,
@@ -721,3 +764,22 @@ class RunReaper:
             and isinstance(tree.get("run"), str)
             and self.durable.get(f"{tree['session']}:run-tree:{tree['run']}:cancelled") is not None
         )
+
+
+def _put_while(
+    store: SessionStore,
+    key: str,
+    payload: dict[str, Any],
+    lease: Callable[[], bool],
+    ttl_seconds: float | None = None,
+) -> bool:
+    """``store.put`` only while ``lease()`` holds: through the store's
+    ``put_if_lease`` (checked in the same step as the write) when it has one,
+    else checked just before the put. False, and nothing written, when not."""
+    conditional = getattr(store, "put_if_lease", None)
+    if callable(conditional):
+        return bool(conditional(key, payload, lease, ttl_seconds))
+    if not lease():
+        return False
+    store.put(key, payload, ttl_seconds)
+    return True

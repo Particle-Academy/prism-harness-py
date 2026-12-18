@@ -15,7 +15,14 @@ from typing import Any
 import pytest
 from test_run_reaper import LATE, WORKER_START, Durable, Registry, Rig, verdicts
 
-from prism_harness import HarnessError, MemorySessionStore, PrismHarness, ProcessIdentity
+from prism_harness import (
+    HarnessError,
+    LlmResponse,
+    MemorySessionStore,
+    PrismHarness,
+    ProcessIdentity,
+)
+from prism_harness.thread import Thread
 
 B = "b" * 32
 
@@ -66,7 +73,7 @@ class HookedEphemeral(MemorySessionStore):
         return super().put_if_lease(key, payload, lease, ttl_seconds)
 
 
-def rig(durable: MemorySessionStore, ephemeral: MemorySessionStore) -> Rig:
+def rig(durable: Durable, ephemeral: MemorySessionStore) -> Rig:
     r = Rig()
     r.durable, r.ephemeral = durable, ephemeral
     r.harness = PrismHarness(
@@ -86,7 +93,7 @@ def rig(durable: MemorySessionStore, ephemeral: MemorySessionStore) -> Rig:
 def results(r: Rig, call_id: str) -> list[str]:
     out: list[str] = []
     for entry in r.session().thread().messages():
-        message = entry.message if hasattr(entry, "message") else entry["message"]
+        message = entry.message
         if message.get("type") == "tool_result":
             out += [
                 str(row["result"])
@@ -144,6 +151,41 @@ def test_a_stale_reaper_whose_lease_was_taken_over_inside_its_own_write_writes_n
     assert r.durable.get(f"{key}:lease") is None
     assert "reaped:host_expired" not in decisions
     assert r.types() == []
+
+
+def test_a_reaped_runs_late_result_write_writes_nothing() -> None:
+    r = rig(Durable(), MemorySessionStore())
+    key = r.session().key()
+    reaped: list[list[str]] = []
+    before: list[list[dict[str, Any]]] = []
+
+    def reap_while_the_tool_runs() -> None:
+        # The worker is still inside its tool when the reaper ends its run.
+        before.append([e.message for e in Thread(r.durable, f"{key}:thread").messages()])
+        reaped.append(verdicts(r.reaper(LATE, Registry("expired")).sweep()))
+
+    r.during = reap_while_the_tool_runs
+    r.queue += [r.calls("search"), LlmResponse(text="Never kept.", finish_reason="stop")]
+
+    with pytest.raises(HarnessError) as raised:
+        r.runtime.send(r.session(), "go")
+
+    assert raised.value.code == "session_lock_lost"
+    assert reaped == [["reaped:host_expired"]]
+    # Read from the stores themselves: the thread is exactly as the reap
+    # found it (the tool's result never landed, nothing was appended), and
+    # the run's end is the reaper's.
+    stored = [e.message for e in Thread(r.durable, f"{key}:thread").messages()]
+    assert stored == before[0]
+    assert "Found it" not in results(r, "c1")
+    assert not any(
+        m.get("type") == "assistant" and m.get("content") == "Never kept." for m in stored
+    )
+    state = r.ephemeral.get(f"{key}:ephemeral") or {}
+    run = state.get("run") or {}
+    assert (run.get("status"), run.get("failure")) == ("failed", "reaped")
+    assert isinstance(run.get("reaped"), dict)
+    assert r.types() == ["run.reaped"]
 
 
 @pytest.fixture(autouse=True)
