@@ -129,7 +129,7 @@ def approved_calls_awaiting_result(rows: Rows, name: str, digest: str) -> int:
         # position: two calls sharing an id never both count on one approval.
         approved_calls = {
             index
-            for request, index in step_requests(rows, at)
+            for request, index in (step_requests(rows, at) if at is not None else [])
             if index is not None and request.get("approval_id") in approved
         }
         count = 0

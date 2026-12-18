@@ -113,7 +113,9 @@ def test_two_calls_with_distinct_model_call_ids_are_two_calls_when_their_item_id
     ]
 
 
-@pytest.mark.parametrize(("decide", "ran"), [([True, False], ["call_X"]), ([False, True], ["call_Y"])])
+@pytest.mark.parametrize(
+    ("decide", "ran"), [([True, False], ["call_X"]), ([False, True], ["call_Y"])]
+)
 def test_each_call_with_a_shared_item_id_runs_only_on_its_own_approval(
     decide: list[bool], ran: list[str]
 ) -> None:

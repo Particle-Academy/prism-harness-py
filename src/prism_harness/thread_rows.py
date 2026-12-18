@@ -2285,7 +2285,9 @@ def repeats_call_ids(assistant: Mapping[str, Any]) -> bool:
     for request, index in paired_requests(assistant):
         wanted = _text(request.get("tool_call_id"))
         if index is None:
-            index = next((i for i, call in enumerate(calls) if _text(call.get("id")) == wanted), None)
+            index = next(
+                (i for i, call in enumerate(calls) if _text(call.get("id")) == wanted), None
+            )
         asked.append(ids[index] if index is not None else "\x00" + wanted)
     # A repeated approval id cannot say which call it decides either: the
     # same step, failed closed.
