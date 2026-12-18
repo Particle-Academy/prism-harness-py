@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 from prism_harness.address import validate_agent
 from prism_harness.errors import HarnessError
 from prism_harness.registration import RegistrationCollision, registration_owner
-from prism_harness.tool_descriptors import tool_schema
+from prism_harness.tool_descriptors import described, tool_schema
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from prism_harness.session import Session
@@ -347,8 +347,7 @@ class AuthorizedTool:
     # Carried through as data, so a model client can describe the tool.
     @property
     def description(self) -> str | None:
-        description = getattr(self._tool, "description", None)
-        return description if isinstance(description, str) else None
+        return described(getattr(self._tool, "description", None))
 
     @property
     def parameters(self) -> dict[str, Any] | None:

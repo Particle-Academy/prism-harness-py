@@ -1707,11 +1707,15 @@ class AgentRuntime:
 
             renew_turn_leases(run_id)  # before each model step (A10)
             request = LlmRequest(
-                system_prompt=mode.system_prompt if system_prompt is None else system_prompt,
+                # Plain str copies: a subclass the host passed carries none of
+                # its overrides or attributes to the client.
+                system_prompt=_base_str(
+                    mode.system_prompt if system_prompt is None else system_prompt
+                ),
                 messages=placed_view(rows),
                 tools=tool_descriptors(offered),
-                provider=provider,
-                model=model,
+                provider=_base_str(provider),
+                model=_base_str(model),
                 # Fresh copies: the client shares no mutable object with the
                 # mode, the caller, or the next request.
                 provider_options=plain_json_copy(
@@ -2888,6 +2892,12 @@ def _result_text(result: Any) -> str:
     if not agrees(result, stored):
         raise _ResultRefused(str(HarnessError.inconsistent_host_value(TOOL_RESULT)))
     return stored if isinstance(stored, str) else json.dumps(stored)
+
+
+def _base_str(value: Any) -> Any:
+    """A ``str`` (or subclass) as a plain ``str``, read with ``str``'s own
+    method; any other value as it is."""
+    return str.__str__(value) if isinstance(value, str) else value
 
 
 class _ResultRefused(Exception):

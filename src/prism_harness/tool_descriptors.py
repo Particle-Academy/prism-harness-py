@@ -11,7 +11,7 @@ from prism_harness.plain_json import plain_json_copy
 if TYPE_CHECKING:
     from prism_harness.tools import HarnessTool
 
-__all__ = ["LlmToolDescriptor", "tool_descriptors", "tool_schema"]
+__all__ = ["LlmToolDescriptor", "base_text", "described", "tool_descriptors", "tool_schema"]
 
 
 @dataclass(frozen=True)
@@ -45,12 +45,26 @@ def tool_descriptors(tools: Sequence[HarnessTool]) -> tuple[LlmToolDescriptor, .
 
 
 def _describe(tool: HarnessTool) -> LlmToolDescriptor:
-    description = getattr(tool, "description", None)
     return LlmToolDescriptor(
-        name=str(tool.name),
-        description=description if isinstance(description, str) else None,
+        name=base_text(str(tool.name)),
+        description=described(getattr(tool, "description", None)),
         parameters=tool_schema(tool),
     )
+
+
+def base_text(value: str) -> str:
+    """``value`` as a plain ``str``, read with ``str``'s own method: a
+    subclass is copied, and none of its overrides or attributes (a way back
+    to the tool) come with it."""
+    if not isinstance(value, str):
+        raise TypeError("a tool name must be a str")
+    return str.__str__(value)
+
+
+def described(description: object) -> str | None:
+    """A tool's description as a plain ``str`` (:func:`base_text`), or None
+    when it has none that is text."""
+    return str.__str__(description) if isinstance(description, str) else None
 
 
 def tool_schema(tool: HarnessTool) -> dict[str, Any] | None:
