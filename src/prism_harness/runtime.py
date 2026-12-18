@@ -867,7 +867,7 @@ class AgentRuntime:
             prompt = stored_form(prompt)
         with (
             outside_any_start(),
-            session.run_lease(self.lock_ttl(session), prompt != "", exclusive=resumes is not None),
+            session.run_lease(self.lock_ttl(session)),
         ):
             # The resume of a settled step (``resumes``, the run that went
             # pending) reads the run again under the session lock, now that

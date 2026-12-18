@@ -1,10 +1,10 @@
 """A resume after held tools settle never runs beside another turn.
 
-A new message that entered beside another turn's live lease holds no lease
-of its own. The resume of a settled step is refused while such a turn is in
-flight, and a resume that finds the session moved on (by the time it would
-begin its run, or by the time it answers its step) writes no run over
-another turn's, and leaves no internal name in a stored value or an event.
+A new message never runs beside a live turn: it is refused ``run_live``,
+before the resume and during it. A resume that finds the session moved on
+(by the time it would begin its run, or by the time it answers its step)
+writes no run over another turn's, and leaves no internal name in a stored
+value or an event.
 
 Each condition the resume reads (the run's own rows, no call left without
 an outcome, no earlier step left unanswered) is pinned twice: when it holds
@@ -30,6 +30,7 @@ import prism_harness.runtime as runtime_module
 from prism_harness import AgentRuntime, CancelOutcome
 from prism_harness.attachments import admit_attachments
 from prism_harness.events import RunFailed, RunStarted
+from prism_harness.failures import harness_code
 
 INTERNAL = "_ResumeMovedOn"
 
@@ -57,108 +58,92 @@ def _no_internal_name(world: World) -> None:
     assert not any(INTERNAL in repr(event) for event in world.seen)
 
 
-class _TwoMessages:
-    """N1 takes the lease and is held inside its turn; N2 enters beside it
-    and is held too; N1 is then refused (a bad attachment) and drops the
-    lease. N2 is released by ``release()``."""
+def _n1_holds_the_lease(
+    world: World, runtime: AgentRuntime, monkeypatch: pytest.MonkeyPatch
+) -> tuple[threading.Thread, threading.Event, dict[str, Any]]:
+    """N1 takes the session's lease and is held inside its turn until
+    released; it is then refused (a bad attachment) and drops the lease."""
+    inside, go = threading.Event(), threading.Event()
+    real = admit_attachments
+    out: dict[str, Any] = {}
 
-    def __init__(self, world: World, runtime: AgentRuntime, monkeypatch: pytest.MonkeyPatch):
-        self.world, self.runtime = world, runtime
-        self.n1_in, self.n1_go, self.n2_in, self.n2_go = (threading.Event() for _ in range(4))
-        self.result: dict[str, Any] = {}
-        real = admit_attachments
+    def paused(prompt: str, content: Any) -> Any:
+        if prompt == "n1":
+            inside.set()
+            assert go.wait(10)
+            raise ValueError("refused attachment")
+        return real(prompt, content)
 
-        def paused(prompt: str, content: Any) -> Any:
-            if prompt == "n1":
-                self.n1_in.set()
-                assert self.n1_go.wait(10)
-                raise ValueError("refused attachment")
-            if prompt == "n2 please echo":
-                self.n2_in.set()
-                assert self.n2_go.wait(10)
-            return real(prompt, content)
+    monkeypatch.setattr(runtime_module, "admit_attachments", paused)
 
-        monkeypatch.setattr(runtime_module, "admit_attachments", paused)
-        self.t1 = threading.Thread(target=self._send, args=("n1",))
-        self.t2 = threading.Thread(target=self._send, args=("n2 please echo",))
-
-    def _send(self, prompt: str) -> None:
+    def n1() -> None:
         try:
-            self.result[prompt] = self.runtime.send(self.world.session, prompt)
+            runtime.send(world.session, "n1")
         except Exception as failure:  # noqa: BLE001 - recorded for the assertion
-            self.result[prompt] = failure
+            out["n1"] = failure
 
-    def start(self) -> None:
-        self.t1.start()
-        assert self.n1_in.wait(10)
-        self.t2.start()
-        assert self.n2_in.wait(10)
-        self.n1_go.set()
-        self.t1.join(10)
-
-    def release(self) -> None:
-        self.n2_go.set()
-        self.t2.join(20)
+    worker = threading.Thread(target=n1)
+    worker.start()
+    assert inside.wait(10)
+    return worker, go, out
 
 
-def _assert_n2_stands(world: World, runtime: AgentRuntime, client: Script, n2: Any) -> None:
-    assert n2.finish_reason == "awaiting_approval"
-    run = world.session.run()
-    assert run is not None and run["id"] == n2.run_id and run["status"] == "running"
-    assert world.results_for("e1") == []
-    assert [event.run_id for event in world.of(RunFailed)] == []
-    # The held c1 step and N2's own step: no model step of a resume.
-    assert len(client.sent) == 2
-    _no_internal_name(world)
-    assert runtime.cancel(world.session, n2.run_id) == CancelOutcome.OK
-
-
-def test_a_new_message_waiting_beside_another_turn_keeps_the_resume_out(
+def test_a_new_message_while_another_turn_holds_the_lease_never_runs_beside_the_resume(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     world = World("guarded")
-    runtime, writer, client, _ = _held(world, calls(("e1", "echo")), done("x"), done("y"))
-    two = _TwoMessages(world, runtime, monkeypatch)
-    two.start()
-    original = runtime._run_turn
+    runtime, writer, client, _ = _held(world, done("resumed"))
+    worker, go, out = _n1_holds_the_lease(world, runtime, monkeypatch)
 
-    def hooked(session: Any, prompt: str, *args: Any, **kwargs: Any) -> Any:
-        resume = args[4] if len(args) > 4 else kwargs.get("resume")
-        if resume is not None and not two.n2_go.is_set():
-            two.release()
-        return original(session, prompt, *args, **kwargs)
+    refused: list[BaseException] = []
+    try:
+        runtime.send(world.session, "n2 please echo")
+    except Exception as failure:  # noqa: BLE001 - recorded for the assertion
+        refused.append(failure)
+    go.set()
+    worker.join(10)
+    assert isinstance(out["n1"], ValueError)
+    assert len(refused) == 1 and harness_code(refused[0]) == "run_live"
 
-    runtime._run_turn = hooked  # type: ignore[method-assign]
+    # With N1 gone and N2 refused, the settled run resumes as its own.
     runtime.complete_tool(world.session, writer.capabilities[0], "doc body")
-    two.release()
+    run = world.session.run()
+    assert run is not None and run["status"] == "completed"
+    assert not any(row.get("content") == "n2 please echo" for row in world.session.thread().rows())
+    assert len(client.sent) == 2
+    assert world.of(RunFailed) == []
+    _no_internal_name(world)
 
-    assert isinstance(two.result["n1"], ValueError)
-    _assert_n2_stands(world, runtime, client, two.result["n2 please echo"])
 
-
-def test_a_new_message_waiting_beside_another_turn_never_runs_mid_resume(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_new_message_during_the_resume_never_runs_mid_resume() -> None:
     world = World("guarded")
-    runtime, writer, client, _ = _held(
-        world, calls(("e1", "echo")), calls(("e2", "echo")), done("z"), done("zz")
-    )
-    two = _TwoMessages(world, runtime, monkeypatch)
-    two.start()
+    runtime, writer, _client, _ = _held(world, calls(("e2", "echo")), done("z"))
     original = runtime._resolve_approvals
+    refused: list[BaseException] = []
 
     def hooked(*args: Any, **kwargs: Any) -> Any:
         out = original(*args, **kwargs)
         if kwargs.get("resumes", args[10] if len(args) > 10 else None) is not None:
-            two.release()
+            other = threading.Thread(target=lambda: _send_into(runtime, world, refused))
+            other.start()
+            other.join(20)
         return out
 
     runtime._resolve_approvals = hooked  # type: ignore[method-assign]
     runtime.complete_tool(world.session, writer.capabilities[0], "doc body")
-    two.release()
 
-    assert world.results_for("e2") == []
-    _assert_n2_stands(world, runtime, client, two.result["n2 please echo"])
+    assert len(refused) == 1 and harness_code(refused[0]) == "run_live"
+    assert world.results_for("e1") == []
+    assert not any(row.get("content") == "n2 please echo" for row in world.session.thread().rows())
+    assert world.of(RunFailed) == []
+    _no_internal_name(world)
+
+
+def _send_into(runtime: AgentRuntime, world: World, refused: list[BaseException]) -> None:
+    try:
+        runtime.send(world.session, "n2 please echo")
+    except Exception as failure:  # noqa: BLE001 - recorded for the assertion
+        refused.append(failure)
 
 
 def test_a_turn_parked_inside_the_resumes_lease_keeps_its_run_slot() -> None:

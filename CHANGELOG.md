@@ -81,10 +81,9 @@
   a row the harness did not write for that run, a gated call without an
   outcome, or an earlier step left unanswered) does not begin its run and
   writes nothing. One that finds it moved on after its run began answers no
-  call and ends that run failed with `run_live`. While the resume holds the
-  session, a new message is refused `run_live`; while a new message runs
-  beside another turn, the resume is refused `run_live`. Whose rows are whose
-  is read only from the thread's record of which rows the harness wrote.
+  call and ends that run failed with `run_live`. Whose rows are whose is
+  read only from the thread's record of which rows the harness wrote.
+- A message sent while a run is live is now refused (run_live); use inject to add input to a running turn.
 
 - A durable, cross-process cancel: `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
@@ -129,9 +128,8 @@
   writes anything, renewed before each model step and each tool, and dropped
   when the turn ends. A resume while another run on the session still holds
   an unexpired lease is refused with `HarnessError` coded `run_live`, and
-  writes nothing. A new message is still taken beside a live run, unless it
-  would deny a call of that run's step, in which case it is refused
-  `run_live` too. A lease left by a worker that died lapses at `expires_at`.
+  writes nothing. A new message is refused the same way (see below). A
+  lease left by a worker that died lapses at `expires_at`.
 - `HarnessError` coded `session_lock_lost`: a run whose lease another worker
   took (it lapsed while a call ran) writes nothing more of its turn and fails
   with "session_lock_lost: the harness run no longer owns the session lock.".

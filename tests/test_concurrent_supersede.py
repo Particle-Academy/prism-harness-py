@@ -17,7 +17,10 @@ recording on its own session included). The call's real result carries the
 step's mark and pairs to it wherever it lands: exactly one stored outcome per
 call. A started call that never gets a result reads "interrupted, it may have
 run" and never runs again. The replaced denial and the superseding row are
-ONE write, and every pending reader honours the superseded mark.
+ONE write, and every pending reader honours the superseded mark. A NEW
+MESSAGE from another worker while the call runs is a second running turn on
+the session, and is refused ``run_live`` with nothing written; one nested
+in the run (a tool's own send) shares its lease and is taken.
 
 Deterministic: every interleaving is forced by a hook inside the approved
 tool or around a store write, never by timing. Each wait has a generous
@@ -36,6 +39,7 @@ import pytest
 from test_repeated_call_ids import Recording, park, rows
 
 from prism_harness import AgentRuntime, HarnessError, Session, record_approval
+from prism_harness.failures import harness_code
 from prism_harness.plans.thread_facts import approval_decisions
 from prism_harness.stores.file import FileSessionStore
 from prism_harness.thread_rows import (
@@ -195,6 +199,18 @@ def test_pr2_a_new_message_while_the_approved_call_runs_never_waits_and_denies_n
     world.during = during
     world.text("A answer.")
     world.fresh().runtime.send(world.root(), "")
+    if where == "another_worker":
+        # One running turn per session: another worker's new message while
+        # the call runs is refused run_live, at once, and writes nothing.
+        refused = attempt.get("error")
+        assert isinstance(refused, HarnessError), attempt
+        assert harness_code(refused) == "run_live", attempt
+        stored = rows(world.fresh().root())
+        assert "A new message." not in str(stored)
+        assert world.ran_with == [("echo", {"n": 1})]
+        assert outcomes(world.root(), 1) == ["echo:1"]
+        assert superseded_approval_ids(stored) == set()
+        return
     assert attempt.get("done"), attempt
     assert "error" not in attempt, attempt.get("error")
 
@@ -205,8 +221,9 @@ def test_pr2_a_new_message_while_the_approved_call_runs_never_waits_and_denies_n
     assert superseded_approval_ids(stored) == set()
     assert approval_decisions(stored) == {approval: True}
     assert "Could not acquire the lock" not in str(stored)
-    # B's turn, taken while the call ran, was shown it as in progress (it
-    # may have run), never as "not run".
+    # B's turn, nested in the run while the call ran (it shares the run's
+    # lease), was shown it as in progress (it may have run), never as "not
+    # run".
     replay = str(attempt["request"].messages)
     assert "A new message." in replay
     assert INTERRUPTED_RESULT in replay and SUPERSEDED_RESULT not in replay

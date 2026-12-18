@@ -1026,6 +1026,10 @@ for _side in RESOLUTION_SIDES:
 # the session lock), then finds the step settled: late.
 RESOLUTION_EXPECTED[("resolving", "other", "decision")] = _LATE_DECISION
 RESOLUTION_EXPECTED[("resolving", "same", "decision")] = None
+# One running turn per session: another worker's NEW MESSAGE while the call
+# runs is refused run_live and writes nothing; the call keeps its result. A
+# send from inside the run ("same") shares its lease and is recorded.
+RESOLUTION_EXPECTED[("resolving", "other", "new_message")] = _cell("run_live", _RAN, False, True)
 
 _ROWS: dict[str, dict[str, Any]] = {
     "user": {"type": "user", "content": "Host row."},

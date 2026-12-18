@@ -875,8 +875,11 @@ another run on the session holds an unexpired lease is refused with
 `HarnessError` coded `run_live` ("run_live: another run on this session is
 still running.") and writes nothing: it never answers a step whose run is
 still running. Two resumes at once: the second is refused the same way. Retry
-it once the live turn ends (its response comes back, or its lease lapses). A new message is still taken beside a live run,
-unless it would deny one of that run's calls. A worker that died leaves its
+it once the live turn ends (its response comes back, or its lease lapses). A
+new message while another run on the session is live is refused the same
+way (`run_live`), with nothing written and no model call: one running turn
+per session. A send nested inside the live run (a tool's own send on its
+session) shares that run's lease and is taken. A worker that died leaves its
 lease to lapse after the agent's `lock_ttl`. A run whose lease another worker
 took meanwhile writes nothing more of its turn and fails
 `session_lock_lost`; a call it started reads "Tool call was interrupted, it

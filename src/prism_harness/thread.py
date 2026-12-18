@@ -98,13 +98,6 @@ def _put_fenced(
         raise HarnessError.session_lock_lost()
 
 
-#: The threads this context's turns write BESIDE another run that is still
-#: live (its run lease unexpired; G-387 round 18, A10): a new message there
-#: may record its own rows, but a write of the runtime's that would deny a
-#: call of the paused step (the live run's) is refused ``run_live`` and
-#: stores nothing.
-_CONCURRENT: ContextVar[dict[str, bool]] = ContextVar("_CONCURRENT", default={})  # noqa: B039
-
 #: The flag on a stored thread ENTRY (beside ``run_id``, never inside the
 #: message) saying the harness itself wrote the row, through its private
 #: in-run write (G-406, G-387 round 15). Only such a row's marks are
@@ -408,10 +401,6 @@ class Thread:
                     None if inside is not None else (lambda row: is_only_a_copy(readable, row)),
                 )
             ]
-            if len(batch) > len(batch_in) and _CONCURRENT.get().get(self._key):
-                # A write beside a live run would deny a call of the paused
-                # step, its step (G-387 round 18, A10): nothing is stored.
-                raise HarnessError.run_live()
             recorded_at = datetime.now(timezone.utc).isoformat()
             last = max(
                 [len(existing), *(_position(entry) for entry in existing)],

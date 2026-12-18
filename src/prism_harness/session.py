@@ -31,7 +31,6 @@ from prism_harness.pending_tools import view as pending_view
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
 from prism_harness.thread import (
-    _CONCURRENT,
     _LEASES,
     _WRITE_LEASE,
     Thread,
@@ -60,23 +59,11 @@ def _lease_record(lease: _TurnLease) -> dict[str, Any]:
         "run_id": lease.run_id,
         "holder": _holder(),
         "expires_at": lease_now() + lease.ttl_seconds,
-        **({"exclusive": True} if lease.exclusive else {}),
     }
 
 
 def _holder() -> str:
     return f"{socket.gethostname() or 'unknown-host'}:{os.getpid()}"
-
-
-def _beside_expiry(lease: _TurnLease) -> int:
-    return lease_now() + lease.ttl_seconds
-
-
-def _live_beside(record: object) -> bool:
-    """Whether ``record`` (a ``<sessionKey>:lease:beside`` value) names a turn
-    still running beside another's lease: an entry whose expiry is ahead."""
-    turns = record.get("turns") if isinstance(record, dict) else None
-    return isinstance(turns, dict) and any(_live_lease({"expires_at": at}) for at in turns.values())
 
 
 def _live_lease(record: object) -> bool:
@@ -126,20 +113,11 @@ class _TurnLease:
     token: str
     ttl_seconds: int
     run_id: str | None = None
-    #: Held by the resume of a settled step: no new message runs beside it.
-    exclusive: bool = False
 
 
 #: The run leases this context's turns hold, by session key. A nested turn on
 #: the same session (a tool's own send) shares its outer turn's lease.
 _TURN_LEASES: ContextVar[dict[str, _TurnLease]] = ContextVar("_TURN_LEASES", default={})  # noqa: B039
-
-
-#: The turns this context runs BESIDE another turn's live lease (a new
-#: message holds no lease of its own), by session key: each is registered in
-#: the lock store while it runs, so the resume of a settled step never takes
-#: the session while one is in flight.
-_BESIDE_TURNS: ContextVar[dict[str, _TurnLease]] = ContextVar("_BESIDE_TURNS", default={})  # noqa: B039
 
 
 class _ResumeMovedOn(Exception):
@@ -151,14 +129,11 @@ def renew_turn_leases(run_id: str | None = None) -> None:
     """Renew every run lease this context's turns hold, before a model step
     and before a tool (G-387 round 18, A10). A lease another worker took
     meanwhile (it lapsed) is left alone: the turn's next fenced write then
-    finds it gone (G-414). A turn running beside another's lease renews its
-    registration the same way."""
+    finds it gone (G-414)."""
     for lease in _TURN_LEASES.get().values():
         if run_id is not None and lease.run_id is None:
             lease.run_id = run_id
         lease.session._renew_run_lease(lease)
-    for lease in _BESIDE_TURNS.get().values():
-        lease.session._renew_beside(lease)
 
 
 R = TypeVar("R")
@@ -1861,9 +1836,7 @@ class Session:
         return self._lock_store.with_lock(f"{self.key()}:cancel-lock", work, 10, 10)
 
     @contextmanager
-    def run_lease(
-        self, ttl_seconds: float, new_message: bool = False, exclusive: bool = False
-    ) -> Iterator[None]:
+    def run_lease(self, ttl_seconds: float) -> Iterator[None]:
         """Hold this session's RUN LEASE for a live turn (G-387 round 18,
         A10): ``<sessionKey>:lease`` = ``{"token", "run_id", "holder",
         "expires_at"}`` in the lock store, the key the G-414 fence and the
@@ -1872,67 +1845,30 @@ class Session:
         the turn's end; a turn that died leaves it to lapse at
         ``expires_at``.
 
-        Another run's UNEXPIRED lease refuses a resume (``new_message``
-        false) with ``run_live`` before it writes anything: a resume never
-        answers a step whose run is still running. A NEW MESSAGE is not
-        refused (it never waits on a running call, G-387 round 15): it runs
-        beside the live run, holding no lease, and its write is refused
-        ``run_live`` only if it would deny a call of the live run's step
-        (:data:`~prism_harness.thread._CONCURRENT`). A nested turn on the same
-        session in this context (a tool's own send) shares the outer turn's
-        lease. Every write the runtime makes as its own while the lease is
-        held is fenced by it."""
+        One running turn per session: while another run's lease is
+        unexpired, a turn (a new message or a resume) is refused ``run_live``
+        before it writes anything, and makes no model call. A nested turn on
+        the same session in this context (a tool's own send) shares the outer
+        turn's lease and is not refused. Every write the runtime makes as its
+        own while the lease is held is fenced by it."""
         held = _TURN_LEASES.get()
         if self.key() in held:
             yield
             return
-        lease = _TurnLease(
-            self, secrets.token_hex(16), max(1, int(ttl_seconds)), exclusive=exclusive
-        )
+        lease = _TurnLease(self, secrets.token_hex(16), max(1, int(ttl_seconds)))
         store = self._lock_store
         key = f"{self.key()}:lease"
-        beside: list[bool] = []
         prior: list[object] = []
 
         def take() -> None:
             current = store.get(key)
             if _live_lease(current):
-                # An ``exclusive`` lease (the resume of a settled step) takes
-                # no new message beside it either.
-                if not new_message or (
-                    isinstance(current, dict) and current.get("exclusive") is True
-                ):
-                    raise HarnessError.run_live()
-                # A new message beside a live lease is registered while it
-                # runs, in the same locked step that let it in.
-                self._put_beside(lease.token, _beside_expiry(lease))
-                beside.append(True)
-                return
-            # The resume of a settled step never takes the session while a
-            # turn let in beside another's lease is still in flight.
-            if exclusive and _live_beside(store.get(f"{key}:beside")):
                 raise HarnessError.run_live()
             prior.append(current)
             store.put(key, _lease_record(lease))
 
         store.with_lock(key, take, 10, 5)
         thread_key = f"{self.key()}:thread"
-        if beside:
-            concurrent = _CONCURRENT.set({**_CONCURRENT.get(), thread_key: True})
-            registered = _BESIDE_TURNS.set({**_BESIDE_TURNS.get(), self.key(): lease})
-            try:
-                yield
-            finally:
-                _BESIDE_TURNS.reset(registered)
-                _CONCURRENT.reset(concurrent)
-                try:
-                    store.with_lock(key, lambda: self._put_beside(lease.token, None), 10, 5)
-                except Exception:  # noqa: BLE001 - it lapses at its expiry anyway
-                    logging.getLogger(__name__).warning(
-                        "A turn's beside registration could not be released; it lapses at its "
-                        "expiry."
-                    )
-            return
 
         def ours() -> bool:
             current = store.get(key)
@@ -1990,35 +1926,6 @@ class Session:
                 logging.getLogger(__name__).warning(
                     "A run lease could not be released; it lapses at its expiry."
                 )
-
-    def _put_beside(self, token: str, expires_at: int | None) -> None:
-        """Under the lease key's lock: register (or, with None, release) a
-        turn running beside another's lease. Expired entries are dropped."""
-        store = self._lock_store
-        beside_key = f"{self.key()}:lease:beside"
-        stored = store.get(beside_key)
-        turns = stored.get("turns") if isinstance(stored, dict) else None
-        now = lease_now()
-        kept = {
-            entry: at
-            for entry, at in (turns.items() if isinstance(turns, dict) else [])
-            if isinstance(entry, str) and _live_lease({"expires_at": at}) and entry != token
-        }
-        if expires_at is not None and expires_at > now:
-            kept[token] = expires_at
-        if kept:
-            store.put(beside_key, {"turns": kept})
-        else:
-            store.forget(beside_key)
-
-    def _renew_beside(self, lease: _TurnLease) -> None:
-        def renew() -> None:
-            stored = self._lock_store.get(f"{self.key()}:lease:beside")
-            turns = stored.get("turns") if isinstance(stored, dict) else None
-            if isinstance(turns, dict) and lease.token in turns:
-                self._put_beside(lease.token, _beside_expiry(lease))
-
-        self._lock_store.with_lock(f"{self.key()}:lease", renew, 10, 5)
 
     def _renew_run_lease(self, lease: _TurnLease) -> None:
         store = self._lock_store
