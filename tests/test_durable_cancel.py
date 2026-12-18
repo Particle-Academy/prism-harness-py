@@ -99,17 +99,6 @@ class EndingStore(FileSessionStore):
 
     def put(self, key: str, payload: dict[str, Any], ttl_seconds: float | None = None) -> None:
         run = payload.get("run")
-        begin = self._world.before_begin
-        if (
-            begin is not None
-            and key.endswith(":ephemeral")
-            and isinstance(run, dict)
-            and run.get("status") == "running"
-            and "started_at" in run
-            and "finished_at" not in run
-        ):
-            self._world.before_begin = None
-            begin()
         hook = self._world.before_end
         if (
             hook is not None
@@ -138,7 +127,9 @@ class World:
         self.events: list[HarnessEvent] = []
         self.listeners: list[Callable[[HarnessEvent], None]] = []
         self.before_end: Callable[[], None] | None = None
-        #: Host code run once, just before a run's begin is written.
+        #: Host code run once, just before a run's begin is written: from
+        #: another thread (another process's context), before the worker
+        #: takes the state lock the begin is written under.
         self.before_begin: Callable[[], None] | None = None
         self._call = 0
         self._configure = configure
@@ -301,8 +292,25 @@ class World:
 
 
 @pytest.fixture
-def worlds() -> Iterator[Callable[..., World]]:
+def worlds(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., World]]:
     made: list[World] = []
+    begin = Session.begin_run
+
+    def begin_run(session: Session, *args: Any, **kwargs: Any) -> Session:
+        # A run's begin is written in one step under the session's state lock
+        # (and its run lease's fence), so nothing from another process can
+        # land inside it: before_begin lands just before it, from its own
+        # thread, as another process's write would.
+        for world in made:
+            hook = world.before_begin
+            if hook is not None:
+                world.before_begin = None
+                elsewhere = threading.Thread(target=hook)
+                elsewhere.start()
+                elsewhere.join(30)
+        return begin(session, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "begin_run", begin_run)
 
     def make(**options: Any) -> World:
         world = World(**options)
