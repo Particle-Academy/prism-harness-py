@@ -5,8 +5,9 @@ hold none of the runtime's hooks, so their journal row is written by the
 parent. Python has no such path: every ungated call runs in THIS process and
 thread, one after another, after ONE write of all their started rows. A tool
 that says it is concurrent (a PHP habit) changes nothing. Proved at the public
-seam (``AgentRuntime.send``), and by a scan that fails the day ``src`` imports
-a process or thread pool to run tool calls.
+seam (``AgentRuntime.send``), and by a scan of the code in ``src`` (comments
+and strings left out) that fails the day it names a process pool, a thread
+pool, an executor, a new thread or a fork.
 
 The store lock contract (README "Store lock contract"): ``with_lock`` is not
 reentrant on one key, is released when the callback raises, and re-raises the
@@ -22,6 +23,7 @@ import re
 import socket
 import tempfile
 import threading
+import tokenize
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -125,7 +127,7 @@ def test_every_ungated_call_runs_in_this_process_and_thread_after_its_started_ro
         .register(Probe("together", seen, holder, concurrent=True))
     )
     runtime = AgentRuntime(client=client, modes=MODES, tools=tools)
-    directory = tempfile.mkdtemp(prefix="prism-harness-info5a-")
+    directory = tempfile.mkdtemp(prefix="prism-harness-in-process-")
     harness = PrismHarness(
         drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
         stores={"ephemeral": "memory", "durable": "files"},
@@ -145,21 +147,92 @@ def test_every_ungated_call_runs_in_this_process_and_thread_after_its_started_ro
         assert s["started_before_run"] == ["f1", "t1", "t2"]
 
 
+# Every way src could hand work to another process or thread. Matched against
+# code only: comments and strings are blanked first, so prose that names one
+# (a docstring pointing a host at ``asyncio.to_thread``) is not a hit.
+_OFF_THREAD = re.compile(
+    r"\b(multiprocessing|concurrent\.futures|ProcessPoolExecutor|ThreadPoolExecutor"
+    r"|os\.fork|asyncio\.gather|to_thread|run_in_executor)\b"
+    r"|^\s*from\s+concurrent\b"
+    r"|\bthreading\.Thread\s*\("
+    r"|^\s*(import|from)\s+subprocess\b",
+    re.MULTILINE,
+)
+_SUBPROCESS = re.compile(r"^\s*(import|from)\s+subprocess\b", re.MULTILINE)
+# The file store's identity query runs one fixed system command, never a tool
+# call. These two files, by exact name, may import subprocess; nothing else,
+# and nothing else in them is exempt.
+_IDENTITY_FILES = frozenset(
+    {"stores/_file_lock_identity.py", "stores/_file_lock_windows_identity.py"}
+)
+
+
+def _code_only(path: Path) -> str:
+    """``path``'s source with every comment and string blanked to spaces."""
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    drop = {tokenize.COMMENT, tokenize.STRING}
+    drop |= {getattr(tokenize, name) for name in ("FSTRING_MIDDLE",) if hasattr(tokenize, name)}
+    with path.open("rb") as stream:
+        tokens = [token for token in tokenize.tokenize(stream.readline) if token.type in drop]
+    for token in reversed(tokens):
+        (start_row, start_col), (end_row, end_col) = token.start, token.end
+        for row in range(start_row, end_row + 1):
+            line = lines[row - 1]
+            begin = start_col if row == start_row else 0
+            end = end_col if row == end_row else len(line.rstrip("\r\n"))
+            lines[row - 1] = line[:begin] + " " * (end - begin) + line[end:]
+    return "".join(lines)
+
+
+def off_thread_hits(src: Path) -> list[str]:
+    """Each ``src`` file whose code hands work to another process or thread."""
+    hits = []
+    for path in sorted(src.rglob("*.py")):
+        name = str(path.relative_to(src)).replace("\\", "/")
+        code = _code_only(path)
+        if name in _IDENTITY_FILES:
+            code = _SUBPROCESS.sub("", code)
+        if _OFF_THREAD.search(code):
+            hits.append(name)
+    return hits
+
+
 def test_src_runs_no_tool_call_in_another_process_or_thread() -> None:
     """There is no out-of-process path to journal. The file store's identity
-    query (a fixed system command, no tool call) is the only allowed hit."""
-    pattern = re.compile(
-        r"\b(multiprocessing|concurrent\.futures|ProcessPoolExecutor|ThreadPoolExecutor|os\.fork|asyncio\.gather)\b"
-        r"|^\s*(import|from)\s+subprocess\b",
-        re.MULTILINE,
+    query (a fixed system command, no tool call) may import subprocess, in
+    exactly its two files; nothing in src may name a process or thread pool,
+    an executor, ``to_thread``, ``run_in_executor``, a new
+    ``threading.Thread(``, ``os.fork`` or ``asyncio.gather``."""
+    assert off_thread_hits(Path(prism_harness.__file__).parent) == []
+
+
+def test_the_scan_sees_code_and_not_prose(tmp_path: Path) -> None:
+    (tmp_path / "prose.py").write_text(
+        '"""Wrap it in asyncio.to_thread."""\n# threading.Thread(target=x)\n', encoding="utf-8"
     )
-    src = Path(prism_harness.__file__).parent
-    offending = sorted(
-        str(path.relative_to(src)).replace("\\", "/")
-        for path in src.rglob("*.py")
-        if pattern.search(path.read_text(encoding="utf-8"))
+    (tmp_path / "stores").mkdir()
+    (tmp_path / "stores" / "_file_lock_identity.py").write_text(
+        "import subprocess\n", encoding="utf-8"
     )
-    assert [path for path in offending if not path.startswith("stores/_file_lock")] == []
+    assert off_thread_hits(tmp_path) == []
+    for body in (
+        "from concurrent import futures\n",
+        "import asyncio\nasyncio.to_thread(print)\n",
+        "loop.run_in_executor(None, print)\n",
+        "import threading\nthreading.Thread(target=print).start()\n",
+    ):
+        (tmp_path / "code.py").write_text(body, encoding="utf-8")
+        assert off_thread_hits(tmp_path) == ["code.py"], body
+    (tmp_path / "code.py").unlink()
+    (tmp_path / "stores" / "_file_lock_identity.py").write_text(
+        "import subprocess\nimport threading\nthreading.Thread(target=print)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "stores" / "_file_lock_read.py").write_text("import subprocess\n", encoding="utf-8")
+    assert off_thread_hits(tmp_path) == [
+        "stores/_file_lock_identity.py",
+        "stores/_file_lock_read.py",
+    ]
 
 
 @pytest.mark.parametrize("kind", ["memory", "file"])

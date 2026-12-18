@@ -100,14 +100,17 @@ class SessionStore(Protocol):
           callback waits and then raises ``session_locked``. It never runs the
           inner callback without the lock. Only different keys nest.
         - Readers stay synchronous: the thread-row readers work on rows already
-          read and never call the store, yield or await partway through a read
-          (their per-thread index cache lives until the outermost reader
-          returns).
+          read and never call the store, yield or await partway through a read.
+          Their index cache is per thread; each top-level reader call checks it
+          once, and that once-per-call check ends when the outermost reader
+          returns.
         - A custom store is exclusive per key across every process sharing it,
-          bounds the wait, releases on every exit (an exception included),
-          expires a dead holder's lock after ``ttl_seconds``, releases only its
-          own hold, and returns the callback's value or re-raises its exception
-          unchanged.
+          bounds the wait, and releases on every exit (an exception included).
+          It reclaims a lock only once its holder is proven gone (released, or
+          a process proven dead); ``ttl_seconds`` is a hint and must never, on
+          its own, hand the lock to a second holder. It releases only its own
+          hold, and returns the callback's value or re-raises its exception
+          unchanged unless releasing the lock itself fails.
         """
         ...
 

@@ -103,9 +103,12 @@
   Tests pin the built-in memory and file stores to it.
 - PHP journals the calls core runs in child processes from the parent; that
   has no Python counterpart: every ungated call runs in this process and
-  thread, one at a time, after its started row. A test proves it at `send()`,
-  and a scan fails if src ever adds a process or thread pool outside the file
-  store's identity query.
+  thread, one at a time, after its started row. A test proves it at `send()`.
+  A scan of the code in src (comments and strings left out) fails if it ever
+  names `multiprocessing`, `concurrent.futures` or `from concurrent`, a
+  process or thread pool executor, `to_thread`, `run_in_executor`,
+  `threading.Thread(`, `os.fork` or `asyncio.gather`, or imports `subprocess`
+  anywhere but the file store's two identity-query files.
 
 ### Changed
 
