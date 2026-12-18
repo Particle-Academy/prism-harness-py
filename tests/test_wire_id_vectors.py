@@ -22,8 +22,8 @@ import pytest
 from prism_harness import HarnessError
 
 FILE = Path(__file__).parent / "fixtures" / "harness-wire-id-vectors.json"
-#: prism-parity 91ab26c, line endings as LF.
-PINNED = "0fafe87014c7c8cf02a7b4dbccd1e3c54d82b612d954ee083b1e22603343d60c"
+#: prism-parity 588780f, line endings as LF.
+PINNED = "0454a1f07cf43339afcca7e140bfa14cdcad8c7302c693f7b7d3290129fa4fc6"
 
 TEXT = FILE.read_text(encoding="utf-8")
 VECTORS: dict[str, Any] = json.loads(TEXT)
@@ -238,21 +238,38 @@ def test_a_result_contradicting_a_call_whose_id_repeats_anywhere_in_the_request_
     assert json.dumps(rows) == before
 
 
-def test_a_stored_item_with_no_call_id_is_left_to_core_which_refuses_it_as_an_invalid_id() -> None:
-    """The vector's refusal (``invalid_tool_call_id``) is core's, made when
-    it reads the stored item: the request view has no call id to judge it by
-    and never refuses it under another code first, so core's own order holds
-    (an invalid id before any pairing refusal)."""
-    vector = next(
-        v
-        for v in VECTORS["core"]["vectors"]
-        if v["id"] == "core-responses-stored-item-without-call-id"
-    )
+#: Core vectors whose refusal (``invalid_tool_call_id``) is core's, made when
+#: it reads a stored Responses item with no call_id: the request view has no
+#: call id to judge such an item by, so it passes the item through unchanged
+#: and never refuses it under another code first (core's order holds: an
+#: invalid id before any pairing refusal).
+LEFT_TO_CORE = [
+    "core-responses-stored-item-without-call-id",
+    "core-responses-held-stored-item-without-call-id",
+]
+
+
+@pytest.mark.parametrize("vector_id", LEFT_TO_CORE)
+def test_a_stored_item_with_no_call_id_is_left_to_core_which_refuses_it_as_an_invalid_id(
+    vector_id: str,
+) -> None:
+    vector = next(v for v in VECTORS["core"]["vectors"] if v["id"] == vector_id)
     assert vector["expected"] == {"refused": "invalid_tool_call_id"}
     rows = core_rows(vector["messages"])
-    sent = sent_rows(rows)
-    stored = sent[1]["additional_content"]["output_items"][0]
-    assert "call_id" not in stored and stored["id"] == "x"
+    stored = [
+        item
+        for row in rows
+        if row["type"] == "assistant"
+        for item in row["additional_content"].get("output_items", [])
+    ]
+    sent = [
+        item
+        for row in sent_rows(rows)
+        if row["type"] == "assistant"
+        for item in row["additional_content"].get("output_items", [])
+    ]
+    assert sent == stored
+    assert all("call_id" not in item for item in sent)
 
 
 #: Ids drawn from a small pool with lookalikes, long ids and characters
