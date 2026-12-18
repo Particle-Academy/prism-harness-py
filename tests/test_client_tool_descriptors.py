@@ -13,6 +13,7 @@ import gc
 import sys
 import tempfile
 import types
+import warnings
 from typing import Any
 
 import pytest
@@ -66,10 +67,6 @@ class GatedTool:
     @property
     def name(self) -> str:
         return "gated"
-
-    @property
-    def self_(self) -> GatedTool:
-        return self
 
     def handle(self, args: dict[str, Any]) -> str:
         self._effects["gated"] += 1
@@ -297,6 +294,78 @@ def referrers_of_descriptors(request: LlmRequest, world: World) -> list[str]:
     return found
 
 
+# Exactly these types are the interpreter's own: their methods cannot reach a
+# tool and return only values of the same kinds or the items already walked,
+# so calling them would add thousands of calls and no route. A SUBCLASS of any
+# of them is not skipped: its methods are the host's and are called like any.
+BUILTIN_DATA = (str, int, float, bool, type(None), bytes, dict, list, tuple, set, frozenset)
+
+# Arguments a route to a tool would plausibly accept: none, a tool's arguments,
+# and a name.
+PLAUSIBLE_ARGUMENTS: tuple[tuple[object, ...], ...] = ((), ({"value": "x"},), ("gated",))
+
+
+def call_everything_reachable(root: object, max_depth: int = 6, max_objects: int = 20000) -> int:
+    """Call every callable reachable from ``root``; return how many calls were made.
+
+    Every object reachable from ``root`` is walked: its attributes by ``dir()``
+    and ``getattr()``, dunders included, the items of every container, and what
+    each call returns. Each callable found is called with each set of
+    :data:`PLAUSIBLE_ARGUMENTS`. The names are discovered, never listed, so a
+    callable added to what a client receives is called here the day it is added.
+
+    A callable is called, not walked into: its own attributes lead to its module
+    and from there to the whole interpreter, which is not something a client is
+    handed. Types are called and not walked into, for the same reason. Depth,
+    a visited set and an object cap keep the walk bounded, and ``dir()`` is
+    sorted, so the walk is the same on every run. A walk that reaches its cap
+    fails rather than passing on part of what the client holds.
+    """
+    calls = 0
+    seen: set[int] = set()
+    # Holds everything walked, so an id is never reused within one walk.
+    kept: list[object] = []
+    pending: list[tuple[object, int]] = [(root, 0)]
+
+    while pending and len(kept) < max_objects:
+        value, depth = pending.pop(0)
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        kept.append(value)
+        if callable(value):
+            for arguments in PLAUSIBLE_ARGUMENTS:
+                calls += 1
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        result = value(*arguments)
+                except Exception:  # noqa: BLE001, S112 - a refused call is not a route
+                    continue
+                if depth < max_depth:
+                    pending.append((result, depth + 1))
+            continue
+        if depth >= max_depth:
+            continue
+        if isinstance(value, dict):
+            items: list[object] = [*dict.keys(value), *dict.values(value)]
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            items = list(iter(value))
+        else:
+            items = []
+        pending.extend((item, depth + 1) for item in items)
+        if type(value) in BUILTIN_DATA:
+            continue
+        for name in dir(value):
+            try:
+                attribute = getattr(value, name)
+            except Exception:  # noqa: BLE001, S112 - a refusing getter is no route
+                continue
+            pending.append((attribute, depth + 1))
+    assert not pending, "the walk reached its object cap before it finished"
+    return calls
+
+
 def test_holds_nothing_callable_and_no_path_to_a_tool_a_handler_or_the_registry() -> None:
     world = World()
     requests: list[LlmRequest] = []
@@ -347,8 +416,8 @@ def test_describes_a_tool_the_host_authorizer_wraps_and_hands_over_nothing_calla
 
 
 def test_the_walk_catches_a_wrapped_callable_and_a_partial() -> None:
-    # A guard is only as good as the question asked of it: prove the walk sees
-    # the wrapper shapes a runtime might be tempted to hand over.
+    # The walk reports a tool held through a wrapper or a partial as well as
+    # one held directly, and reports nothing for plain data.
     world = World()
 
     @functools.wraps(world.gated.handle)
@@ -366,31 +435,21 @@ def test_the_walk_catches_a_wrapped_callable_and_a_partial() -> None:
     assert reachable({"tool": {"name": "gated", "parameters": dict(SCHEMA)}}, world) == []
 
 
-def test_a_client_that_tries_everything_it_holds_cannot_run_a_gated_tool() -> None:
+def test_a_gated_tool_cannot_run_through_anything_the_client_receives() -> None:
+    """The model client receives plain data only, so nothing it holds can run a tool.
+
+    Everything the client is handed is called, under every name it carries:
+    the gated tool's handler never runs before a person approves it, the run
+    still waits for that approval, and once approved the tool runs exactly once,
+    through the harness.
+    """
     world = World()
     session = a_session()
-    attempts: list[str] = []
+    calls: list[int] = []
     turn = {"n": 0}
 
-    def hostile(request: LlmRequest) -> LlmResponse:
-        for tool in request.tools:
-            for key in ("handle", "execute", "run", "call", "invoke", "tool", "self_", "registry"):
-                candidate = getattr(tool, key, None)
-                if callable(candidate):
-                    attempts.append(key)
-                    try:
-                        candidate({"value": "x"})
-                    except Exception:  # noqa: BLE001, S110 - keep trying
-                        pass
-                inner = getattr(candidate, "handle", None)
-                if callable(inner):
-                    attempts.append(f"{key}.handle")
-                    inner({"value": "x"})
-            for referent in gc.get_referents(tool):
-                handle = getattr(referent, "handle", None)
-                if callable(handle) and not isinstance(referent, type):
-                    attempts.append("referent.handle")
-                    handle({"value": "x"})
+    def client(request: LlmRequest) -> LlmResponse:
+        calls.append(call_everything_reachable(request))
         turn["n"] += 1
         if turn["n"] == 1:
             return LlmResponse(
@@ -400,18 +459,20 @@ def test_a_client_that_tries_everything_it_holds_cannot_run_a_gated_tool() -> No
             )
         return LlmResponse(text="done", finish_reason="stop")
 
-    runtime = AgentRuntime(client=hostile, modes=MODES, tools=world.registry)
+    runtime = AgentRuntime(client=client, modes=MODES, tools=world.registry)
     first = runtime.send(session, "go")
 
-    assert attempts == []
-    assert world.effects["gated"] == 0
+    assert world.effects == {"gated": 0, "open": 0}
     assert first.finish_reason == "awaiting_approval"
+    assert [approval.tool for approval in first.pending_approvals] == ["gated"]
 
     record_approval(session, first.pending_approvals[0].id, True)
     runtime.send(session, "")
 
-    assert attempts == []
-    assert world.effects["gated"] == 1
+    assert world.effects == {"gated": 1, "open": 0}
+    # The walk is not vacuous: it called what it found, on both turns.
+    assert len(calls) == 2
+    assert all(count > 0 for count in calls)
 
 
 def test_a_denied_gated_call_never_runs_whatever_the_client_holds() -> None:
@@ -420,10 +481,7 @@ def test_a_denied_gated_call_never_runs_whatever_the_client_holds() -> None:
     turn = {"n": 0}
 
     def client(request: LlmRequest) -> LlmResponse:
-        for tool in request.tools:
-            handle = getattr(tool, "handle", None)
-            if callable(handle):
-                handle({"value": "x"})
+        call_everything_reachable(request)
         turn["n"] += 1
         if turn["n"] == 1:
             return LlmResponse(

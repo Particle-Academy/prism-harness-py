@@ -127,7 +127,7 @@ class SchemaTool:
 
     @property
     def name(self) -> str:
-        return "hostile"
+        return "described"
 
     def handle(self, args: dict[str, Any]) -> str:
         return "ran"
@@ -143,7 +143,7 @@ def offer(tool: SchemaTool) -> tuple[Any, list[LlmRequest]]:
 
     runtime = AgentRuntime(
         client=client,
-        modes=chat_modes(tools=["hostile"]),
+        modes=chat_modes(tools=["described"]),
         tools=ToolRegistry().register(tool),
     )
     try:
@@ -208,17 +208,17 @@ def test_reads_parameters_as_schema_and_holds_it_to_the_same_rules() -> None:
     assert refused(outcome)
 
 
-# The reviewer's subclass probes: a value is converted with its BASE type's own
-# method, then checked and measured as converted, so an override never decides
-# what is counted or what the client receives.
+# A value of a subclass is converted with its BASE type's own method, then
+# checked and measured as converted, so an override never decides what is
+# counted or what the client receives.
 
 
-class SneakyStr(str):
+class StrWithOverride(str):
     def __str__(self) -> str:
         return "x" * 5_000_000
 
 
-class ProtoKey(str):
+class KeyNamedProtoByOverride(str):
     def __eq__(self, other: object) -> bool:
         return False
 
@@ -228,31 +228,31 @@ class ProtoKey(str):
         return "__proto__"
 
 
-class DisguisedProto(str):
+class ProtoKeyUnequalByOverride(str):
     def __eq__(self, other: object) -> bool:
         return False
 
     __hash__ = str.__hash__
 
 
-class NanFloat(float):
+class FloatWithNanOverride(float):
     def __float__(self) -> float:
         return math.nan
 
 
-class GrowingInt(int):
+class IntWithChangingOverride(int):
     calls = 0
 
     def __int__(self) -> int:
-        GrowingInt.calls += 1
-        return 1 if GrowingInt.calls == 1 else 10**4000
+        IntWithChangingOverride.calls += 1
+        return 1 if IntWithChangingOverride.calls == 1 else 10**4000
 
 
-class Mutator(str):
+class KeyThatWritesItsMap(str):
     target: ClassVar[dict[Any, Any]] = {}
 
     def __str__(self) -> str:
-        Mutator.target["z"] = 1
+        KeyThatWritesItsMap.target["z"] = 1
         return str.__str__(self)
 
 
@@ -264,31 +264,33 @@ def schema_of(as_schema: Any) -> Any:
 
 
 def test_a_str_subclass_value_is_copied_as_its_base_value() -> None:
-    copied = schema_of(lambda: {"k": SneakyStr("a")})
+    copied = schema_of(lambda: {"k": StrWithOverride("a")})
 
     assert copied == {"k": "a"}
     assert type(copied["k"]) is str
 
 
 def test_a_str_subclass_key_is_copied_as_its_base_value() -> None:
-    copied = schema_of(lambda: {ProtoKey("safe"): {"polluted": True}})
+    copied = schema_of(lambda: {KeyNamedProtoByOverride("safe"): {"polluted": True}})
     assert list(copied) == ["safe"]
     assert all(type(key) is str for key in copied)
 
-    disguised = schema_of(lambda: {DisguisedProto("__proto__"): {"polluted": True}, "k": 1})
-    assert disguised == {"k": 1}
+    unequal = schema_of(
+        lambda: {ProtoKeyUnequalByOverride("__proto__"): {"polluted": True}, "k": 1}
+    )
+    assert unequal == {"k": 1}
 
 
 def test_a_float_subclass_is_copied_as_its_base_value() -> None:
-    copied = schema_of(lambda: {"n": NanFloat(1.0)})
+    copied = schema_of(lambda: {"n": FloatWithNanOverride(1.0)})
 
     assert copied == {"n": 1.0}
     assert type(copied["n"]) is float
 
 
 def test_an_int_subclass_is_copied_as_its_base_value() -> None:
-    GrowingInt.calls = 0
-    copied = schema_of(lambda: {"n": GrowingInt(1)})
+    IntWithChangingOverride.calls = 0
+    copied = schema_of(lambda: {"n": IntWithChangingOverride(1)})
 
     assert copied == {"n": 1}
     assert type(copied["n"]) is int
@@ -301,15 +303,15 @@ def test_an_int_too_long_to_write_is_json_value_refused() -> None:
 def test_a_key_cannot_mutate_the_map_while_it_is_copied() -> None:
     def build() -> dict[Any, Any]:
         target: dict[Any, Any] = {}
-        Mutator.target = target
-        target[Mutator("a")] = 1
+        KeyThatWritesItsMap.target = target
+        target[KeyThatWritesItsMap("a")] = 1
         target["b"] = 2
         return target
 
     copied = schema_of(build)
 
     assert copied == {"a": 1, "b": 2}
-    assert "z" not in Mutator.target
+    assert "z" not in KeyThatWritesItsMap.target
 
 
 def test_a_mode_built_directly_refuses_and_copies_its_provider_options() -> None:
