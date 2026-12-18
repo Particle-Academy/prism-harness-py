@@ -580,6 +580,11 @@
   while its approved call runs stops the resume with `run_not_permitted`
   (`parked_elsewhere`); a copy that differs only in how a number is written
   (`1.0` for `1`, `-0.0` for `0`) is the same step.
+- A step runs none of its gated calls when two of its calls share the id the
+  model gave them (`result_id` when a call carries one, such as a Responses
+  `call_id`, else `id`). Calls whose model ids differ are distinct calls even
+  when another id they carry is shared, and each runs only on its own
+  approval.
 
 ### Parity
 

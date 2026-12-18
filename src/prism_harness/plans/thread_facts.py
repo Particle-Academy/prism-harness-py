@@ -16,6 +16,7 @@ from prism_harness.thread_rows import (
     repeats_call_ids,
     requested_step,
     standing_decisions,
+    step_calls,
     step_requests,
     step_rows,
     superseded_approval_ids,
@@ -121,22 +122,22 @@ def approved_calls_awaiting_result(rows: Rows, name: str, digest: str) -> int:
                     ) and (response.get("approved") is True)
     for row in [] if at is None else [rows[at]]:
         if repeats_call_ids(row):
-            # No call of a step with a repeated id is approved (G-392).
+            # No call of a step with a repeated model call id is approved.
             return 0
         approved = {approval_id for approval_id, yes in decided.items() if yes}
+        # Each approved request counts ONLY the call it is paired with, by
+        # position: two calls sharing an id never both count on one approval.
         approved_calls = {
-            request["tool_call_id"]
-            for request in _dicts(row.get("tool_approval_requests"))
-            if isinstance(request.get("approval_id"), str)
-            and request["approval_id"] in approved
-            and isinstance(request.get("tool_call_id"), str)
+            index
+            for request, index in step_requests(rows, at)
+            if index is not None and request.get("approval_id") in approved
         }
         count = 0
-        for call in _dicts(row.get("tool_calls")):
+        for index, call in enumerate(step_calls(row)):
             call_id = call.get("id")
             if (
                 not isinstance(call_id, str)
-                or call_id not in approved_calls
+                or index not in approved_calls
                 or call_id in finished
                 or call.get("name") != name
             ):

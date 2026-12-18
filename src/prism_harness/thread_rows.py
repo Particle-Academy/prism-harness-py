@@ -2265,24 +2265,42 @@ REPEATED_CALL_ID = "Tool call was not run because another call in this step has 
 
 
 def repeats_call_ids(assistant: Mapping[str, Any]) -> bool:
-    """Whether a tool call id repeats among one step's calls (an empty or
-    missing id counts), or a ``tool_call_id`` or an ``approval_id`` among its
-    approval requests (G-392, G-387 round 13).
+    """Whether a MODEL call id (:func:`_model_call_id`) repeats among one
+    step's calls (an empty or missing id counts), or among the calls its
+    approval requests name, or an ``approval_id`` repeats among them.
 
     Such a step cannot say which decision answers which call, so none of its
-    gated calls runs.
+    gated calls runs. Calls whose model call ids differ are distinct calls
+    even when another id they carry (a Responses item id) is shared.
     """
-    ids = [_text(call.get("id")) for call in step_calls(assistant)]
+    calls = step_calls(assistant)
+    ids = [_model_call_id(call) for call in calls]
     requests = _dicts(assistant.get("tool_approval_requests"))
-    asked = [_text(request.get("tool_call_id")) for request in requests]
-    # A repeated APPROVAL id (G-387 round 13) cannot say which call it
-    # decides either: the same step, failed closed.
+    # A request names its call by ``tool_call_id`` and is paired with it by
+    # position: it is keyed by the model call id of that call. One left
+    # unpaired is keyed by the first call its ``tool_call_id`` names, so a
+    # second request for one call is a repeat; else by the id it names.
+    asked: list[str] = []
+    for request, index in paired_requests(assistant):
+        wanted = _text(request.get("tool_call_id"))
+        if index is None:
+            index = next((i for i, call in enumerate(calls) if _text(call.get("id")) == wanted), None)
+        asked.append(ids[index] if index is not None else "\x00" + wanted)
+    # A repeated approval id cannot say which call it decides either: the
+    # same step, failed closed.
     approvals = [_text(request.get("approval_id")) for request in requests]
     return (
         len(set(ids)) != len(ids)
         or len(set(asked)) != len(asked)
         or len(set(approvals)) != len(approvals)
     )
+
+
+def _model_call_id(call: Mapping[str, Any]) -> str:
+    """The id the model gave a call, which its result answers: ``result_id``
+    when the call carries one (a Responses ``call_id``), else ``id``."""
+    result_id = call.get("result_id")
+    return result_id if isinstance(result_id, str) and result_id else _text(call.get("id"))
 
 
 def paired_requests(
