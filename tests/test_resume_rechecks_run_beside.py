@@ -319,3 +319,57 @@ def harness_code_text(failure: str) -> str | None:
     if "(" not in failure or ")" not in failure:
         return None
     return failure[failure.index("(") + 1 : failure.index(")")]
+
+
+# -- the run begins only on the slot as stored -----------------------------------
+
+
+def _run_trees(world: World) -> dict[str, Any]:
+    session = world.session
+    stored = session._durable.get(session._run_trees_key())
+    runs = stored.get("runs") if isinstance(stored, dict) else None
+    return dict(runs) if isinstance(runs, dict) else {}
+
+
+def test_a_resume_that_moved_on_keeps_no_record_of_a_run_it_never_began() -> None:
+    world = World("guarded")
+    runtime, writer, _client, _ = _held(world, calls(("e1", "echo")), done("after"))
+    original = runtime._run_turn
+    trees: list[dict[str, Any]] = []
+
+    def hooked(session: Any, prompt: str, *args: Any, **kwargs: Any) -> Any:
+        resume = args[4] if len(args) > 4 else kwargs.get("resume")
+        if resume is not None and not trees:
+            runtime.send(world.session, "please echo")
+            trees.append(_run_trees(world))
+        return original(session, prompt, *args, **kwargs)
+
+    runtime._run_turn = hooked  # type: ignore[method-assign]
+    runtime.complete_tool(world.session, writer.capabilities[0], "doc body")
+
+    assert _run_trees(world) == trees[0]
+
+
+def test_a_slot_that_changes_as_the_resume_begins_is_never_written_over() -> None:
+    world = World("guarded")
+    runtime, writer, client, held_run = _held(world, done("resumed"))
+    session = world.session
+    remember = session._remember_run_tree
+    failed: list[str] = []
+
+    def remembered(run_id: str, member: dict[str, Any]) -> None:
+        remember(run_id, member)
+        if run_id != held_run and not failed:
+            # After the resume read the slot, before its run is written:
+            # another writer ends the held run.
+            failed.append(run_id)
+            session.fail_run(held_run, "reaped")
+
+    session._remember_run_tree = remembered  # type: ignore[method-assign]
+    runtime.complete_tool(session, writer.capabilities[0], "doc body")
+
+    run = session.run()
+    assert run is not None and run["id"] == held_run and run["status"] == "failed"
+    assert world.of(RunStarted)[-1].run_id == held_run
+    assert len(client.sent) == 1
+    _no_internal_name(world)
