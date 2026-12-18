@@ -182,7 +182,7 @@ class LlmRequest:
     #: what it parsed as ``structured``; the harness checks that against this
     #: same schema before the caller sees it.
     schema: dict[str, Any] | None = None
-    #: How to lay the request out for the provider's prompt cache (G-391.2),
+    #: How to lay the request out for the provider's prompt cache,
     #: the same JSON the PHP reference's ``PromptLayout::toArray()`` returns:
     #: ``systemBlocks`` (send these as the system prompt, block #1 marked with
     #: its ``cacheTtl`` where the provider takes marks), ``contextMessages``
@@ -986,7 +986,7 @@ class AgentRuntime:
                 if plan_context == ""
                 else "\n\n".join(part for part in (mode.system_prompt, plan_context) if part)
             )
-            # G-391.2: refused before anything is recorded when the session
+            # Refused before anything is recorded when the session
             # asks for more caching than the mode allows.
             cache_policy = mode.cache.narrowed_by(session.cache_policy())
             # A ``cache_control`` in a provider tool's options is a host mark
@@ -1199,7 +1199,7 @@ class AgentRuntime:
                 return unsupplied
 
             called: list[str] = []
-            # G-391.2: laid out once per run, after the offer is final. The
+            # Laid out once per run, after the offer is final. The
             # plan context is Volatile; the policy is the mode's, narrowed by
             # the session.
             layout = build_prompt_layout(

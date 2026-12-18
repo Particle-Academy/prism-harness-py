@@ -42,7 +42,7 @@ class AgentMode:
     agents: list[str] = field(default_factory=list)
     #: Whether runs in this mode may keep an agent plan (G-360). Off unless set.
     plans: bool = False
-    #: What runs in this mode may cache at the provider (G-391.2). A session
+    #: What runs in this mode may cache at the provider. A session
     #: may narrow it and never widen it.
     cache: CachePolicy = field(default_factory=CachePolicy.defaults)
     #: Where volatile context goes: ``conversation`` (a system message after
@@ -362,7 +362,7 @@ def _provider_options(name: str, declared: object) -> dict[str, Any]:
 
 
 def _cache_for(name: str, mode: dict[str, Any]) -> tuple[CachePolicy, str, bool]:
-    """A mode's prompt-cache declaration (G-391.2). Anything malformed is
+    """A mode's prompt-cache declaration. Anything malformed is
     refused rather than cached anyway, so a string "false" cannot turn
     sensitivity off."""
     sensitive = mode.get("sensitive", False)

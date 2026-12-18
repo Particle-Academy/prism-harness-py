@@ -1,6 +1,6 @@
-"""G-391.2: prompt caching, entered where a host enters (``runtime.send``) and
+"""Prompt caching, entered where a host enters (``runtime.send``) and
 read off the request the model client receives. Shapes:
-``sandbox/g387/g391-2-READY.txt``. Mirrors prism-harness-ts/test/prompt-caching.test.ts.
+the PHP reference's ``prompt-cache-layout`` corpus. Mirrors prism-harness-ts/test/prompt-caching.test.ts.
 """
 
 from __future__ import annotations

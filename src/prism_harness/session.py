@@ -280,7 +280,7 @@ class Session:
         return self._write("provider", provider)
 
     def cache_policy(self) -> CachePolicy | None:
-        """The prompt-cache policy this session asked for (G-391.2), or None.
+        """The prompt-cache policy this session asked for, or None.
 
         A stored value that no longer parses reads as OFF: the narrowest
         policy, never the mode's."""

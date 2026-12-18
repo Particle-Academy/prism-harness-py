@@ -1,6 +1,6 @@
-"""Prompt caching through the harness (G-391.2), as INTENT.
+"""Prompt caching through the harness, as INTENT.
 
-The PHP reference decides these shapes (``sandbox/g387/g391-2-READY.txt``); this
+The PHP reference decides these shapes (its ``prompt-cache-layout`` corpus); this
 port produces the same layout from the same inputs, byte for byte. This package
 has no provider dependency, so the harness does not write cache hints itself:
 it hands the layout to the model client on ``LlmRequest.layout`` and the client
