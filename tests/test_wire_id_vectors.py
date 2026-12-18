@@ -31,9 +31,8 @@ VECTORS: dict[str, Any] = json.loads(TEXT)
 
 def sent_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """A step's results put in call order, then the wire ids."""
-    from prism_harness.wire_ids import with_wire_ids
-
     from prism_harness.thread_rows import results_in_call_order
+    from prism_harness.wire_ids import with_wire_ids
 
     return with_wire_ids(results_in_call_order(rows))
 

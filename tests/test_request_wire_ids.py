@@ -731,22 +731,38 @@ def _stored_block_step(city: str) -> dict[str, Any]:
 def test_replayed_content_holding_no_call_counts_when_finding_repeated_ids(
     first: str, second: str
 ) -> None:
-    rig = Rig([])
-    rig.session.thread().record(
+    """A row's replayed tool_use block that holds no call shares c1 with a
+    later step's call: a result stating the other's arguments is refused,
+    whichever of the two it answers."""
+    with pytest.raises(HarnessError) as refused:
+        with_wire_ids(
+            [
+                {"type": "user", "content": "Paris, then Rome?"},
+                _stored_block_step("Paris"),
+                results([("c1", "weather", first)]),
+                assistant([("c1", "weather", "Rome")]),
+                results([("c1", "weather", second)]),
+            ]
+        )
+
+    assert refused.value.code == "duplicate_tool_call_id"
+
+
+def test_replayed_content_holding_no_call_with_results_stating_their_own_arguments_is_sent() -> (
+    None
+):
+    sent = with_wire_ids(
         [
             {"type": "user", "content": "Paris, then Rome?"},
             _stored_block_step("Paris"),
-            results([("c1", "weather", first)]),
+            results([("c1", "weather", "Paris")]),
             assistant([("c1", "weather", "Rome")]),
-            results([("c1", "weather", second)]),
+            results([("c1", "weather", "Rome")]),
         ]
     )
 
-    with pytest.raises(HarnessError) as refused:
-        rig.agent.send(rig.session, "next")
-
-    assert refused.value.code == "duplicate_tool_call_id"
-    assert rig.requests == []
+    assert sent_calls(sent) == ["c1_1"]
+    assert sent_results(sent) == [("c1", "weather-Paris"), ("c1_1", "weather-Rome")]
 
 
 def test_a_stored_function_call_item_holding_no_call_counts_by_its_call_id() -> None:
@@ -804,6 +820,49 @@ def test_a_stored_function_call_item_holding_no_call_counts_by_its_call_id() -> 
     rows[3]["tool_calls"][0]["result_id"] = "call_x"
 
     with pytest.raises(HarnessError) as refused:
-        request_view(rows)
+        with_wire_ids(rows)
 
     assert refused.value.code == "duplicate_tool_call_id"
+
+
+@pytest.mark.parametrize("stated", ["Paris", "Rome"], ids=["stored-arguments", "own-arguments"])
+def test_a_model_steps_replayed_block_holding_no_call_counts_at_the_seam(stated: str) -> None:
+    """The model's first step carries a tool_use block for c1 beside its one
+    call c2; its next step calls c1 (gated, parked). A host records c1's
+    result stating ``stated``: the stored block's arguments contradict the
+    call the result pairs with and nothing is sent; its own are sent."""
+
+    class Book:
+        name = "book"
+
+        def handle(self, args: dict[str, Any]) -> Any:
+            return "booked"
+
+    first = LlmResponse(
+        text="",
+        finish_reason="tool_calls",
+        tool_calls=[LlmToolCall("c2", "weather", {"city": "Oslo"})],
+        additional_content={
+            "content_blocks": [
+                {"type": "tool_use", "id": "c2", "name": "weather", "input": {"city": "Oslo"}},
+                {"type": "tool_use", "id": "c1", "name": "book", "input": {"city": "Paris"}},
+            ]
+        },
+    )
+    rig = Rig(
+        [first, step(LlmToolCall("c1", "book", {"city": "Rome"}))],
+        gated=("book",),
+        extra=(Book(),),
+    )
+    assert rig.agent.send(rig.session, "go").finish_reason == "awaiting_approval"
+    rig.session.thread().record([results([("c1", "book", stated)])])
+    sent = len(rig.requests)
+
+    if stated == "Paris":
+        with pytest.raises(HarnessError) as refused:
+            rig.agent.send(rig.session, "next")
+        assert refused.value.code == "duplicate_tool_call_id"
+        assert len(rig.requests) == sent
+    else:
+        rig.agent.send(rig.session, "next")
+        assert len(rig.requests) == sent + 1
