@@ -620,9 +620,11 @@ that is paused now. A resume that finds its step already answered
 (another worker's resume of it finished first) runs nothing and is not
 refused.
 
-A parked step written by the host can only be denied. A step that asks for
-approval and is recorded with no runtime to ask is recorded without a
-record of what was supplied, so approving it is refused on resume
+A parked step the host records is judged by the record the session's
+runtime stores with it (the registered runtime, else the first to serve the
+session), never by anything the host writes. A step that asks for approval
+and is recorded with no runtime to ask is recorded without a record of what
+was supplied, so it can only be denied: approving it is refused on resume
 (`offer_probe_required`). A step stored before this rule existed is resumed
 within the tool names its own row recorded; one with none is refused as
 above.
