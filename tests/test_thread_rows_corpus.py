@@ -8,6 +8,7 @@ refuses.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -56,9 +57,10 @@ def with_wire_ids(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return wire(rows)
 
 
-CORPUS: dict[str, Any] = json.loads(
-    (Path(__file__).parent / "fixtures" / "harness-thread-rows.json").read_text(encoding="utf-8")
-)
+TEXT = (Path(__file__).parent / "fixtures" / "harness-thread-rows.json").read_text(encoding="utf-8")
+#: prism-parity fbbc168 (suites/harness-thread-rows/cases.json), line endings as LF.
+PINNED = "47c14566f4a6026da6954042e1ed17fcef8b7adac1d5e2d5d6a49a1c0dd9e92b"
+CORPUS: dict[str, Any] = json.loads(TEXT)
 
 
 def rows_for(case: dict[str, Any]) -> list[Any]:
@@ -332,32 +334,15 @@ def in_run(spec: dict[str, Any]) -> Any:
 #: null). Each is held to the REFERENCE's recording instead.
 UNRECORDED = frozenset(case["id"] for case in CORPUS["cases"] if case["rows"].get("py") is None)
 
-#: Rows whose vendored reference recording predates a coordinator ruling this
-#: port builds to. Strict: one that starts matching fails, so the list stays
-#: honest. Each waits for the reference to be recorded again.
-AGAINST_A_RULING: dict[str, str] = {
-    "thr-0049": (
-        "the reference recording sends the first call r9, a result whose arguments contradict "
-        "the call it pairs with in order; under the pairing ruling (same-id results pair in "
-        "order, a contradiction is refused) this port refuses the request with "
-        "duplicate_tool_call_id, as the TypeScript port's recording does"
-    ),
-}
 
-
-def _case(case: dict[str, Any]) -> Any:
-    reason = AGAINST_A_RULING.get(case["id"])
-    if reason is not None:
-        return pytest.param(
-            case, id=case["id"], marks=pytest.mark.xfail(strict=True, reason=reason)
-        )
-    return pytest.param(case, id=case["id"])
+def test_the_corpus_is_the_vendored_file_byte_for_byte() -> None:
+    digest = hashlib.sha256(TEXT.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+    assert digest == PINNED
 
 
 def test_is_the_whole_suite_not_a_subset_someone_trimmed_to_green() -> None:
     assert len(CORPUS["cases"]) == 80
-    assert len(UNRECORDED) == 18
-    assert set(AGAINST_A_RULING) <= UNRECORDED
+    assert UNRECORDED == {"thr-0078", "thr-0079"}
 
 
 def output_for(case: dict[str, Any]) -> Any:
@@ -370,7 +355,7 @@ def output_for(case: dict[str, Any]) -> Any:
         return {"refused": error.code}
 
 
-@pytest.mark.parametrize("case", [_case(case) for case in CORPUS["cases"]])
+@pytest.mark.parametrize("case", CORPUS["cases"], ids=[case["id"] for case in CORPUS["cases"]])
 def test_stores_and_replays_the_rows_the_corpus_records_for_this_port(case: dict[str, Any]) -> None:
     produced = json.dumps(output_for(case), ensure_ascii=False, separators=(",", ":"))
 
