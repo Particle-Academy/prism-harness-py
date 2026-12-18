@@ -195,11 +195,11 @@ _TURN_LEASES: ContextVar[dict[str, _TurnLease]] = ContextVar("_TURN_LEASES", def
 
 def renew_turn_leases(run_id: str | None = None) -> None:
     """Renew every run lease this context's turns hold, before a model step
-    and before a tool (G-387 round 18, A10). There is no heartbeat: a
-    renewal extends a lease only while it is still the turn's own and
-    unexpired. A lease that lapsed, or that another worker took, is left as
-    it is, and the turn stops here with ``session_lock_lost``: it sends no
-    further request and runs no further tool (G-414)."""
+    and before a tool. There is no heartbeat: a renewal extends a lease
+    only while it is still the turn's own and unexpired. A lease that
+    lapsed, or that another worker took, is left as it is, and the turn
+    stops here with ``session_lock_lost``: it sends no further request and
+    runs no further tool."""
     for lease in _TURN_LEASES.get().values():
         if run_id is not None and lease.run_id is None:
             lease.run_id = run_id
@@ -1789,8 +1789,8 @@ class Session:
 
         def fenced(write: Callable[[], Any], thread: bool) -> Any:
             # Every write the runtime makes as this turn's own, run under the
-            # lease key's lock with the check that the lease is still ours
-            # (G-472 W2b): no worker can take it between the two. A nested
+            # lease key's lock with the check that the lease is still ours:
+            # no worker can take it between the two. A nested
             # turn's write first holds every enclosing turn's lease lock,
             # root first, each checked: a child whose parent lost its lease
             # writes nothing, its failure path included.

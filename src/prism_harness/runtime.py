@@ -2739,7 +2739,7 @@ class AgentRuntime:
                 call.name, [candidate.name for candidate in offered]
             )
 
-        # Before each tool (A10), and outside the handler's own failure
+        # Before each tool, and outside the handler's own failure
         # handling: a lease that lapsed or was taken ends the run with
         # ``session_lock_lost``, and the tool never runs.
         renew_turn_leases()

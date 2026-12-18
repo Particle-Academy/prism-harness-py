@@ -24,8 +24,13 @@
   inside another run) require every enclosing run's lease as well as its own,
   checked root first under each lease's lock: once any enclosing run has lost
   its lease, the nested run writes nothing, its failure path included.
-- `Session.forget()` takes the state's lock. A run's end is decided from the
-  run as stored under that lock.
+- `Session.forget()` takes the state's lock; inside a run it takes the run's
+  lease lock first, in the same order as every state write, so a forget and a
+  state write never wait on each other. A run's end is decided from the run as
+  stored under that lock.
+- `AgentRuntime.decide()` called inside a run that has lost its lease fails
+  `session_lock_lost` instead of reporting the plan update quietly, as the
+  other plan hooks do.
 - The session lock taken inside a live turn whose lease lapsed or was taken
   fails `session_lock_lost` instead of taking a fresh token.
 
