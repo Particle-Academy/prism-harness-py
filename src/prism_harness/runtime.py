@@ -2222,7 +2222,16 @@ class AgentRuntime:
             # recorded since is never answered on a judgement made about
             # other rows. Refused before anything is written.
             if judged is not None and _judged_step(_without_copied_rows(stored)) != judged:
-                raise HarnessError.offer_unverifiable()
+                # Unless nothing is left to answer: no step is paused now and
+                # every call has its outcome (another worker's resume of the
+                # same step finished meanwhile). Nothing runs, as before.
+                if (
+                    requested_step(_without_copied_rows(stored)) is not None
+                    or self._unresolved(live, mode, stored) is not None
+                    or replaced_earlier_steps(stored)
+                ):
+                    raise HarnessError.offer_unverifiable()
+                return list(offered)
             earlier = replaced_earlier_steps(stored)
             if earlier:
                 _record_in_run(

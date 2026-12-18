@@ -71,9 +71,10 @@
   subclass that only adds attributes is taken as its plain value.
   Identifiers are stricter: each present id-like field (a tool call's id,
   name, result id and reasoning id; an approval request's approval id and
-  tool call id; a tool result's tool call id, tool name and result id; a
-  decision's approval id, listed or as a row's single
-  `tool_approval_response`, in a row, from a model client, or passed to
+  tool call id, also in a `tool_approval_request` row's `approvals`; a tool
+  result's tool call id, tool name and result id; a decision's approval id,
+  listed, as a `tool_approval_response` row's own or as a row's single
+  `tool_approval_response` field, in a row, from a model client, or passed to
   `record_approval` or `AgentRuntime.decide`) must be exactly a `str`.
   Bytes, a number, a bool, another object or any `str` subclass is refused
   with `inconsistent_host_value` before anything is written.
@@ -218,7 +219,9 @@
   the step. A resume judges its step again from the thread it reads under
   the session lock and answers only the step it judged: when the paused
   step there is not that step, the resume is refused
-  `offer_probe_required`, with nothing written and nothing run.
+  `offer_probe_required`, with nothing written and nothing run. A resume
+  that finds its step already answered (no step paused, every call with
+  its outcome) runs nothing and is not refused.
 - Behaviour change: a call in a parked step whose tool the mode does not list
   at all, and that needed no approval, is now answered "Tool call was not run
   because its tool is not offered" when the step resumes. It read "Tool call
