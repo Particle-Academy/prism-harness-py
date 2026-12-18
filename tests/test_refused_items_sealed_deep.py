@@ -36,6 +36,7 @@ from prism.value_objects.messages import SystemMessage, message_from_dict
 from prism_harness import (
     AgentRuntime,
     FileSessionStore,
+    HarnessError,
     LlmRequest,
     LlmResponse,
     LlmToolCall,
@@ -546,3 +547,132 @@ def test_a_call_named_by_content_past_the_depth_bound_is_refused_with_a_refused_
     row = session.thread().messages()[0].message
     assert [call["arguments"] for call in row["tool_calls"]] == [SEALED, SEALED]
     assert row["additional_content"]["output_items"] == [{"type": "wrapper", "id": "c2"}]
+
+
+class _Text(str):
+    """A str subclass: not exact text."""
+
+
+class _Shown:
+    """A host object that renders as the raw text through its own methods."""
+
+    def __str__(self) -> str:
+        return RAW
+
+    def __json__(self) -> str:
+        return RAW
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"raw": RAW}
+
+
+#: Identity keys carrying values that are not exact text, each holding the
+#: raw argument text: (key, value).
+NOT_TEXT: dict[str, tuple[str, Any]] = {
+    "object-under-status": ("status", {"x": RAW}),
+    "list-under-id": ("id", [RAW]),
+    "number-under-status": ("status", 7),
+    "str-subclass-under-name": ("name", _Text(RAW)),
+    "custom-object-under-status": ("status", _Shown()),
+}
+
+
+def _not_text_item(kind: str, key: str, value: Any) -> dict[str, Any]:
+    if kind == "server_tool_use":
+        item: dict[str, Any] = {
+            "type": "server_tool_use",
+            "id": "fc_1",
+            "name": "clock",
+            "input": RAW,
+        }
+    else:
+        item = _fc(RAW)
+    return {**item, key: value}
+
+
+@pytest.mark.parametrize("kind", ["function_call", "server_tool_use"])
+@pytest.mark.parametrize("case", list(NOT_TEXT))
+def test_a_host_items_identity_value_that_is_not_text_is_not_stored(case: str, kind: str) -> None:
+    key, value = NOT_TEXT[case]
+    listed = "content_blocks" if kind == "server_tool_use" else "output_items"
+    item = _not_text_item(kind, key, value)
+    try:
+        row, directory = _record({listed: [item]}, RAW)
+    except HarnessError:
+        return  # refused at the entry, with nothing written
+    stored = row["additional_content"][listed][0]
+    assert key not in stored or type(stored[key]) is str
+    assert [text for text in _stored_strings(directory) if TOKEN in text] == []
+
+
+@pytest.mark.parametrize(
+    ("shape", "listed", "provider"),
+    [
+        ("anthropic", "content_blocks", "anthropic"),
+        ("server_tool_use", "content_blocks", "anthropic"),
+        ("openai-responses", "output_items", "openai"),
+        ("openai-chat-completions", "tool_calls", "openai"),
+        ("mistral", "tool_calls", "mistral"),
+    ],
+)
+@pytest.mark.parametrize("case", list(NOT_TEXT))
+def test_a_models_identity_value_that_is_not_text_never_reaches_the_wire(
+    case: str, shape: str, listed: str, provider: str
+) -> None:
+    key, value = NOT_TEXT[case]
+    items: dict[str, dict[str, Any]] = {
+        "anthropic": {"type": "tool_use", "id": "fc_1", "name": "clock", "input": RAW},
+        "server_tool_use": {"type": "server_tool_use", "id": "fc_1", "name": "clock", "input": RAW},
+        "openai-responses": _fc(RAW),
+        "openai-chat-completions": dict(_CHAT),
+        "mistral": dict(_CHAT),
+    }
+    item = {**items[shape], key: value}
+    directory = tempfile.mkdtemp(prefix="prism-seal-value-")
+    session = (
+        _harness(directory)
+        .for_(Participant("User", 1))
+        .session("value")
+        .using_mode("chat")
+        .using_provider(provider)
+        .using_model("m")
+    )
+    responses = [
+        LlmResponse(
+            text="",
+            finish_reason="tool_calls",
+            tool_calls=[LlmToolCall("fc_1", "clock", RAW, "call_1")],  # type: ignore[arg-type]
+            additional_content={listed: [item]},
+        ),
+        LlmResponse(text="done", finish_reason="stop"),
+    ]
+    sent: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        sent.append(request)
+        return responses.pop(0)
+
+    runtime = AgentRuntime(
+        client=client,
+        tools=ToolRegistry().register(_Clock()),
+        modes=ModeRegistry(
+            {"default": "chat", "modes": {"chat": {"tools": ["clock"], "max_steps": 4}}}
+        ),
+    )
+    try:
+        runtime.send(session, "What time is it?")
+    except HarnessError:
+        assert [text for text in _stored_strings(directory) if TOKEN in text] == []
+        return
+    assert [text for text in _stored_strings(directory) if TOKEN in text] == []
+    for request in sent[1:]:
+        assert TOKEN not in repr(request.messages)
+        messages = [message_from_dict(m) for m in request.messages]
+        plain = [m for m in messages if not isinstance(m, SystemMessage)]
+        if listed == "content_blocks":
+            body: Any = anthropic_map(plain)
+        elif listed == "output_items":
+            body = responses_map(messages)
+        else:
+            body = chat_map(plain, [])
+        assert TOKEN not in json.dumps(body, default=str)
