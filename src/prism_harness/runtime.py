@@ -801,6 +801,7 @@ class AgentRuntime:
         additional_content: Sequence[object] = (),
         schema: dict[str, Any] | None = None,
         resume: Mapping[str, Any] | None = None,
+        resumes: str | None = None,
     ) -> AgentResponse:
         # A turn is never a runner start's OWN run, even one entered from
         # inside one (a hook or a host callback sending on a session): every
@@ -821,6 +822,17 @@ class AgentRuntime:
         if isinstance(prompt, str):
             prompt = stored_form(prompt)
         with outside_any_start(), session.run_lease(self.lock_ttl(session), prompt != ""):
+            # The resume of a settled step (``resumes``, the run that went
+            # pending) reads the run again under the session lock, now that
+            # its lease is held: another turn may have run since the settle
+            # released the lock. Unless the session's run is still that run,
+            # still waiting on its tools, with no cancel and no held step
+            # recorded since, it does nothing and writes nothing.
+            if resumes is not None and not session.lock(
+                lambda live: _still_waiting(live, resumes),
+                *self._locks(session, self._completion_wait(session)),
+            ):
+                raise _ResumeMovedOn
             return self._run_turn(
                 session, prompt, tool_names, context, additional_content, schema, resume
             )
@@ -3531,7 +3543,11 @@ class AgentRuntime:
         ):
             return
         try:
-            self._turn(session, "", resume=facts)
+            self._turn(session, "", resume=facts, resumes=run_id)
+        except _ResumeMovedOn:
+            # The run moved on before the resume held the lock: what is
+            # there now is another turn's, and is left as it is.
+            return
         except Exception as failure:  # noqa: BLE001 - reported; the result stays recorded
             logging.getLogger(__name__).warning(
                 "A turn resumed after its pending tools settled failed: %s.", class_label(failure)
@@ -3636,6 +3652,22 @@ _Unresolved = tuple[
     bool,
     list[int],
 ]
+
+
+class _ResumeMovedOn(Exception):
+    """A settled step's resume found, under the lock, that the session's run
+    is no longer the run that settled, waiting on its tools."""
+
+
+def _still_waiting(live: Session, run_id: str) -> bool:
+    """Under the session lock: the session's run, as stored, is still
+    ``run_id`` waiting on its tools, no cancel reached it, and no held step
+    has been recorded since (the settle removed the record)."""
+    return (
+        live.run_status(run_id) == "awaiting_tool"
+        and not live.cancel_requested_for(run_id)
+        and live.pending_tool_record() is None
+    )
 
 
 def _resume_facts_of(value: object, tool_names: object, actor: str | None) -> dict[str, Any] | None:

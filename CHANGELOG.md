@@ -43,6 +43,9 @@
   and then see the run done, or, past the wait, refuses it
   (`session_locked`) with nothing written, and the next caller to reach the
   run finishes it.
+- `complete_tool()` and `expire_pending_tools()` re-read the run under the
+  session lock before they resume it; a run that has moved on is left as it
+  is, with nothing written.
 
 - A durable, cross-process cancel (G-285): `session.cancel(run_id)` and
   `runtime.cancel(session, run_id)` return a `CancelOutcome` (`ok`,
