@@ -1,4 +1,4 @@
-"""G-391.6 rebase checklist item 4 (G-391.5 reaper x R18 lease): the run
+"""The run reaper against the run lease: the run
 reaper changes the run lease's token, so it must do it THROUGH THE FENCE every
 run-lease write goes through (under the ``<sessionKey>:lease`` key's lock, the
 token it read re-checked in the same step, as ``put_if_lease`` does), never with

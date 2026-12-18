@@ -161,7 +161,7 @@ class Session:
             else durable
         )
         self._ttl_seconds = ttl_seconds
-        # Who owns the runs this session begins (G-391.5). Default: no
+        # Who owns the runs this session begins. Default: no
         # installation id, so nothing is indexed for the reaper.
         self._run_owners = run_owners if run_owners is not None else RunOwners()
         # Who says which tools this session's offer holds now (G-387 round
@@ -1037,7 +1037,7 @@ class Session:
         if provisional:
             member[_PROVISIONAL] = run_id
         self._remember_run_tree(run_id, member)
-        # Who owns the run, and until when (G-391.5): read by the run reaper.
+        # Who owns the run, and until when: read by the run reaper.
         owner = self._run_owners.owner(lease_seconds)
         run: dict[str, Any] = {
             "id": run_id,
@@ -1450,7 +1450,7 @@ class Session:
         return self
 
     def _finish_run(self, run_id: str, status: str, extra: dict[str, Any]) -> Session:
-        # On an installation that reaps (G-391.5), the read and the write of
+        # On an installation that reaps, the read and the write of
         # the run's end happen under the session's cancel lock, the lock the
         # reaper ends a run under: a reaper can never write between them, so
         # a run is ended exactly once, by the worker or by the reaper.
@@ -1493,7 +1493,7 @@ class Session:
             if current is not None and current.get("id") != run_id:
                 return state
 
-            # A run the reaper ended (G-391.5) is never overwritten: a worker
+            # A run the reaper ended is never overwritten: a worker
             # that wakes after it was reaped no longer owns its run.
             if current is not None and isinstance(current.get("reaped"), dict):
                 raise HarnessError.session_lock_lost()

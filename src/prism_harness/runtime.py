@@ -1229,7 +1229,7 @@ class AgentRuntime:
                 # Housekeeping: the start's writes are provisional.
                 self._undo_start(session, member, run_id, started)
             failure = _failure(error)
-            # A run that lost its session (the reaper ended it, G-391.5)
+            # A run that lost its session (the reaper ended it)
             # writes no end and announces none: its end is already written.
             # Its code is read guarded: a getter that raises is not lost.
             lost = harness_code(error) == ErrorCode.SESSION_LOCK_LOST.value

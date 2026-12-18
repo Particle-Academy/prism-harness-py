@@ -78,8 +78,8 @@ class RunFailed:
 
 @dataclass(frozen=True)
 class RunReaped:
-    """The run reaper ended a ``running`` run whose worker is provably dead
-    (G-391.5). Terminal, INSTEAD of ``run.failed``: the record reads status
+    """The run reaper ended a ``running`` run whose worker is provably dead.
+    Terminal, INSTEAD of ``run.failed``: the record reads status
     ``failed``, failure ``reaped``. ``reason``: ``process_gone``,
     ``host_expired`` or ``worker_gone``."""
 
@@ -96,7 +96,7 @@ class RunReaped:
 @dataclass(frozen=True)
 class RunSuspect:
     """A ``running`` run's lease has ended with NO positive death signal
-    (G-391.5): reported, never ended. ``reason``: ``process_alive``,
+    yet: reported, never ended. ``reason``: ``process_alive``,
     ``process_unknown``, ``host_live`` or ``host_unknown``."""
 
     type: str = field(default="run.suspect", init=False)
@@ -111,7 +111,7 @@ class RunSuspect:
 
 @dataclass(frozen=True)
 class RunIndexOverflowed:
-    """The run reaper's index was full (G-391.5): ``dropped`` running runs were
+    """The run reaper's index was full: ``dropped`` running runs were
     pushed out of it since the last sweep that said so, and the reaper will
     never look at them. Emitted once per sweep that finds any, so the cap is
     never silent. ``max`` is the index's cap (5000). Not a run's event: no run
@@ -125,7 +125,7 @@ class RunIndexOverflowed:
 
 @dataclass(frozen=True)
 class RunCancelled:
-    """A run ended cancelled (G-285's shape). The reaper emits it, instead of
+    """A run ended cancelled (the durable cancel's shape). The reaper emits it, instead of
     ``run.reaped``, for a dead run whose cancel had been requested."""
 
     type: str = field(default="run.cancelled", init=False)

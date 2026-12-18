@@ -1,4 +1,4 @@
-"""G-391.5: the run reaper, the reference's shape (sandbox g391-5-READY).
+"""The run reaper, in the reference's shape.
 
 Every clock is injected and nothing sleeps: the worker's clock and the
 reaper's are separate. The worker is host-a; the reaper is host-b unless a

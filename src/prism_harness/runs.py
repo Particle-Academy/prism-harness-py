@@ -1,4 +1,4 @@
-"""The run reaper (G-391.5), the reference's shape (sandbox g391-5-READY).
+"""The run reaper, in the reference's shape.
 
 A run records its owner when it begins; :meth:`RunReaper.sweep` ends a
 ``running`` run only when it is this installation's, not parked on a person,
@@ -750,7 +750,7 @@ class RunReaper:
         return False
 
     def _cancel_requested(self, session_key: str, run_id: str) -> bool:
-        """The G-285 cancel flag as the reference reads it: the session's own, or the run's tree."""
+        """The durable cancel flag as the reference reads it: the session's own, or the run's tree."""
         flags = self.durable.get(f"{session_key}:cancel")
         if flags is not None and isinstance(flags.get("runs"), dict) and run_id in flags["runs"]:
             return True

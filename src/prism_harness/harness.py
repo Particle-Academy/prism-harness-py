@@ -39,7 +39,7 @@ __all__ = ["PendingSession", "PrismHarness"]
 
 
 class RunsConfig(TypedDict, total=False):
-    """The run reaper (G-391.5). Off until ``installation_id`` is set."""
+    """The run reaper. Off until ``installation_id`` is set."""
 
     installation_id: str | None
     worker_id: str | None
@@ -111,7 +111,7 @@ class PrismHarness:
             drivers=drivers if drivers is not None else {"default": MemorySessionStore},
             stores=stores,
         )
-        # The run reaper (G-391.5). Off until ``installation_id`` is set: a
+        # The run reaper. Off until ``installation_id`` is set: a
         # stable id for THIS deployment, different from every other
         # deployment sharing the store.
         self._runs: RunsConfig = dict(runs or {})  # type: ignore[assignment]
@@ -129,7 +129,7 @@ class PrismHarness:
         )
 
     def worker_registry(self) -> StoreWorkerRegistry:
-        """The registry worker hosts beat into (G-391.5)."""
+        """The registry worker hosts beat into."""
         return StoreWorkerRegistry(self._stores.durable(), self._runs.get("host_beat_ttl", 90))
 
     def beat_workers(self, host: str | None = None) -> None:
@@ -147,7 +147,7 @@ class PrismHarness:
         host: str | None = None,
         now: Clock | None = None,
     ) -> RunReaper:
-        """The run reaper over this harness's stores (G-391.5). Settles records only."""
+        """The run reaper over this harness's stores. Settles records only."""
         return RunReaper(
             ephemeral=self._stores.ephemeral(),
             durable=self._stores.durable(),
