@@ -97,6 +97,15 @@
 
 ### Changed
 
+- **Behaviour change:** a model's call to a tool its turn did not offer (no
+  source supplies it, the mode does not list it, or the turn's own tool list
+  left it out) is answered with the tool result "Not run: tool not
+  available.", a fixed text that names no tool, and the run goes on to the
+  model's next step. It is never parked for a person and never run, and it
+  gets no started row, so it never reads "Tool call was interrupted, it may
+  have run". An offered call in the same step still runs. Before, such a
+  call that needed nobody raised `HarnessError` coded `tool_not_available`
+  to the host, and one the mode gated was parked for approval.
 - **Behaviour change:** an approval is checked against the session's offer
   when it is recorded, by the same rule the resume runs its call under.
   `record_approval` and `AgentRuntime.decide` refuse an approval whose call

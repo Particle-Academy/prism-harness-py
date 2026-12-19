@@ -32,7 +32,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from decision_written import approval_past_the_offer
+from decision_written import approval_past_the_offer, stored_as_parked_unsupplied
 from test_runtime import CountingTool
 
 from prism_harness import (
@@ -116,11 +116,15 @@ class World:
 
 
 def _parked_by_the_runtime(counts: dict[str, int]) -> tuple[World, list[str]]:
-    """R1, registered, does not supply x; the model calls x; the run parks."""
-    r1 = _runtime(counts, "free", parks=True)
+    """R1, registered, does not supply x; the model calls x; the run parks.
+    The step stored is the one an earlier version parked there (this version
+    answers such a call at once and never parks it), made by parking through
+    a runtime that supplies x."""
+    r1 = _runtime(counts, "free")
     world = World(r1)
-    response = r1.send(world.session(), "go")
+    response = _runtime(counts, "free", "x", parks=True).send(world.session(), "go")
     assert response.finish_reason == "awaiting_approval"
+    stored_as_parked_unsupplied(world.session(), ["free"])
     approvals = [pending.id for pending in response.pending_approvals]
     return world, approvals
 
@@ -221,8 +225,11 @@ def test_a_runtime_park_with_no_record_resumes_within_its_recorded_names() -> No
 def test_another_runtime_resuming_with_none_registered_never_runs_what_the_park_lacked() -> None:
     counts: dict[str, int] = {}
     world = World(None)
-    r1 = _runtime(counts, "free", parks=True)
+    r1 = _runtime(counts, "free", "x", parks=True)
     response = r1.send(world.session(), "go")
+    assert response.finish_reason == "awaiting_approval"
+    # As an earlier version stored it, parked while R1 did not supply x.
+    stored_as_parked_unsupplied(world.session(), ["free"])
     for pending in response.pending_approvals:
         approval_past_the_offer(world.session(), pending.id)
     _runtime(counts, "free", "x").send(world.session(), "")

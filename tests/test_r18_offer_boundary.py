@@ -47,6 +47,7 @@ from prism_harness import (
 )
 
 NOT_OFFERED = "Tool call was not run because its tool is not offered"
+UNOFFERED = "Not run: tool not available."
 MODES = ModeRegistry(
     {
         "default": "m",
@@ -152,16 +153,33 @@ def test_a_sending_runtime_never_replaces_the_registered_one_for_the_park(
 
 
 def test_with_no_runtime_registered_the_serving_runtime_answers_for_the_park() -> None:
+    """The serving runtime does not supply ``x``: the step parks its call to
+    ``echo``, and the call to ``x`` beside it is answered at once and
+    recorded on the step as one its offer did not hold. Resumed by a runtime
+    that supplies ``x``, the approved call runs and ``x`` never does."""
     counts: dict[str, int] = {}
     harness = _harness("file", None)
-    sender = _runtime(counts, _calls_x(), "free")
+    calls = [LlmToolCall("e1", "echo", {}), LlmToolCall("c1", "x", {})]
+    sender = _runtime(
+        counts,
+        [LlmResponse(text="", finish_reason="tool_calls", tool_calls=calls)],
+        "free",
+        "echo",
+    )
     parked = sender.send(_session(harness), "go")
-    approval_past_the_offer(_session(harness), parked.pending_approvals[0].id)
+    assert parked.finish_reason == "awaiting_approval"
+    assert [pending.tool for pending in parked.pending_approvals] == ["echo"]
+    assert [r for r in _records(_session(harness)) if r != "<absent>"] == [
+        [{"tool_call_id": "c1", "approval_id": None}]
+    ]
+    # With no runtime registered, the runtime deciding serves the session.
+    sender.decide(_session(harness), parked.pending_approvals[0].id, True)
 
-    _runtime(counts, [], "free", "x").send(_session(harness), "")
+    _runtime(counts, [], "free", "echo", "x").send(_session(harness), "")
 
     assert counts.get("x", 0) == 0
-    assert _outcomes(_session(harness))["c1"] == [NOT_OFFERED]
+    assert counts.get("echo") == 1
+    assert _outcomes(_session(harness))["c1"] == [UNOFFERED]
 
 
 def test_the_offer_is_read_under_the_writes_lock() -> None:

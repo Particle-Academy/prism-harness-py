@@ -109,11 +109,12 @@ def _outcomes(session: Any) -> dict[str, list[str]]:
 
 
 def _stored_step(session: Any, call_id: str) -> dict[str, Any]:
-    return next(
+    step: dict[str, Any] = next(
         entry.message
         for entry in session.thread().messages()
         if any(call.get("id") == call_id for call in entry.message.get("tool_calls") or [])
     )
+    return step
 
 
 def _never_told_it_may_have_run(session: Any, requests: list[LlmRequest]) -> None:

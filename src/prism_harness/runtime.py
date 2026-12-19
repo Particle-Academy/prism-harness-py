@@ -1734,8 +1734,19 @@ class AgentRuntime:
             # replacement applies from the next call (G-326).
             auto_allowed: list[ToolCallInput] = []
             gated: list[ToolCallInput] = []
+            # A call to a tool this turn did not offer (none supplies it, the
+            # mode does not list it, or the turn's own tool list left it out)
+            # is answered UNOFFERED_RESULT: never asked about, never started,
+            # never run, and the model gets its next step. Gating or starting
+            # it would park a person on a tool the model was never given, or
+            # leave a started row that reads "it may have run".
+            unoffered: list[ToolCallInput] = [
+                call
+                for call in ([] if failed_finish else calls)
+                if call.id not in unusable and _offered(offered, call.name) is None
+            ]
             for call in [] if failed_finish else calls:
-                if call.id in unusable:
+                if call.id in unusable or call in unoffered:
                     continue
                 if call.name in person_gated:
                     # Asked about on the resumed step with no trusted offer
@@ -1889,7 +1900,11 @@ class AgentRuntime:
             # asked, a host) that replaced the step gave every call its one
             # outcome already: such a call gets no started row and never
             # runs, so it is never "not run" AND run.
-            batch = [call for call in calls if call not in gated and call.id not in unusable]
+            batch = [
+                call
+                for call in calls
+                if call not in gated and call not in unoffered and call.id not in unusable
+            ]
             if batch:
                 try:
                     allowed = self._start_batch(thread, run_id, step_position, calls, batch)
@@ -1908,6 +1923,13 @@ class AgentRuntime:
 
             for call in calls:
                 if call in gated:
+                    continue
+
+                if call in unoffered:
+                    # Never started, so never "may have run": its one outcome,
+                    # unless a row recorded since the step already gave it one.
+                    if self._still_open(thread, run_id, step_position, calls, call):
+                        results.append(tool_result_entry(call, UNOFFERED_RESULT))
                     continue
 
                 if call.id not in unusable and id(call) not in allowed:
@@ -2764,6 +2786,11 @@ def _at_position(
 #: text): it could never have run, and it never will.
 NOT_OFFERED_RESULT = "Tool call was not run because its tool is not offered"
 
+#: The one result a model's call to a tool its turn did not offer gets: it is
+#: never asked about and never run, and the run goes on. Fixed text naming no
+#: tool, so a name the model made up is never echoed back as a tool.
+UNOFFERED_RESULT = "Not run: tool not available."
+
 #: The one outcome of an approved call on a step parked with no offer record
 #: the harness can verify, closed by a denial of another of its calls.
 UNVERIFIABLE_RESULT = (
@@ -2903,8 +2930,8 @@ def offer_unsupplied(
 
     A call is unsupplied when the write that parked its step recorded it so
     (by call id, or every call), when its tool is outside the tool names the
-    harness recorded offering at the park (G-387 round 18, G-493: a call
-    whose tool the park did not hold never runs, even once supplied), or when
+    harness recorded offering at the park (a call whose tool the park did
+    not hold never runs, even once supplied), or when
     the mode lists its tool (by name or under ``"*"``) and ``supplied``, what
     the offer holds now, does not. ``supplied`` None: what is supplied now is
     not known (a send that names its own tools), and only the park's record

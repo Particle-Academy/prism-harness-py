@@ -202,12 +202,16 @@ def test_a_write_that_parks_nothing_needs_no_offer() -> None:
 
 
 def test_a_session_the_runtime_serves_records_the_flag_without_a_registered_runtime() -> None:
+    """The step parks its call to ``echo``; the call to ``later`` beside it,
+    whose tool nothing supplies, is answered at once and recorded on the
+    step with no approval."""
     world = _World(register=False)
+    world.tools.register(CountingTool("echo", world.counts))
     world.replies.append(
         LlmResponse(
             text="",
             finish_reason="tool_calls",
-            tool_calls=[LlmToolCall("m1", "later", {"x": 1})],
+            tool_calls=[LlmToolCall("e1", "echo", {}), LlmToolCall("m1", "later", {"x": 1})],
         )
     )
     session = world.session()
@@ -215,8 +219,8 @@ def test_a_session_the_runtime_serves_records_the_flag_without_a_registered_runt
     assert response.finish_reason == "awaiting_approval"
 
     step = next(e.message for e in session.thread().messages() if e.message.get("tool_calls"))
-    approval = step["tool_approval_requests"][0]["approval_id"]
-    assert step["harness_unsupplied"] == [{"tool_call_id": "m1", "approval_id": approval}]
+    assert [request["tool_call_id"] for request in step["tool_approval_requests"]] == ["e1"]
+    assert step["harness_unsupplied"] == [{"tool_call_id": "m1", "approval_id": None}]
 
     # The same session object, served by the runtime, can park a host step.
     session.thread().record(

@@ -168,7 +168,9 @@ def approval_resume(directory: Path, entry: str, case: dict[str, Any]) -> None:
     assert handlers == case["expectedHandlers"]
     assert len(requests) >= 2
     assert all(offer == case["expected"] for offer in requests)
-    assert error == (None if "second" in case["expected"] else {"code": "tool_not_available"})
+    # A call to "second" when the turn did not offer it is answered and the
+    # run goes on (never raised to the host), so no resume errors.
+    assert error is None
     actual = {"entry": entry, "requests": requests, "error": error, "handlers": handlers}
     if output := os.environ.get("PRISM_TOOL_LIST_RECORDING"):
         with Path(output).open("a", encoding="utf-8") as stream:

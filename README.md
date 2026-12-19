@@ -591,6 +591,13 @@ the runtime parked while nothing supplied its tool, even if the tool is
 supplied by the time of the resume. An approval binds to the tool that was
 offered when its step parked.
 
+A model's call to a tool its turn did not offer (no source supplies it, the
+mode does not list it, or the turn's own tool list left it out) is answered
+"Not run: tool not available." in the step it was made in. It is never asked
+about and never run, it gets no started row (so it never reads interrupted),
+and the run goes on to the model's next step. An offered call in the same
+step still runs.
+
 Whoever records a step that asks for approval, the runtime or a host through
 `thread().record`, the harness records with that write which of the step's
 calls no source supplies. It keys them by call id and approval id, and

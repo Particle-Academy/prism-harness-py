@@ -22,6 +22,7 @@ in the package imports it.
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 import pytest
@@ -56,3 +57,29 @@ def written(session: Any, approval_id: str, approved: bool, reason: str | None =
         )
 
     session.lock(write, 10, 5)
+
+
+def stored_as_parked_unsupplied(session: Any, names: list[str]) -> None:
+    """TEST-ONLY: the parked step rewritten in the store as an earlier
+    version stored it when it parked a call whose tool no source supplied:
+    its recorded offer ``names``, and its record naming each call whose tool
+    is outside them, with the approval asked for it.
+
+    This version never parks such a call (it answers it at once), so a test
+    of how a resume judges such a stored step makes the step by parking with
+    the tool supplied, then stores the record that earlier version wrote."""
+    thread = session.thread()
+    document = copy.deepcopy(thread._store.get(thread._key))
+    for entry in document["messages"]:
+        row = entry["message"]
+        requests = row.get("tool_approval_requests")
+        if not requests:
+            continue
+        asked = {request["tool_call_id"]: request["approval_id"] for request in requests}
+        row["harness_tool_names"] = list(names)
+        row["harness_unsupplied"] = [
+            {"tool_call_id": call["id"], "approval_id": asked.get(call["id"])}
+            for call in row["tool_calls"]
+            if call["name"] not in names
+        ]
+    thread._store.put(thread._key, document)

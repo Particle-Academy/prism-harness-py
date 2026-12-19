@@ -239,14 +239,29 @@ def exercise(
             raise
         refusal = failure.code
     assert offers
-    return {"counts": counts, "offers": offers, "stored_scope": stored_scope, "refusal": refusal}
+    answers: dict[str, list[str]] = {}
+    for stored in open_session().thread().rows():
+        if stored.get("type") == "tool_result":
+            for entry in stored.get("tool_results", []):
+                answers.setdefault(entry["tool_call_id"], []).append(entry["result"])
+    return {
+        "counts": counts,
+        "offers": offers,
+        "stored_scope": stored_scope,
+        "refusal": refusal,
+        "answers": answers,
+    }
 
 
 def test_fresh_narrowed_offer_stays_closed() -> None:
     row = exercise(requested=["scope_safe"])
     assert row["counts"]["scope_ceiling"] == 0
     assert row["offers"][0] == ["scope_safe"]
-    assert row["refusal"] == "tool_not_available"
+    # Called anyway: answered as a tool the turn did not offer, never run,
+    # and the run goes on with the offer still closed.
+    assert row["refusal"] is None
+    assert row["answers"]["ceiling-call"] == ["Not run: tool not available."]
+    assert row["offers"] == [["scope_safe"], ["scope_safe"]]
 
 
 def test_full_ceiling_positive_control_stays_reachable() -> None:
