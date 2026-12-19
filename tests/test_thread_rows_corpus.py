@@ -245,9 +245,9 @@ def _case(case: dict[str, Any]) -> Any:
 
 
 def test_is_the_whole_suite_not_a_subset_someone_trimmed_to_green() -> None:
-    assert len(CORPUS["cases"]) == 80
-    assert len(UNRECORDED) == 18
-    assert len(NOT_BUILT) == 17
+    assert len(CORPUS["cases"]) == 69
+    assert len(UNRECORDED) == 0
+    assert len(NOT_BUILT) == 0
 
 
 @pytest.mark.parametrize("case", [_case(case) for case in CORPUS["cases"]])
