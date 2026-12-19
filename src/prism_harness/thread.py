@@ -179,16 +179,22 @@ def _parks(row: Mapping[str, Any]) -> bool:
 
 
 def _with_offer(
-    row: dict[str, Any], read: Mapping[str, Any], offered: Callable[[], frozenset[str]] | None
+    row: dict[str, Any],
+    read: Mapping[str, Any],
+    offered: Callable[[], frozenset[str]] | None,
+    in_run: bool = False,
 ) -> dict[str, Any]:
     """``row`` as stored, judged on ``read``, the row as every reader will
     take it (its copied calls dropped): a step that parks carries the calls
     of the step AS READ whose tool the offer does not hold, each by its id
     and the approval asked for it (none when there is no offer to ask: such
-    a step can only be denied on resume); any other row carries no such
-    key. The offer
-    is asked here, under the write's lock."""
+    a step can only be denied on resume). A step that parks nobody keeps the
+    record only when the runtime's own in-run write (``in_run``) gave it one:
+    the calls its turn did not offer, each with no approval. Any other row
+    carries no such key. The offer is asked here, under the write's lock."""
     if not _parks(read):
+        if in_run and is_tool_step(read) and isinstance(row.get(UNSUPPLIED_AT_PARK), list):
+            return row
         if UNSUPPLIED_AT_PARK in row:
             return {key: value for key, value in row.items() if key != UNSUPPLIED_AT_PARK}
         return row
@@ -406,7 +412,7 @@ class Thread:
                         _flagged(shaped, harness(shaped)),
                     ]
                 )[-1]
-                batch_in.append(_with_offer(shaped, read, offered))
+                batch_in.append(_with_offer(shaped, read, offered, inside is not None))
             if not batch_in:
                 return []
             # Every identifier as it is STORED, right before the write.

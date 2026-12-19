@@ -66,6 +66,7 @@ from prism_harness.thread_rows import (
     START_DENIED,
     SUPERSEDED,
     SUPERSEDED_RESULT,
+    UNSUPPLIED_AT_PARK,
     UNUSABLE_ARGUMENTS_RECORD,
     ToolCallInput,
     ambiguous_calls,
@@ -1794,6 +1795,14 @@ class AgentRuntime:
             # The calls and items exactly as sealed above, the ones every
             # check read (the thread's own seal of this row is a no-op).
             row["tool_calls"] = sealed["tool_calls"]
+            if unoffered and not requests:
+                # The step records the calls its turn did not offer, by call id
+                # and with no approval (none was asked), as a step that parks
+                # records them. Only this in-run write may store the key on a
+                # step that parks nobody.
+                row[UNSUPPLIED_AT_PARK] = [
+                    {"tool_call_id": call.id, "approval_id": None} for call in unoffered
+                ]
             if requests:
                 row["harness_tool_names"] = [tool.name for tool in offered]
                 # The steps this run has used, children included, and what

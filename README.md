@@ -596,7 +596,9 @@ mode does not list it, or the turn's own tool list left it out) is answered
 "Not run: tool not available." in the step it was made in. It is never asked
 about and never run, it gets no started row (so it never reads interrupted),
 and the run goes on to the model's next step. An offered call in the same
-step still runs.
+step still runs. The stored step records each such call in
+`harness_unsupplied`, by call id with a null approval, whether or not the
+step parks a person for another call.
 
 Whoever records a step that asks for approval, the runtime or a host through
 `thread().record`, the harness records with that write which of the step's

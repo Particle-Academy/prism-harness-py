@@ -106,6 +106,11 @@
   have run". An offered call in the same step still runs. Before, such a
   call that needed nobody raised `HarnessError` coded `tool_not_available`
   to the host, and one the mode gated was parked for approval.
+- The stored step records each call its turn did not offer in
+  `harness_unsupplied`, by call id with a null approval, on a step that
+  parks nobody as on one that parks a person for another call. Only the
+  runtime's own write of its step stores the record on a step that parks
+  nobody; a host's value there is dropped.
 - **Behaviour change:** an approval is checked against the session's offer
   when it is recorded, by the same rule the resume runs its call under.
   `record_approval` and `AgentRuntime.decide` refuse an approval whose call
