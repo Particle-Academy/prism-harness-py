@@ -52,3 +52,23 @@ def test_a_step_that_parks_records_its_unoffered_call_without_an_approval(case: 
     assert asked == ["g1"]
     assert step.get("harness_unsupplied") == [{"tool_call_id": "u1", "approval_id": None}]
     assert counts.get(target, 0) == 0
+
+
+def test_a_host_step_that_parks_nobody_never_keeps_a_record_it_was_given() -> None:
+    """Only the runtime's own write of its step stores the record on a step
+    that parks nobody: a host's step carrying one is stored without it."""
+    session, _, _, _ = _world("openai", ["echo", "gated"], [])
+
+    session.thread().record(
+        [
+            {"type": "user", "content": "go"},
+            {
+                "type": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "h1", "name": "ghost", "arguments": {}}],
+                "harness_unsupplied": [{"tool_call_id": "h1", "approval_id": None}],
+            },
+        ]
+    )
+
+    assert "harness_unsupplied" not in _stored_step(session, "h1")
