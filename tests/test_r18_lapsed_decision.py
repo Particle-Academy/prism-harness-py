@@ -49,16 +49,6 @@ def test_writes_no_decision_for_a_resumer_whose_lease_lapsed_after_its_pending_c
     locks = LeaseLocks(clock)
     monkeypatch.setattr(session_module, "lease_now", lambda: int(clock[0]))
     directory = tempfile.mkdtemp(prefix="prism-lapsed-decision-")
-
-    def worker_session() -> Session:
-        harness = PrismHarness(
-            drivers={"memory": lambda: locks, "files": lambda: FileSessionStore(directory)},
-            stores={"ephemeral": "memory", "durable": "files"},
-        )
-        session = harness.for_(Participant("User", 1)).session("support")
-        session.using_mode("guarded").using_provider("anthropic").using_model("m")
-        return session
-
     echo = Echo()
 
     def runtime() -> AgentRuntime:
@@ -67,6 +57,19 @@ def test_writes_no_decision_for_a_resumer_whose_lease_lapsed_after_its_pending_c
             modes=GUARDED,
             tools=ToolRegistry().register(echo).register(CountingTool("shout", {})),
         )
+
+    def worker_session() -> Session:
+        # Each worker is a process whose harness registers its runtime, the
+        # one asked what the session's offer holds when a decision is
+        # recorded.
+        harness = PrismHarness(
+            drivers={"memory": lambda: locks, "files": lambda: FileSessionStore(directory)},
+            stores={"ephemeral": "memory", "durable": "files"},
+            runtime=runtime(),
+        )
+        session = harness.for_(Participant("User", 1)).session("support")
+        session.using_mode("guarded").using_provider("anthropic").using_model("m")
+        return session
 
     approval = runtime().send(worker_session(), "go").pending_approvals[0].id
 

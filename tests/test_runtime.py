@@ -34,6 +34,7 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
+from prism_harness.thread_rows import HISTORY_APPROVAL_RESULT
 
 MODES = ModeRegistry(
     {
@@ -620,7 +621,8 @@ def test_runs_an_approved_call_once_when_two_workers_resume_at_once() -> None:
         return AgentRuntime(client=client, modes=GUARDED, tools=tools)
 
     first = runtime().send(open_session(), "go")
-    record_approval(open_session(), first.pending_approvals[0].id, True)
+    # Decided in a process of its own, by its own runtime.
+    runtime().decide(open_session(), first.pending_approvals[0].id, True)
 
     workers = [
         threading.Thread(target=lambda: runtime().send(open_session(), "")) for _ in range(2)
@@ -652,7 +654,7 @@ def test_records_an_approved_call_whose_tool_is_no_longer_offered_as_not_run() -
     assert "Not run: echo is not available to this run." in json.dumps(rows)
 
 
-def test_an_approval_recorded_by_0_1_0_in_the_rows_it_wrote_refuses_the_resume() -> None:
+def test_an_approval_in_rows_an_older_version_recorded_is_history_and_never_runs_its_call() -> None:
     # 0.1.0 kept the request in its own row, keyed by the CALL id, and answered
     # it in a tool_approval_response row.
     session = a_session("guarded")
@@ -679,17 +681,24 @@ def test_an_approval_recorded_by_0_1_0_in_the_rows_it_wrote_refuses_the_resume()
         ]
     )
 
-    # 0.1.0 recorded neither what was supplied at the park nor the tool
-    # names it offered, so the step cannot be judged by what it recorded:
-    # the resume is refused, and the call never runs. A new message
-    # supersedes the step.
-    with pytest.raises(HarnessError) as error:
-        guarded_runtime(
-            scripted([LlmResponse(text="Finished.", finish_reason="stop")]), counts
-        ).send(session, "")
+    # A decision counts only when made through the harness: an approval in
+    # rows the host recorded, an older version's own rows included, is kept
+    # as history and never runs its call. The step, which recorded no offer
+    # it can be judged by, is closed, and the call keeps the history text as
+    # its one outcome.
+    response = guarded_runtime(
+        scripted([LlmResponse(text="Finished.", finish_reason="stop")]), counts
+    ).send(session, "")
 
-    assert str(getattr(error.value.code, "value", error.value.code)) == "offer_probe_required"
+    assert response.text == "Finished."
     assert counts == {}
+    outcomes = [
+        entry["result"]
+        for m in session.thread().messages()
+        if m.message["type"] == "tool_result"
+        for entry in m.message.get("tool_results") or []
+    ]
+    assert outcomes == [HISTORY_APPROVAL_RESULT]
 
 
 # -- tools -------------------------------------------------------------------

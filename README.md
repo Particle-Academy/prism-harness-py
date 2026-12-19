@@ -537,6 +537,16 @@ pending call with no decision is refused with "No approval response provided".
 A call that has a result never runs again. Who may approve is your application's
 decision: authorize before calling `record_approval()`.
 
+Only a decision recorded through `record_approval()` or `runtime.decide()` lets
+a call run. An approval inside a row you record yourself with
+`session.thread().record()` (a tool result row's `tool_approval_responses`, a
+row's single `tool_approval_response` field, or a `tool_approval_response` row)
+is kept as history: on resume the call it answers is not run, and reads "Not
+run: this call's approval was recorded as history, not decided through the
+harness.". A denial in such a row still denies. Your row itself is kept
+exactly as you recorded it: `thread().rows()` returns it, and the model is
+sent it, unchanged.
+
 Only a resume (an empty prompt) acts on decisions. A step is SUPERSEDED by a
 new message, by a later assistant step with tool calls, or by an assistant or
 user row recorded outside the runs that own it (the run that recorded it and
@@ -580,6 +590,15 @@ namespace, a name the namespace does not register is still refused). The same ho
 the runtime parked while nothing supplied its tool, even if the tool is
 supplied by the time of the resume. An approval binds to the tool that was
 offered when its step parked.
+
+A model's call to a tool its turn did not offer (no source supplies it, the
+mode does not list it, or the turn's own tool list left it out) is answered
+"Not run: tool not available." in the step it was made in. It is never asked
+about and never run, it gets no started row (so it never reads interrupted),
+and the run goes on to the model's next step. An offered call in the same
+step still runs. The stored step records each such call in
+`harness_unsupplied`, by call id with a null approval, whether or not the
+step parks a person for another call.
 
 Whoever records a step that asks for approval, the runtime or a host through
 `thread().record`, the harness records with that write which of the step's
@@ -751,6 +770,17 @@ A decision must answer an approval the session is waiting on. `record_approval()
 raises a `HarnessError` coded `approval_not_pending` for an approval id the run
 never issued, or one already answered, and writes nothing, so a made-up id cannot
 cancel a real one.
+
+An approval is also checked against the session's offer when it is recorded, by
+the rule the resume runs its call under. `record_approval()` and
+`runtime.decide()` raise a `HarnessError` coded `offer_probe_required`, and write
+nothing, for an approval whose call the offer does not hold now: its tool was
+unsupplied when the step parked, is outside the tool names the step recorded, or
+is listed by the mode and supplied by no source now. A denial is always
+recorded. The offer is asked of the session's runtime, as for a parked step:
+register it with `PrismHarness(runtime=runtime)`, or decide with
+`runtime.decide()`, which serves the session itself. With no runtime to ask,
+`record_approval()` refuses every approval this way.
 
 Each call is decided by its own approval. When a step's tool call ids repeat
 (some providers reuse one id within a response; an empty id counts), the step

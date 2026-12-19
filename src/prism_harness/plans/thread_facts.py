@@ -15,6 +15,7 @@ from prism_harness.thread_rows import (
     pending_approval_ids,
     repeats_call_ids,
     requested_step,
+    run_decisions,
     standing_decisions,
     step_requests,
     step_rows,
@@ -101,8 +102,11 @@ def approved_calls_awaiting_result(rows: Rows, name: str, digest: str) -> int:
     """How many calls of the turn paused at the transcript tail a person approved,
     for this tool and these arguments, that have no result yet.
 
-    The evidence a self-gated plan tool requires before it applies anything.
+    The evidence a self-gated plan tool requires before it applies anything,
+    so it is read as the run decision reads it: an approval only the host
+    recorded is history (:func:`run_decisions`).
     """
+    rows = run_decisions(rows)
     decided: dict[str, bool] = {}
     finished: set[str] = set()
     # Only the step requested_step() selects (G-397).

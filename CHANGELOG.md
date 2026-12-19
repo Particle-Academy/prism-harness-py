@@ -97,6 +97,41 @@
 
 ### Changed
 
+- **Behaviour change:** a model's call to a tool its turn did not offer (no
+  source supplies it, the mode does not list it, or the turn's own tool list
+  left it out) is answered with the tool result "Not run: tool not
+  available.", a fixed text that names no tool, and the run goes on to the
+  model's next step. It is never parked for a person and never run, and it
+  gets no started row, so it never reads "Tool call was interrupted, it may
+  have run". An offered call in the same step still runs. Before, such a
+  call that needed nobody raised `HarnessError` coded `tool_not_available`
+  to the host, and one the mode gated was parked for approval.
+- The stored step records each call its turn did not offer in
+  `harness_unsupplied`, by call id with a null approval, on a step that
+  parks nobody as on one that parks a person for another call. Only the
+  runtime's own write of its step stores the record on a step that parks
+  nobody; a host's value there is dropped.
+- **Behaviour change:** an approval is checked against the session's offer
+  when it is recorded, by the same rule the resume runs its call under.
+  `record_approval` and `AgentRuntime.decide` refuse an approval whose call
+  the offer does not hold now (its tool was unsupplied when the step parked,
+  is outside the tool names the step recorded, or is listed by the mode and
+  supplied by no source now) with `HarnessError` coded
+  `offer_probe_required`, and write nothing. A denial is always recorded.
+  The offer is asked of the session's runtime: the one registered with
+  `PrismHarness(runtime=runtime)`, else the first runtime to serve that
+  session; `AgentRuntime.decide` serves the session itself. With no runtime
+  to ask, `record_approval` refuses every approval the same way, so a host
+  whose harness has no `runtime=` and that records approvals on a session no
+  runtime has served must register the runtime or decide with
+  `runtime.decide`.
+- **Behaviour change:** only a decision recorded through `record_approval` or
+  `AgentRuntime.decide` lets a call run. An approval inside a row the host
+  records is kept as history and the call is answered not run, with "Not run:
+  this call's approval was recorded as history, not decided through the
+  harness."; a denial in such a row still denies. That judgement is made
+  only when the run decides what to run: the host's row is stored, read back
+  by `Thread.rows()` and replayed to the model exactly as recorded.
 - A mode, or a send's own tool list, that names a tool no source supplies
   now offers the tools that are supplied, as the reference does. It raised
   `HarnessError` coded `tool_not_available` before. Inside an agent

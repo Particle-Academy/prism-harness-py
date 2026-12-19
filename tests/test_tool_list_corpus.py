@@ -19,7 +19,6 @@ from prism_harness import (
     PrismHarness,
     ToolAuthorizer,
     ToolRegistry,
-    record_approval,
 )
 
 CORPUS = json.loads(
@@ -153,19 +152,25 @@ def approval_resume(directory: Path, entry: str, case: dict[str, Any]) -> None:
     assert handlers == {"inside": 0, "second": 0}
     fresh = harness.for_(Participant("test", "corpus")).session("probe")
     assert fresh is not session and fresh.key() == session.key()
-    record_approval(fresh, first.pending_approvals[0].id, case["resumeApproval"])
+    # The fresh Session comes from a harness with no runtime registered, so
+    # the runtime that resumes it decides: it serves the session, and so
+    # answers for the offer the approval is checked against.
+    resumer = AgentRuntime(client, modes, tools)
+    resumer.decide(fresh, first.pending_approvals[0].id, case["resumeApproval"])
     error = None
     try:
         if entry == "structured":
-            AgentRuntime(client, modes, tools).send_structured(fresh, "", {"type": "object"})
+            resumer.send_structured(fresh, "", {"type": "object"})
         else:
-            AgentRuntime(client, modes, tools).send(fresh, "")
+            resumer.send(fresh, "")
     except HarnessError as failure:
         error = {"code": failure.code}
     assert handlers == case["expectedHandlers"]
     assert len(requests) >= 2
     assert all(offer == case["expected"] for offer in requests)
-    assert error == (None if "second" in case["expected"] else {"code": "tool_not_available"})
+    # A call to "second" when the turn did not offer it is answered and the
+    # run goes on (never raised to the host), so no resume errors.
+    assert error is None
     actual = {"entry": entry, "requests": requests, "error": error, "handlers": handlers}
     if output := os.environ.get("PRISM_TOOL_LIST_RECORDING"):
         with Path(output).open("a", encoding="utf-8") as stream:

@@ -14,7 +14,10 @@ the runtime the harness was given, under the write's own lock.
   value that is not plain data is refused and nothing is written.
 
 Entered at the real seams: ``AgentRuntime.send``, ``thread().record`` and
-``record_approval``.
+``record_approval``. Approving a call the park recorded unsupplied is
+refused when it is recorded (``offer_probe_required``), so a test of the
+resume asserts that refusal and writes the approval past it
+(:mod:`decision_written`): the resume is judged on its own.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from decision_written import approval_past_the_offer
 from test_runtime import CountingTool
 
 from prism_harness import (
@@ -43,6 +47,7 @@ from prism_harness import (
 )
 
 NOT_OFFERED = "Tool call was not run because its tool is not offered"
+UNOFFERED = "Not run: tool not available."
 MODES = ModeRegistry(
     {
         "default": "m",
@@ -133,7 +138,7 @@ def test_a_sending_runtime_never_replaces_the_registered_one_for_the_park(
     assert [r for r in _records(_session(harness)) if r != "<absent>"] == [
         [{"tool_call_id": "c1", "approval_id": parked.pending_approvals[0].id}]
     ]
-    record_approval(_session(harness), parked.pending_approvals[0].id, True)
+    approval_past_the_offer(_session(harness), parked.pending_approvals[0].id)
 
     resumer = {
         "registered": registered,
@@ -148,16 +153,33 @@ def test_a_sending_runtime_never_replaces_the_registered_one_for_the_park(
 
 
 def test_with_no_runtime_registered_the_serving_runtime_answers_for_the_park() -> None:
+    """The serving runtime does not supply ``x``: the step parks its call to
+    ``echo``, and the call to ``x`` beside it is answered at once and
+    recorded on the step as one its offer did not hold. Resumed by a runtime
+    that supplies ``x``, the approved call runs and ``x`` never does."""
     counts: dict[str, int] = {}
     harness = _harness("file", None)
-    sender = _runtime(counts, _calls_x(), "free")
+    calls = [LlmToolCall("e1", "echo", {}), LlmToolCall("c1", "x", {})]
+    sender = _runtime(
+        counts,
+        [LlmResponse(text="", finish_reason="tool_calls", tool_calls=calls)],
+        "free",
+        "echo",
+    )
     parked = sender.send(_session(harness), "go")
-    record_approval(_session(harness), parked.pending_approvals[0].id, True)
+    assert parked.finish_reason == "awaiting_approval"
+    assert [pending.tool for pending in parked.pending_approvals] == ["echo"]
+    assert [r for r in _records(_session(harness)) if r != "<absent>"] == [
+        [{"tool_call_id": "c1", "approval_id": None}]
+    ]
+    # With no runtime registered, the runtime deciding serves the session.
+    sender.decide(_session(harness), parked.pending_approvals[0].id, True)
 
-    _runtime(counts, [], "free", "x").send(_session(harness), "")
+    _runtime(counts, [], "free", "echo", "x").send(_session(harness), "")
 
     assert counts.get("x", 0) == 0
-    assert _outcomes(_session(harness))["c1"] == [NOT_OFFERED]
+    assert counts.get("echo") == 1
+    assert _outcomes(_session(harness))["c1"] == [UNOFFERED]
 
 
 def test_the_offer_is_read_under_the_writes_lock() -> None:
@@ -203,7 +225,7 @@ def test_the_offer_is_read_under_the_writes_lock() -> None:
     assert _records(_session(harness))[-1] == [{"tool_call_id": "c1", "approval_id": "a1"}]
 
     tools.register(CountingTool("x", counts))
-    record_approval(_session(harness), "a1", True)
+    approval_past_the_offer(_session(harness), "a1")
     runtime.send(_session(harness), "")
 
     assert counts.get("x", 0) == 0

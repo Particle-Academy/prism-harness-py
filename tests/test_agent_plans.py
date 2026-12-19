@@ -903,12 +903,23 @@ def test_plans_off_offers_nothing_adds_nothing_and_plan_raises(switch: str) -> N
     with pytest.raises(PlansDisabled):
         rig.runtime.plan(rig.session)
 
-    # A model that calls a plan tool anyway reaches nothing.
+    # A model that calls a plan tool anyway reaches nothing: the call is
+    # answered as a tool its turn did not offer, never run, and the run goes
+    # on to its next step.
     rig.calls(("plan_draft", draft()))
-    with pytest.raises(HarnessError) as caught:
-        rig.send("Plan it anyway")
-    assert caught.value.code == "tool_not_available"
+    rig.text("ok")
+    response = rig.send("Plan it anyway")
+    assert response.finish_reason == "stop"
     assert rig.runtime.plans.load(rig.session) is None
+    answers = [
+        entry["result"]
+        for row in rig.session.thread().rows()
+        if row.get("type") == "tool_result"
+        for entry in row.get("tool_results", [])
+        if entry.get("tool_name") == "plan_draft"
+    ]
+    assert answers == ["Not run: tool not available."]
+    assert all("plan_draft" not in [tool.name for tool in r.tools] for r in rig.requests)
 
 
 def test_a_plan_starts_without_asking_only_when_the_host_config_says_so() -> None:
