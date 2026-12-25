@@ -495,6 +495,9 @@ _STEP_MARKS = (
     "harness_tree",
     "harness_plan_ledger",
     "harness_tool_names",
+    # The skills read in the run that parked the step: what releases a tool
+    # a skill holds back when the step is resumed.
+    "harness_skills_read",
 )
 
 

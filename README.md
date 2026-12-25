@@ -606,11 +606,20 @@ step has no such record (a host's step, or one with no recorded names), a
 record that cannot be read, or a record that contradicts the row's recorded
 names is refused with `HarnessError` coded `offer_probe_required`, with
 nothing written and nothing run; a new message still supersedes the step.
-Such a step can only be denied: once a person denies at least one of its
-calls, the resume closes every open call with a not-run outcome in one
-write (an approved call's handler never runs), emits `ToolDenied` only,
-and moves on within the run's step allowance. With no denial recorded
-(approvals only, or no decision) it is still refused.
+Such a step can only be denied: an approval of one of its calls is refused
+when it is made (`record_approval` and `AgentRuntime.decide` raise
+`offer_probe_required`, and nothing is recorded). Once a person denies at
+least one of its calls, the resume closes every open call with a not-run outcome in one
+write, emits `ToolDenied` only, and moves on within the run's step allowance. With
+no denial recorded it is still refused.
+
+The refusal at the decision covers `record_approval` and
+`AgentRuntime.decide`. `thread().record` stores the rows a host writes, so a
+decision row the host writes itself approving such a step is stored, as is an
+approval recorded while the step could still be approved. Neither is ever
+acted on: the resume refuses the step while none of its calls is denied, and
+otherwise closes the approved call with the not-run outcome, its handler
+never run.
 
 A resume judges its step again from the thread it reads under the session
 lock, and answers only the step it judged: when the paused step it finds
@@ -624,7 +633,7 @@ A parked step the host records is judged by the record the session's
 runtime stores with it (the registered runtime, else the first to serve the
 session), never by anything the host writes. A step that asks for approval
 and is recorded with no runtime to ask is recorded without a record of what
-was supplied, so it can only be denied: approving it is refused on resume
+was supplied, so it can only be denied: approving it is refused
 (`offer_probe_required`). A step stored before this rule existed is resumed
 within the tool names its own row recorded; one with none is refused as
 above.
@@ -766,6 +775,231 @@ one whose arguments it matches exactly.
 
 `runtime.decide(session, approval_id, approved, reason=None)` records the same
 decision and also lets an agent plan read it before the run resumes.
+
+## Cancelling a run
+
+A run executing in one process can be stopped from another: a web request
+stopping a run in a queue worker.
+
+```python
+from prism_harness import CancelOutcome
+
+# In the web request, after YOUR authorization check:
+outcome = runtime.cancel(session, run_id)
+# CancelOutcome.OK, NOT_RUNNING, NO_TURN, UNSUPPORTED or REFUSED
+# ("ok", "not-running", "no-turn", "unsupported", "refused")
+```
+
+`runtime.cancel()` is `session.cancel(run_id, events)` with the runtime's own
+events; `session.cancel(run_id)` alone cancels the same way and announces
+nothing.
+
+- **The flag is durable.** `cancel()` writes it to the session's durable
+  store, so the process running the run reads it at its next check. Nothing in
+  memory is shared.
+- **Where it is checked.** Before every model step and immediately before
+  every tool call. A tool call that is already running is **not
+  interrupted**: it finishes, its result is recorded, and the next tool or
+  step is refused with `Not run: the run was cancelled.` The run then ends
+  `cancelled`, and `send()` and `send_structured()` raise `HarnessError` with
+  code `run_cancelled`. A cancel that lands during the run's last model call
+  still ends the run `cancelled`; the answer that call produced is kept in the
+  thread.
+- **Events.** `RunCancelRequested` (`run.cancel_requested`) is emitted the
+  moment the flag is written, in the process that wrote it. `RunCancelled`
+  (`run.cancelled`) is emitted when the run stops, instead of `RunFinished` or
+  `RunFailed`. Both carry the run's `run_id`, `parent_run_id`, `root_run_id`
+  and `harness_agent`.
+- **The first terminal event is final.** `run.finished`, `run.failed` and
+  `run.cancelled` each end a run. A listener should treat the first one it
+  receives for a `run_id` as final and ignore any later one for the same id.
+  During a deploy that mixes this release with an earlier one, an old process
+  does not read the cancel flag: its run continues to its own end and
+  announces it. `session.run()` keeps reading `cancelled` for that run,
+  because the cancel was recorded first. Drain every process on an earlier
+  release before relying on cancel. Until every older harness process is
+  drained, cancel does not stop runs on those processes: their tools keep
+  running to the run's own end.
+- **A run parked on an approval** is cancelled at once. Its approvals read
+  `session.approval_status(approval_id) == "cancelled"`, never `pending`, and
+  `record_approval()` and `runtime.decide()` raise `approval_not_pending` for
+  them. A cancelled run never resumes: an empty-prompt turn that would
+  continue it raises `run_cancelled`. A run whose approvals a person already
+  decided, but that no resume has acted on yet, is still parked, and is
+  cancelled the same way: the approved call never runs, and its approval reads
+  `cancelled`, because it never ran.
+- **The whole tree stops.** Cancelling a run stops the run tree it began in:
+  its subagents' child runs, and the runs of that tree in other sessions. A
+  subagent child parked on an approval, in its own session, is cancelled with
+  the tree: its approvals read `cancelled` and cannot be decided, and no later
+  turn on the child continues that tree. A plan whose step turn was
+  cancelled, or whose step is held on an approval of a cancelled run, is
+  blocked with `run_cancelled`, and `resume()` continues it with a new run.
+- **A cancelled run is never continued.** An empty-prompt turn on a session
+  whose current run was cancelled (parked, stopped while running, or in a
+  tree cancelled later) raises `run_cancelled` before anything begins: no
+  run, no thread row, no event, no provider call. A new message is a new turn
+  and runs. A turn that would continue a cancelled run tree is recorded as a
+  run that ended `cancelled`, with `run.cancelled` and no `run.started`.
+  Wherever `session.run()` reads `status == "cancelled"`, it also reads
+  `failure == "cancelled"`.
+- **The outcome.** `ok`: the flag is set (a repeat cancel of a run still
+  running is `ok` again, and announces nothing). `not-running`: one of this
+  session's runs (its current one or one of its last 20) that has already
+  ended, or a parked run already cancelled; nothing changed. `no-turn`: the
+  session has no run. `unsupported`: the stores' lock does not reach every
+  process they are shared with (a process-local lock over a shared store), so
+  a cancel could not be serialised with the run's end. `refused`: the id is
+  not one of this session's runs, whether malformed, padded, upper-cased, made
+  up or another session's. Nothing in a thread row or a tool result can make
+  an id this session's, or set the flag: only `cancel()` writes it.
+
+**Who may cancel is your decision.** The session is scoped to a participant,
+so nobody can cancel another participant's run through it, but whether this
+user may stop THIS run is a question only your application can answer.
+Authorize before calling, as for `record_approval()`.
+
+## A person's message while the run works
+
+A person who types while a long tool loop runs need not wait for the turn to
+end, or cancel it and lose its work. Give the running run their message:
+
+```python
+from prism_harness import InjectOutcome
+
+runtime = AgentRuntime(
+    ..., injection={"max_pending": 5, "max_bytes": 16384, "on_turn_end": "next_turn"}
+)
+
+# In the web request, after YOUR authorization check:
+outcome = runtime.inject(session, run_id, "Also check Paris.")
+# or {"type": "user", "content": "..."} and nothing else
+# InjectOutcome.QUEUED, NOT_RUNNING, REFUSED, FULL or UNSUPPORTED
+# ("queued", "not-running", "refused", "full", "unsupported")
+```
+
+`runtime.inject()` is `session.inject(run_id, message, max_pending,
+max_bytes)` with the runtime's `injection` limits; `session.inject(run_id,
+message)` alone uses the defaults.
+
+- **Delivered at the next step boundary.** The message goes into the
+  session's durable, ordered inbox (under a cancel's lock, so another process
+  sees it). The run delivers it after the step's tool results and before its
+  next model request: after the tool results, the only place a provider
+  accepts new user text there.
+- **Recorded as the person's words, first.** The thread gets a `user` row
+  before the request that carries it is sent, with `injected: {id, origin:
+  "person", injected_at, after_step}` beside the message. It is NEVER a
+  harness-written row: no trust the harness gives its own rows reaches it. A
+  worker that dies before the boundary loses nothing; the inbox still holds
+  it.
+- **Effectively once.** Each queued message has a random id, carried on its
+  row. A delivery, under the cancel lock, skips and clears any queued message
+  the thread already holds under its id and text, so a worker that dies
+  between recording a message and clearing the inbox never delivers it twice.
+  A row a host writes with other words never suppresses a real message.
+- **When the turn ends first.** A message the turn finished before delivering
+  is not lost. By default (`on_turn_end="next_turn"`) the session's next turn
+  delivers it at its first request, after that turn's own prompt. With
+  `on_turn_end="continue"` (exactly that string), the run takes one more step
+  for it, through every budget gate, at most once per run.
+  `AgentResponse.injections_carried` and `RunFinished.injections_carried` say
+  how many were left undelivered.
+- **Content, never control.** It changes only what the model reads. The run's
+  mode, tool offer, approvals, tool policy and budgets stay those it started
+  with. "Stop" typed here is text to the model; stopping is `cancel()`. A run
+  parked on an approval is `not-running`: the decision API is the only way
+  past an approval, never chat.
+- **A host API, never a tool.** No tool, subagent or model output can reach
+  it.
+- **The outcome.** `queued`. `not-running`: this session's run (its current
+  one or one of its last 20), but ended, cancelled or parked on an approval.
+  `refused`: the id is not one of this session's runs (also when the session
+  has no run at all, where `cancel()` says `no-turn`: an id the session never
+  issued is refused), or the message is not
+  plain text within the cap (attachments, attributes, provider options, any
+  other key, invalid UTF-8 such as a lone surrogate, blank, or over
+  `max_bytes` UTF-8 bytes, default 16384, hard maximum 65536). Blank means
+  only ASCII whitespace, NBSP, the zero-width space and joiners, the word
+  joiner and the BOM: an explicit set, so U+3000 is text. `full`: the inbox
+  already holds `max_pending` messages (default 5, hard maximum 20).
+  `unsupported`: the stores' lock does not reach every process they are
+  shared with, as for `cancel()`.
+- **Event.** `RunInputInjected` (`run.input_injected`) with the `step` it
+  followed, once per message delivered, never with its text.
+- **Structured turns** do not deliver mid-turn. What a structured turn leaves
+  in the inbox, the next `send()` turn delivers.
+
+**Who may inject is your decision**, as for `cancel()`: the principal that may
+prompt this session. Authorize before calling.
+
+## Skills that bring tools
+
+Pass a `SkillRegistry` to the runtime to wire the skills a mode names, as the
+PHP reference does: each skill's `SKILL.md` is appended to the system prompt,
+and the `skill_read` tool (limited to the mode's skills) is offered to a
+legacy-namespace session whose mode names skills, or to a named agent whose
+mode lists `skill_read`. It goes through the same offer pipeline as every
+other tool, the caller's narrowing included.
+
+```python
+runtime = AgentRuntime(..., skills=SkillRegistry("/path/to/skills"))
+```
+
+A skill can declare tools in its `SKILL.md` front matter:
+
+```markdown
+---
+name: travel
+tools: [booking]
+---
+```
+
+(or a block list: `tools:` then `  - booking` lines). A declaration is NEVER a
+grant.
+
+- The run resolves its whole offer once, at start, through the one pipeline
+  every tool goes through: the mode's ceiling, the caller's narrowing,
+  authorisation, the stored offer of a step being resumed, the plan tools. The
+  tools its mode's skills declare are then **held back** from the first
+  request.
+- A successful `skill_read` of a skill inside the run brings that skill's
+  held-back tools into the next request, and `ToolsActivated`
+  (`tools.activated`, with `skill` and `names`) is emitted. A read that
+  failed, was not approved, named a skill outside the mode, or was made
+  outside the run's own tools activates nothing.
+- **Only names the pipeline produced can be held back, so only those can ever
+  be activated.** A skill declaring a tool the run was not authorised for,
+  outside the mode or narrowed away by the caller, never brings it in. A
+  declared name must be EXACTLY a tool name (letters, digits, `_ . : -`, at
+  most 128); a padded or look-alike name is dropped, never normalised. A
+  held-back tool the model calls before it is activated was never offered,
+  and never runs: the call is answered in the same run with
+  `Tool (<name>) not found`, the reference's text, and is never put to a
+  person.
+- An activated gated tool stays gated, and the tool policy applies to it
+  unchanged. The offer stored beside a pending approval is the step's,
+  activations included, and a resume never offers more than it.
+
+A step that parks records the skills its run read, as `harness_skills_read`:
+one `{"skill", "declaration"}` object per skill, sorted by skill, where
+`declaration` is the SHA-256 (lowercase hex) of the skill's declared tool
+names at the moment it was read, de-duplicated, sorted by their UTF-8 bytes and
+encoded as a compact JSON array with slashes and non-ASCII left unescaped (the
+same digest in every port). A resume releases a held tool only from that
+record, read from the thread under the session lock, from the very step it
+answers: one of the resuming runtime's OWN mode's skills must declare the tool,
+and the digest of that skill's declaration now must equal the one recorded. A
+skill the resuming mode does not declare, a skill whose declaration changed
+since it was read, a host's row (whose harness keys are read as absent), and
+whatever the parking runtime offered release nothing. A call on the step to a
+tool still held is answered `Tool call was not run because its tool is not
+offered` and never runs, whatever was decided, and the continuation does not
+offer it. The reads that released a tool carry on to the next step the run
+parks on. A skill read inside a subagent child is the child's alone.
+- The mode never changes mid-turn. A changed tool list rebuilds the
+  provider's prompt cache.
+- `effective_tools()` lists the whole resolved offer, nothing held.
 
 ## Agent plans
 

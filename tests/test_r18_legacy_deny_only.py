@@ -1,8 +1,9 @@
 """A step parked with no offer record the harness can verify can only be
 denied on resume.
 
-Approving such a step is refused ``offer_probe_required`` (nothing written,
-nothing run), and so is a step with no decision or only approvals. When at
+Approving such a step is refused ``offer_probe_required`` when the approval
+is made (nothing written, nothing run), and its resume is refused the same
+way while no call of it is denied. When at
 least one of its calls is denied, the resume records the outcomes and moves
 on:
 
@@ -39,7 +40,6 @@ from prism_harness import (
 )
 from prism_harness.failures import harness_code
 
-UNVERIFIABLE = "Tool call was not run because its step has no offer record the harness can verify"
 NO_RESPONSE = "No approval response provided"
 MODES = ModeRegistry(
     {
@@ -117,9 +117,20 @@ class World:
         thread._store.put(thread._key, document)
 
     def decide(self, decisions: dict[str, bool | None]) -> None:
+        """Each decision as a person makes it. An approval of this step is
+        refused when it is made, ``offer_probe_required``, with nothing
+        written: the step can only be denied."""
         for approval, approved in decisions.items():
-            if approved is not None:
-                record_approval(self.session(), approval, approved, None if approved else "no")
+            if approved is None:
+                continue
+            if not approved:
+                record_approval(self.session(), approval, False, "no")
+                continue
+            before = self.document()
+            with pytest.raises(HarnessError) as refused:
+                record_approval(self.session(), approval, True)
+            assert harness_code(refused.value) == "offer_probe_required"
+            assert self.document() == before
 
     def document(self) -> Any:
         thread = self.session().thread()
@@ -146,9 +157,8 @@ MIXES: dict[str, dict[str, bool | None]] = {
 
 
 def _expected(decision: bool | None) -> str:
-    if decision is None:
-        return NO_RESPONSE
-    return "no" if decision is False else UNVERIFIABLE
+    # An approval was refused when it was made, so its call has no decision.
+    return "no" if decision is False else NO_RESPONSE
 
 
 @pytest.mark.parametrize("mix", list(MIXES))
