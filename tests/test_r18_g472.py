@@ -18,6 +18,7 @@ import tempfile
 import threading
 from typing import Any
 
+from decision_written import approval_past_the_offer
 from test_runtime import GUARDED, CountingTool, a_session, guarded_runtime
 
 from prism_harness import (
@@ -157,8 +158,10 @@ def test_w2a_a_model_change_made_while_the_turn_runs_survives_the_lease() -> Non
 def test_e2_a_listed_tool_nothing_supplies_is_answered_not_offered_and_never_runs() -> None:
     """The mode lists every tool ("*"); a host step calls ``ghost``, which no
     source supplies, once with no request and once with a request a person
-    approves. Both are answered "not offered" at the resume, their one
-    outcome, and neither runs. A tool the mode does not list at all (in a
+    approves. Approving the request is refused when it is recorded, so the
+    approval is written past that refusal (:mod:`decision_written`). Both
+    are answered "not offered" at the resume, their one outcome, and neither
+    runs. A tool the mode does not list at all (in a
     mode with its own list) is no such case: its open call reads
     interrupted, as any other."""
     session = a_session("guarded")
@@ -207,7 +210,7 @@ def test_e2_a_listed_tool_nothing_supplies_is_answered_not_offered_and_never_run
         ]
     )
     record_approval(session, "apr_h", True)
-    record_approval(session, "apr_g", True)
+    approval_past_the_offer(session, "apr_g")
     response = runtime.send(session, "")
 
     assert counts == {"echo": 1}

@@ -153,6 +153,12 @@ class Rig:
             plans=Plans(self._plans_config, index_store=self.harness.durable_store()),
         )
 
+    def served(self, session: Session) -> Session:
+        """``session`` as a harness with this runtime registered
+        (``PrismHarness(runtime=...)``) hands it out: the runtime answers
+        for its offer, so ``record_approval`` can check an approval."""
+        return session._served_by(self.runtime)
+
     def _client(self, request: LlmRequest) -> LlmResponse:
         self.requests.append(request)
         if not self.queue:
@@ -592,7 +598,7 @@ def test_a_child_resumed_outside_the_runner_spends_from_the_shared_plan_budget()
     spent = rig.budget()["steps"]
 
     rig.text("Child answer.")
-    record_approval(child, approval, True)
+    record_approval(rig.served(child), approval, True)
     rig.runtime.send(child, "")
 
     assert rig.ran.count("weather") == 1
@@ -654,7 +660,7 @@ def test_a_host_context_on_a_resumed_child_is_charged_to_the_shared_plan_budget(
     spent = rig.budget()["steps"]
 
     rig.text("Child answer.")
-    record_approval(child, approval, True)
+    record_approval(rig.served(child), approval, True)
     rig.runtime.send(child, "", context=RunContext.root("host_root", RunBudget(100)))
 
     assert rig.ran.count("weather") == 1

@@ -1,9 +1,11 @@
 """An approval binds to the tool supplied when its call was parked.
 
-A call the runtime parked for a person's approval while nothing supplied its
-tool (the mode lists every tool, and the model called one no source gave
-it) never runs, not even once a person approves it and the tool is
-registered later: the resume answers it "Tool call was not run because its
+A call parked for a person's approval while nothing supplied its tool (the
+mode lists every tool, and the model called one no source gave it) never
+runs, not even once a person approves it and the tool is registered later.
+This version answers such a call at once and never parks it; a step an
+earlier version stored that way is still judged by its own record
+(:func:`decision_written.stored_as_parked_unsupplied`): the resume answers it "Tool call was not run because its
 tool is not offered" and runs no handler. Whether a tool was supplied is
 what the parked step's own stored offer says, written in the same leased
 write as the step, and read only on a step the harness wrote. A new message
@@ -14,7 +16,10 @@ only when the tool is not supplied at the resume; supplied, it keeps the
 rule it had.
 
 Entered at the real seams: ``AgentRuntime.send``, ``record_approval`` and
-``thread().record`` as a host.
+``thread().record`` as a host. Approving a call the offer does not hold is
+refused when it is recorded (``offer_probe_required``), so a test of the
+resume asserts that refusal and writes the approval past it
+(:mod:`decision_written`): the resume is judged on its own.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ import tempfile
 from typing import Any
 
 import pytest
+from decision_written import approval_past_the_offer, stored_as_parked_unsupplied
 from test_runtime import CountingTool
 
 from prism_harness import (
@@ -36,7 +42,6 @@ from prism_harness import (
     Participant,
     PrismHarness,
     ToolRegistry,
-    record_approval,
 )
 
 NOT_OFFERED = "Tool call was not run because its tool is not offered"
@@ -89,10 +94,12 @@ class _World:
         return AgentRuntime(client=lambda request: next(replies), modes=MODES, tools=tools)
 
     def park(self, *names: str) -> str:
-        """The model calls ``lookup``; the run parks it for a person."""
+        """The model calls ``lookup``; the step stored is the one an earlier
+        version parked for a person while only ``names`` were supplied."""
         session = self.session().using_mode("m").using_provider("openai").using_model("x")
-        response = self.runtime(*names, parks=True).send(session, "go")
+        response = self.runtime(*names, "lookup", parks=True).send(session, "go")
         assert response.finish_reason == "awaiting_approval"
+        stored_as_parked_unsupplied(self.session(), list(names))
         return str(response.pending_approvals[0].id)
 
     def outcomes(self) -> dict[str, list[str]]:
@@ -107,7 +114,7 @@ class _World:
 def test_a_call_parked_while_its_tool_was_unsupplied_never_runs_once_it_is_supplied() -> None:
     world = _World()
     approval = world.park("echo")
-    record_approval(world.session(), approval, True)
+    approval_past_the_offer(world.session(), approval)
 
     world.runtime("echo", "lookup").send(world.session(), "")
 
@@ -118,7 +125,7 @@ def test_a_call_parked_while_its_tool_was_unsupplied_never_runs_once_it_is_suppl
 def test_a_new_message_is_accepted_and_supersedes_the_unsupplied_call() -> None:
     world = _World()
     approval = world.park("echo")
-    record_approval(world.session(), approval, True)
+    approval_past_the_offer(world.session(), approval)
 
     response = world.runtime("echo", "lookup").send(world.session(), "Something else.")
 
@@ -137,7 +144,7 @@ def test_a_host_row_claiming_the_tool_was_supplied_does_not_make_the_call_runnab
     world.served("echo", "lookup").thread().record(
         [{**json.loads(json.dumps(parked)), "harness_tool_names": ["echo", "lookup"]}]
     )
-    record_approval(world.session(), approval, True)
+    approval_past_the_offer(world.session(), approval)
 
     world.runtime("echo", "lookup").send(world.session(), "")
 
@@ -172,7 +179,7 @@ def test_a_lapsed_parker_writes_no_step_and_so_no_offer() -> None:
         setattr(store, name, hooked)
 
     with pytest.raises(HarnessError) as caught:
-        world.runtime("echo", parks=True).send(session, "go")
+        world.runtime("echo", "lookup", parks=True).send(session, "go")
 
     assert fired
     assert str(getattr(caught.value.code, "value", caught.value.code)) == "session_lock_lost"
@@ -204,7 +211,7 @@ def test_a_step_with_no_stored_offer_and_no_names_refuses_the_resume(
     world = _World()
     approval = world.park("echo")
     _without_offer(world)
-    record_approval(world.session(), approval, True)
+    approval_past_the_offer(world.session(), approval)
 
     with pytest.raises(HarnessError) as error:
         world.runtime(*supplied).send(world.session(), "")
@@ -223,7 +230,7 @@ def test_a_step_with_no_record_but_its_names_resumes_within_them() -> None:
     for entry in document["messages"]:
         entry["message"].pop("harness_unsupplied", None)
     store.put(key, document)
-    record_approval(world.session(), approval, True)
+    approval_past_the_offer(world.session(), approval)
 
     world.runtime("echo", "lookup").send(world.session(), "")
 

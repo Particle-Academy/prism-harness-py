@@ -22,6 +22,8 @@ from prism_harness import (
     tool_result_row,
 )
 from prism_harness.plans.thread_facts import approval_decisions
+from prism_harness.stores.memory import MemorySessionStore
+from prism_harness.thread import WRITTEN_BY_HARNESS, Thread
 from prism_harness.thread_rows import (
     answering_step,
     as_ran,
@@ -43,13 +45,40 @@ CORPUS: dict[str, Any] = json.loads(
 )
 
 
+def read_back(stored: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``stored`` as the thread's public reader returns it: each row kept in
+    a thread store exactly as the corpus gives it, with ``harness: true`` as
+    the store's own record that the harness wrote the row (a message's own
+    copy of the key is not that record), then read back through
+    :meth:`Thread.rows`, the reader every replay and decision starts from."""
+    store = MemorySessionStore()
+    store.put(
+        "corpus",
+        {
+            "messages": [
+                {
+                    "position": index + 1,
+                    "message": {key: value for key, value in row.items() if key != "harness"},
+                    "run_id": None,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                    **({WRITTEN_BY_HARNESS: True} if row.get("harness") is True else {}),
+                }
+                for index, row in enumerate(stored)
+            ]
+        },
+    )
+    return Thread(store, "corpus").rows()
+
+
 def rows_for(case: dict[str, Any]) -> list[Any]:
-    """The same conversion prism-parity's recorder makes."""
+    """The same conversion prism-parity's recorder makes. Every case that
+    starts from stored rows reads them through the thread's own reader first,
+    so a reader that changed what a host recorded would show here."""
     if case.get("read") == "approval_states":
         # Which approvals read ended by a runner start (G-387 round 13), read
         # from the stored rows by the harness's own reader, one entry per id
         # asked about, in order.
-        ended = ended_approval_ids(case["stored"])
+        ended = ended_approval_ids(read_back(case["stored"]))
         return [
             {"approval_id": approval, "ended_by_start": approval in ended}
             for approval in case["approvals"]
@@ -60,13 +89,14 @@ def rows_for(case: dict[str, Any]) -> list[Any]:
         # ``step`` has an outcome among the rows it owns, paired as every
         # reader pairs results.
         at = case["step"] - 1
-        answered = call_results(step_calls(case["stored"][at]), owned_rows(case["stored"], at))
-        return [index in answered for index in range(len(step_calls(case["stored"][at])))]
+        stored = read_back(case["stored"])
+        answered = call_results(step_calls(stored[at]), owned_rows(stored, at))
+        return [index in answered for index in range(len(step_calls(stored[at])))]
 
     if case.get("read") == "approval_reads":
         # 0.6.0: what each approval reads: pending, and the decision that
         # stands (true, false, or none).
-        stored = case["stored"]
+        stored = read_back(case["stored"])
         pending = pending_approval_ids(stored)
         decided = approval_decisions(stored)
         return [
@@ -79,14 +109,14 @@ def rows_for(case: dict[str, Any]) -> list[Any]:
         ]
 
     if "fold" in case:
-        return thread_view(case["fold"])
+        return thread_view(read_back(case["fold"]))
 
     if "place" in case:
         # 0.5.1 (G-387 round 15): the rows AS STORED, ``harness: true`` on a
         # row the harness wrote, positions 1-based by index; what a provider
         # is sent (the harness's own placement, then the fold), as a READER
         # takes it: a tail step's open calls are left open (round 18).
-        return placed_rows(case["place"])
+        return placed_rows(read_back(case["place"]))
 
     spec = case["input"]
 

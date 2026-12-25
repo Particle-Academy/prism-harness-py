@@ -186,6 +186,17 @@ class HarnessError(Exception):
         )
 
     @classmethod
+    def offer_changed(cls) -> HarnessError:
+        """An approval whose call the session's offer does not hold now, by
+        the rule the resume runs it under (or a session with no offer to
+        ask): refused ``offer_probe_required``, having written nothing."""
+        return cls(
+            ErrorCode.OFFER_PROBE_REQUIRED,
+            "This approval cannot be recorded (offer_probe_required): the tools offered now "
+            "do not hold the call it approves.",
+        )
+
+    @classmethod
     def run_live(cls) -> HarnessError:
         """A turn that would act on a session while another run on it is
         still live (its run lease unexpired) is refused, having written

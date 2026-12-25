@@ -16,7 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import socket
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -135,7 +135,56 @@ def wire_answer(sent: list[LlmRequest], call_id: str) -> str | None:
     return answer
 
 
+#: How a case's decisions enter (``approval_route``, REQUIRED): ``decision``
+#: through the harness's decision API, ``host_row`` as a row the host records
+#: itself through the session's thread. A case with no route, or any other
+#: value, is refused, so a route is never guessed.
+ROUTES = ("decision", "host_row")
+
+
+def decider(
+    row: dict[str, Any], record_refusals: list[str]
+) -> Callable[[Session, str, bool], None]:
+    """The one way ``row``'s decisions enter: its ``approval_route``.
+
+    On the ``decision`` route, a decision the API refuses at record time
+    with ``offer_probe_required`` must have stored nothing; its code is kept
+    in ``record_refusals`` (read into the case's ``refusals`` outcome) and
+    the case goes on. Any other refusal propagates."""
+    if "approval_route" not in row:
+        raise AssertionError(f"{row.get('id')}: approval_route is required")
+    route = row["approval_route"]
+    if route not in ROUTES:
+        raise AssertionError(f"{row.get('id')}: unknown approval_route {route!r}")
+    if route == "decision":
+
+        def decision(session: Session, approval_id: str, approved: bool) -> None:
+            before = session.thread().rows()
+            try:
+                record_approval(session, approval_id, approved)
+            except HarnessError as error:
+                if error.code != "offer_probe_required":
+                    raise
+                assert session.thread().rows() == before, "a refused decision stored a row"
+                record_refusals.append(str(error.code))
+
+        return decision
+
+    def host_row(session: Session, approval_id: str, approved: bool) -> None:
+        session.thread().record(
+            [
+                tool_result_row(
+                    [], [{"approval_id": approval_id, "approved": approved, "reason": None}]
+                )
+            ]
+        )
+
+    return host_row
+
+
 def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
+    record_refusals: list[str] = []
+    decide = decider(row, record_refusals)
     ran: list[int] = []
     free = Free()
     echo = Echo(ran)
@@ -206,7 +255,7 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
                 # AFTER the step is written: its requests are pending.
                 assert ids, "the window opened before the step was written"
                 for approval_id in ids:
-                    record_approval(session, approval_id, window)
+                    decide(session, approval_id, window)
 
         events.listen(in_window)
 
@@ -308,7 +357,7 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
         # (every pending one approved first, no resume) or before it.
         if supersede == "altered_copy_after_approval":
             for approval in pending:
-                record_approval(session, approval.id, True)
+                decide(session, approval.id, True)
         copy = assistant_row(
             "",
             [
@@ -335,7 +384,7 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
         # approved; WHILE the resume runs the call a host records a user row
         # (or an assistant text row); then one more turn, ``later``.
         for approval in pending:
-            record_approval(session, approval.id, True)
+            decide(session, approval.id, True)
         host_row: dict[str, Any] = (
             {"type": "user", "content": "A host row while the call runs."}
             if supersede == "concurrent_user"
@@ -361,16 +410,16 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
         # decision path with no resume, then denied through it, still before
         # any resume; then one resume acts on the decision that stands.
         for approval in pending:
-            record_approval(session, approval.id, True)
+            decide(session, approval.id, True)
         for approval in pending:
-            record_approval(session, approval.id, False)
+            decide(session, approval.id, False)
         runtime.send(session, "")
     elif supersede == "denial_after_run":
         # 0.5.0 (G-387 round 16): every pending approval approved, one resume
         # (the calls run), then a host's raw denial of each: recorded after
         # the call ran, it is not the decision that stood.
         for approval in pending:
-            record_approval(session, approval.id, True)
+            decide(session, approval.id, True)
         runtime.send(session, "")
         session.thread().record(
             [
@@ -388,7 +437,7 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
         # decision path with no resume, echo registered, then one resume or a
         # new message.
         for approval in pending:
-            record_approval(session, approval.id, True)
+            decide(session, approval.id, True)
         tools.register(echo)
         runtime.send(
             session, "Something else." if supersede == "unsupplied_at_park_new_message" else ""
@@ -451,13 +500,17 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
     for round_, ids in rounds:
         refused: str | None = None
         for index, approved in round_:
+            kept = len(record_refusals)
             try:
-                record_approval(session, ids[index], approved)
+                decide(session, ids[index], approved)
             except HarnessError as error:
                 # A decision the harness refuses is swallowed; the round still resumes.
                 if error.code != "approval_not_pending":
                     raise
                 refused = refused or str(error.code)
+            if len(record_refusals) > kept:
+                # Refused at record time: the round's refusal, counted once.
+                refused = refused or record_refusals.pop()
         refusals.append(refused)
         runtime.send(session, "")
     for _ in range((later or {}).get("resumes", 0)):
@@ -500,7 +553,8 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
         # The code each round of decisions was refused with, or None, the
         # later step's rounds first. Python records decisions one by one (it
         # has no batch call): a round is refused when any of its decisions is.
-        outcome["refusals"] = refusals
+        # A decision refused at record time outside any round comes first.
+        outcome["refusals"] = [*record_refusals, *refusals]
     if window is not None:
         outcome["turn"] = turn
     if supersede in ("concurrent_user", "concurrent_text"):
@@ -508,6 +562,10 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
     if unsupplied:
         # 0.9.0: per call, the answer the model was sent (the wire).
         outcome["wire_outcomes"] = [wire_answer(sent, call["id"]) for call in row["calls"]]
+    if record_refusals and "refusals" not in outcome:
+        # Each decision the decision API refused at record time, in order
+        # (nothing stored for any of them).
+        outcome["refusals"] = list(record_refusals)
     return outcome
 
 

@@ -7,6 +7,7 @@ from typing import Any, TypeVar
 from unittest.mock import patch
 
 import pytest
+from decision_written import approval_past_the_offer
 
 from prism_harness import (
     AgentRuntime,
@@ -40,6 +41,7 @@ def exercise(
     late_after: bool = False,
     legacy_widening: bool = False,
     refresh_before_lock: bool = False,
+    approval_refused: bool = False,
 ) -> dict[str, Any]:
     directory = tempfile.mkdtemp(prefix="prism-approval-scope-")
 
@@ -159,7 +161,12 @@ def exercise(
             current_ceiling = current_ceiling if ceiling_after is None else ceiling_after
             late = late_after
             assert pending_id is not None
-            record_approval(fresh, pending_id, decision)
+            if decision and approval_refused:
+                # Refused when it is recorded: the stored offer does not hold
+                # the call. Written past that refusal, the resume is judged.
+                approval_past_the_offer(fresh, pending_id)
+            else:
+                record_approval(fresh, pending_id, decision)
             if refresh_before_lock:
                 native_lock = fresh.lock
                 scheduled = False
@@ -232,14 +239,29 @@ def exercise(
             raise
         refusal = failure.code
     assert offers
-    return {"counts": counts, "offers": offers, "stored_scope": stored_scope, "refusal": refusal}
+    answers: dict[str, list[str]] = {}
+    for stored in open_session().thread().rows():
+        if stored.get("type") == "tool_result":
+            for entry in stored.get("tool_results", []):
+                answers.setdefault(entry["tool_call_id"], []).append(entry["result"])
+    return {
+        "counts": counts,
+        "offers": offers,
+        "stored_scope": stored_scope,
+        "refusal": refusal,
+        "answers": answers,
+    }
 
 
 def test_fresh_narrowed_offer_stays_closed() -> None:
     row = exercise(requested=["scope_safe"])
     assert row["counts"]["scope_ceiling"] == 0
     assert row["offers"][0] == ["scope_safe"]
-    assert row["refusal"] == "tool_not_available"
+    # Called anyway: answered as a tool the turn did not offer, never run,
+    # and the run goes on with the offer still closed.
+    assert row["refusal"] is None
+    assert row["answers"]["ceiling-call"] == ["Not run: tool not available."]
+    assert row["offers"] == [["scope_safe"], ["scope_safe"]]
 
 
 def test_full_ceiling_positive_control_stays_reachable() -> None:
@@ -281,7 +303,7 @@ def test_legacy_decisions_fail_closed_with_a_constant_diagnostic(
 
 
 def test_an_empty_stored_list_stays_empty() -> None:
-    row = exercise(seed={"scope": []}, decision=True)
+    row = exercise(seed={"scope": []}, decision=True, approval_refused=True)
     assert row["counts"]["scope_safe"] == 0
     assert row["offers"][0] == []
 

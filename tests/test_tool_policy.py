@@ -376,11 +376,19 @@ def test_the_agent_cannot_reach_the_policy() -> None:
     )
 
     assert response.finish_reason == "awaiting_approval"
-    assert [pending.tool for pending in response.pending_approvals] == [
-        "setToolPolicy",
-        "set_tool_policy",
-        "read",
-    ]
+    # The two policy calls name tools the turn never offered: each is
+    # answered at once, never asked about and never run.
+    assert [pending.tool for pending in response.pending_approvals] == ["read"]
+    answers = {
+        entry["tool_call_id"]: entry["result"]
+        for row in w.session.thread().rows()
+        if row.get("type") == "tool_result"
+        for entry in row.get("tool_results", [])
+    }
+    assert answers == {
+        "c1": "Not run: tool not available.",
+        "c2": "Not run: tool not available.",
+    }
     assert w.ran == []
     assert w.runtime.tool_policy.to_json() == policy.to_json()
     assert sorted(tool.name for tool in w.requests[0].tools) == ["read", "search"]

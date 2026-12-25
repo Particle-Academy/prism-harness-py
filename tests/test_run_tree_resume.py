@@ -63,7 +63,7 @@ def test_a_resumed_child_runs_on_what_its_tree_has_left_not_a_fresh_root_budget(
     rig.calls(("lookup", {"q": "a"}))
     rig.calls(("lookup", {"q": "b"}))
     rig.text("Child answer.")
-    record_approval(child, approval, True)
+    record_approval(rig.served(child), approval, True)
     rig.runtime.send(child, "")
 
     assert rig.ran.count("weather") == 1
@@ -82,7 +82,7 @@ def test_an_approval_for_a_child_whose_run_tree_is_spent_is_acted_on_with_no_mod
     if path == "decide":
         rig.runtime.decide(child, approval, True)
     else:
-        record_approval(child, approval, True)
+        record_approval(rig.served(child), approval, True)
     resumed = rig.runtime.send(child, "")
 
     assert resumed.finish_reason == "budget_exhausted"
@@ -96,7 +96,7 @@ def test_a_resumed_child_is_charged_to_its_tree_once() -> None:
 
     # Resumed: one step, which pauses on weather again (tree 4 of 5).
     rig.calls(("weather", {"city": "Rome"}))
-    record_approval(child, approval, True)
+    record_approval(rig.served(child), approval, True)
     second = rig.runtime.send(child, "").pending_approvals[0].id
     before = len(rig.requests)
 
@@ -104,7 +104,7 @@ def test_a_resumed_child_is_charged_to_its_tree_once() -> None:
     rig.calls(("lookup", {"q": "a"}))
     rig.calls(("lookup", {"q": "b"}))
     rig.text("Child answer.")
-    record_approval(child, second, True)
+    record_approval(rig.served(child), second, True)
     rig.runtime.send(child, "")
 
     assert len(rig.requests) - before == 1
@@ -148,7 +148,7 @@ def test_a_host_context_on_a_resumed_child_is_narrowed_to_what_its_tree_has_left
     rig.calls(("lookup", {"q": "a"}))
     rig.calls(("lookup", {"q": "b"}))
     rig.text("Child answer.")
-    record_approval(child, approval, True)
+    record_approval(rig.served(child), approval, True)
     rig.runtime.send(child, "", context=RunContext.root("host_root", RunBudget(100)))
 
     assert rig.ran.count("weather") == 1

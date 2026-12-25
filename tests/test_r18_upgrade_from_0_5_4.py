@@ -10,7 +10,9 @@ the resume must never tell the model it did not: its one outcome is
 ``lookup`` never runs again.
 
 Entered at the real seam: the stored thread a 0.5.4 worker left, a person's
-``record_approval``, then ``AgentRuntime.send`` with an empty prompt.
+decision through ``AgentRuntime.decide`` (no runtime has served the session
+yet, so the runtime deciding answers for its offer), then
+``AgentRuntime.send`` with an empty prompt.
 """
 
 from __future__ import annotations
@@ -30,7 +32,6 @@ from prism_harness import (
     PrismHarness,
     Session,
     ToolRegistry,
-    record_approval,
 )
 from prism_harness.stores.file import FileSessionStore
 from prism_harness.thread_rows import pending_approval_ids, placed_view
@@ -104,7 +105,7 @@ def test_an_ungated_call_0_5_4_was_running_reads_interrupted_never_not_run() -> 
         config={"provider": "openai", "model": "m"},
     )
     [approval] = pending_approval_ids(session.thread().rows())
-    record_approval(session, approval, True)
+    runtime.decide(session, approval, True)
     runtime.send(session, "")
 
     assert ran == [("echo", {"n": 1})]
