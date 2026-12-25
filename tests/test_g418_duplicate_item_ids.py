@@ -83,11 +83,10 @@ def duplicate_ids(request: LlmRequest) -> list[str]:
         found.extend(f"{provider}:{i}" for i, n in seen.items() if n > 1)
 
     items = [i for i in sent["responses"] if isinstance(i, dict)]
-    count(
-        "responses",
-        [i.get("id") for i in items]
-        + [i.get("call_id") for i in items if i.get("type") == "function_call"],
-    )
+    # Item ids and call ids are separate namespaces: a function_call may carry
+    # its call id as its item id too, which is one item, not a repeat.
+    count("responses", [i.get("id") for i in items])
+    count("responses", [i.get("call_id") for i in items if i.get("type") == "function_call"])
     count(
         "chat",
         [
