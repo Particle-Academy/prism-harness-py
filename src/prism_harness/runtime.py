@@ -7,10 +7,12 @@ import json
 import logging
 import math
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from itertools import islice
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from prism_harness.address import validate_agent
@@ -2866,14 +2868,125 @@ def _result_text(result: Any) -> str:
     is and anything else as its JSON text. A result JSON cannot hold, or
     whose own reads disagree with its stored form, raises
     :class:`_ResultRefused`, and the call's outcome is exactly that refusal;
-    the value is never kept."""
+    the value is never kept. The stored form is made from the value's
+    storage alone (:func:`_storage_copy`), so none of its own methods run
+    until that copy exists; whatever they do after that (raise, never end,
+    or read otherwise) fails only this call."""
     try:
-        stored = stored_form(result)
-    except (TypeError, ValueError, RecursionError):
+        stored = stored_form(_storage_copy(result))
+        agreeing = agrees(result, stored)
+    except Exception:  # noqa: BLE001 - a tool's own value may raise anything when read
         raise _ResultRefused(UNSERIALISABLE_RESULT) from None
-    if not agrees(result, stored):
+    if not agreeing:
         raise _ResultRefused(str(HarnessError.inconsistent_host_value(TOOL_RESULT)))
     return stored if isinstance(stored, str) else json.dumps(stored)
+
+
+#: The most values a tool's result may hold, each counted in every place it
+#: appears (a value shared by several places counts in each), as core counts
+#: a tool's output.
+MAX_RESULT_VALUES = 1_000_000
+#: The characters a result's strings and keys may hold, counted in every place.
+MAX_RESULT_TEXT = 16_000_000
+
+
+def _storage_copy(value: Any) -> Any:
+    """``value`` copied to plain JSON data from its storage alone, with the
+    base types' own methods (never the value's own): a ``dict``, ``list`` or
+    ``tuple`` (a subclass too) by its stored items, a ``str``, ``int`` or
+    ``float`` subclass as its plain value. Raises ``TypeError`` for anything
+    JSON cannot hold exactly: a mapping keyed by anything but strings (JSON
+    would write ``1``, ``None``, ``True`` or ``1.5`` as another, string key),
+    a container inside itself (a cycle; a value shared by several places is
+    not one), more than :data:`MAX_RESULT_VALUES` values or
+    :data:`MAX_RESULT_TEXT` characters of text, an ``OrderedDict`` with a key
+    that is not exactly a ``str`` or whose order is not its pairs, or
+    any other type.
+    NaN and Infinity are refused by the JSON write that follows."""
+    root: list[Any] = []
+    on_path: set[int] = set()
+    # (value, the container its copy goes into, the key it goes under)
+    pending: list[tuple[Any, Any, Any]] = [(value, root, None)]
+    leaving: list[tuple[int, int]] = []  # (depth of pending when entered, id)
+    counted = 1  # every value is counted when it is put on the stack
+    text = 0  # the characters of every string and key, in every place
+    while pending:
+        while leaving and len(pending) <= leaving[-1][0]:
+            on_path.discard(leaving.pop()[1])
+        item, into, key = pending.pop()
+        kind = type(item)  # never the value's own __class__, which can raise
+        copy: Any
+        children: list[tuple[Any, Any]]
+        if item is None or kind is bool:
+            copy, children = item, []
+        elif issubclass(kind, str):
+            text += str.__len__(item)  # measured before any copy is made
+            if text > MAX_RESULT_TEXT:
+                raise TypeError("more text than a result may hold")
+            copy, children = str.__str__(item), []
+        elif issubclass(kind, int):
+            copy, children = int.__int__(item), []
+        elif issubclass(kind, float):
+            copy, children = float.__float__(item), []
+        elif issubclass(kind, dict):
+            # The stored pairs, never a lookup: no key is hashed or compared,
+            # and no __missing__ or __getitem__ runs.
+            _within(counted, dict.__len__(item))
+            pairs = list(dict.items(item))
+            if any(not issubclass(type(name), str) for name, _ in pairs):
+                raise TypeError("a key JSON would write as another")
+            if issubclass(kind, OrderedDict):
+                # Its own order, read with OrderedDict's own iteration, which
+                # hashes and compares each key: only a key of exactly str
+                # (whose hash and comparison no class can replace) is read so.
+                if any(type(name) is not str for name, _ in pairs):
+                    raise TypeError("a key that may run its own code when read")
+                by_key = {id(name): stored for name, stored in pairs}
+                order = list(islice(OrderedDict.__iter__(item), len(pairs) + 1))
+                if len(order) != len(pairs) or len({id(name) for name in order}) != len(pairs):
+                    raise TypeError("a pair outside its own order")
+                pairs = [(name, by_key[id(name)]) for name in order]
+            text += sum(str.__len__(name) for name, _ in pairs)  # before any copy
+            if text > MAX_RESULT_TEXT:
+                raise TypeError("more text than a result may hold")
+            copy = {}
+            children = [(str.__str__(name), stored) for name, stored in pairs]
+            if len({name for name, _ in children}) != len(children):
+                # Two keys of a str subclass with the same text: JSON would
+                # keep one and drop the other's value.
+                raise TypeError("keys JSON would write as one")
+        elif issubclass(kind, list | tuple):
+            _within(counted, list.__len__(item) if issubclass(kind, list) else tuple.__len__(item))
+            stored_items = (
+                list(list.__iter__(item)) if issubclass(kind, list) else list(tuple.__iter__(item))
+            )
+            copy = [None] * len(stored_items)
+            children = list(enumerate(stored_items))
+        else:
+            raise TypeError("a value JSON cannot hold")
+        if text > MAX_RESULT_TEXT:
+            raise TypeError("more text than a result may hold")
+        if into is root:
+            root.append(copy)
+        else:
+            into[key] = copy
+        if children:
+            counted += len(children)
+            if counted > MAX_RESULT_VALUES:
+                raise TypeError("more values than a result may hold")
+            if id(item) in on_path:
+                raise TypeError("a value inside itself")
+            on_path.add(id(item))
+            leaving.append((len(pending), id(item)))
+            pending.extend((child, copy, at) for at, child in reversed(children))
+    return root[0]
+
+
+def _within(counted: int, adding: int) -> None:
+    """Refuses a container whose stored length would take the values past
+    :data:`MAX_RESULT_VALUES`, before anything of it is copied."""
+    if counted + adding > MAX_RESULT_VALUES:
+        raise TypeError("more values than a result may hold")
 
 
 class _ResultRefused(Exception):
