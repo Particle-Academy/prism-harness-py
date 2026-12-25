@@ -4,6 +4,16 @@
 
 ### Added
 
+- `media_input_bound()`, the media input cost bound: a pure function
+  that reserves each document, audio or video part at the smallest justified
+  upper bound (inspector units, inline bytes at a host byte rate, the provider
+  cap), caps the call at the model's context window, and refuses with
+  `budget_input_unbounded` or `media_unsupported`. With `MediaPart`,
+  `MediaUnits`, `MediaPartBound`, `MediaBound`, `MAX_TOKENS` and
+  `DEFAULT_COUNT_MARGIN`. The same function as PHP's `MediaInputBound`, pinned
+  by the `harness-media-bound` corpus; the Python runtime has no USD call cap
+  yet, so nothing calls it.
+
 - `AgentResponse.decided_awaiting_resume` (and on `StructuredAgentResponse`):
   true when a turn is `awaiting_approval` with an empty `pending_approvals`,
   because every approval its step asked for was decided before it returned.

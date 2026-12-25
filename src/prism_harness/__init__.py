@@ -24,6 +24,15 @@ from prism_harness.events import (
     ToolDenied,
 )
 from prism_harness.harness import AgentHarness, AgentHarnessConfig, PendingSession, PrismHarness
+from prism_harness.media_bound import (
+    DEFAULT_COUNT_MARGIN,
+    MAX_TOKENS,
+    MediaBound,
+    MediaPart,
+    MediaPartBound,
+    MediaUnits,
+    media_input_bound,
+)
 from prism_harness.modes import AgentMode, ModeRegistry
 from prism_harness.plans import (
     AdvanceOutcome,
@@ -119,8 +128,10 @@ from prism_harness.tools import (
 )
 
 __all__ = [
+    "DEFAULT_COUNT_MARGIN",
     "DEFAULT_LEASE_SECONDS",
     "MAX_DEPTH",
+    "MAX_TOKENS",
     "SLOT_DURABLE",
     "SLOT_EPHEMERAL",
     "TOOL_TIERS",
@@ -153,6 +164,10 @@ __all__ = [
     "LlmRequest",
     "LlmResponse",
     "LlmToolCall",
+    "MediaBound",
+    "MediaPart",
+    "MediaPartBound",
+    "MediaUnits",
     "MemorySessionStore",
     "ModeRegistry",
     "OfferPolicy",
@@ -222,6 +237,7 @@ __all__ = [
     "ended_by_start_row",
     "is_person_only_tool",
     "is_well_formed_tool_name",
+    "media_input_bound",
     "normalise_tool_name",
     "record_approval",
     "schema_name",
