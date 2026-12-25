@@ -221,7 +221,9 @@ def test_a_step_with_no_record_but_its_names_resumes_within_them() -> None:
     key = session.thread()._key
     document = store.get(key)
     for entry in document["messages"]:
+        # Written before the offer record and the park mark existed.
         entry["message"].pop("harness_unsupplied", None)
+        entry["message"].pop("harness_park_mark", None)
     store.put(key, document)
     record_approval(world.session(), approval, True)
 
@@ -229,3 +231,29 @@ def test_a_step_with_no_record_but_its_names_resumes_within_them() -> None:
 
     assert world.counts == {}
     assert world.outcomes() == {"c1": [NOT_OFFERED]}
+
+
+def test_a_parked_offer_record_edited_consistently_after_the_park_is_refused() -> None:
+    world = _World()
+    approval = world.park("echo")
+    store = FileSessionStore(world.directory)
+    key = world.session().thread()._key
+    stored = store.get(key) or {}
+    # The step's offer record rewritten as a whole after the park: the call's
+    # tool now reads as supplied, and offered. Mark and stamp kept.
+    for entry in stored["messages"]:
+        message = entry["message"]
+        if message.get("tool_approval_requests"):
+            message["harness_unsupplied"] = []
+            names = message.get("harness_tool_names")
+            assert isinstance(names, list)
+            if "lookup" not in names:
+                message["harness_tool_names"] = [*names, "lookup"]
+    store.put(key, stored)
+    record_approval(world.session(), approval, True)
+
+    with pytest.raises(HarnessError) as raised:
+        world.runtime("echo", "lookup").send(world.session(), "")
+
+    assert str(getattr(raised.value.code, "value", raised.value.code)) == "offer_probe_required"
+    assert world.counts == {}

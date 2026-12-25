@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
@@ -23,6 +24,7 @@ from prism_harness.thread_rows import (
     bound_step,
     is_only_a_copy,
     is_tool_step,
+    offer_digest,
     paired_requests,
     step_calls,
     superseding_denials,
@@ -112,10 +114,48 @@ _CONCURRENT: ContextVar[dict[str, bool]] = ContextVar("_CONCURRENT", default={})
 #: caller records can set it.
 WRITTEN_BY_HARNESS = "harness"
 
+#: The mark the harness's own park writes into the step it parks: a fresh
+#: random value, kept also in the parking run's durable record. Only the
+#: harness writes it; a caller's is dropped.
+PARK_MARK_KEY = "harness_park_mark"
+
+
+def _with_park_mark(message: dict[str, Any], harness: bool) -> dict[str, Any]:
+    """The row as stored: never with a caller's park mark, and with a fresh
+    one when the harness itself parks on it (:func:`_parks`, the readers'
+    rule)."""
+    if PARK_MARK_KEY in message:
+        message = {name: value for name, value in message.items() if name != PARK_MARK_KEY}
+    if harness and message.get("type") == "assistant" and _parks(message):
+        message = {**message, PARK_MARK_KEY: secrets.token_hex(16)}
+    return message
+
+
 #: What a guarded write's guard is handed (the thread's rows, as read, and
 #: each row's stored position) and returns: the rows to write, or None to
 #: write nothing.
 Guard = Callable[[list[dict[str, Any]], list[int]], Sequence[dict[str, Any]] | None]
+
+
+#: The park mark and offer digest the last write the runtime made in each run
+#: parked with, as that write made them: filled only by the in-run write that
+#: stored the park row, taken (and removed) by
+#: :meth:`~prism_harness.session.Session.remember_park_mark`. No caller
+#: supplies either value (the reference's ``Thread::takeParkedIn``).
+_PARKED_IN: dict[str, tuple[str, str]] = {}
+
+
+def _note_parked(run_id: str, appended: Sequence[Mapping[str, Any]]) -> None:
+    for entry in appended:
+        message = entry.get("message")
+        if isinstance(message, dict) and isinstance(message.get(PARK_MARK_KEY), str):
+            _PARKED_IN[run_id] = (message[PARK_MARK_KEY], offer_digest(message))
+
+
+def _take_parked_in(run_id: str) -> tuple[str, str] | None:
+    """The park the last write in run ``run_id`` made, removed as it is read;
+    None when none. Internal."""
+    return _PARKED_IN.pop(run_id, None)
 
 
 def _record_in_run(
@@ -418,7 +458,7 @@ class Thread:
             appended = [
                 {
                     "position": last + index + 1,
-                    "message": message,
+                    "message": _with_park_mark(message, harness),
                     "run_id": run_id,
                     "recorded_at": recorded_at,
                     # The harness's own write, and only that.
@@ -428,6 +468,8 @@ class Thread:
             ]
             document = {**stored, "messages": [*existing, *appended]}
             _put_fenced(self._store, self._key, document)
+            if inside is not None:
+                _note_parked(inside, appended)
 
             return [self._to_message(entry) for entry in appended]
 
@@ -495,6 +537,7 @@ _STEP_MARKS = (
     "harness_tree",
     "harness_plan_ledger",
     "harness_tool_names",
+    PARK_MARK_KEY,
 )
 
 
