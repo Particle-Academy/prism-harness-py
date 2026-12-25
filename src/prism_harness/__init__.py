@@ -95,6 +95,7 @@ from prism_harness.thread_rows import (
     tool_result_entry,
     tool_result_row,
 )
+from prism_harness.tool_descriptors import LlmToolDescriptor
 from prism_harness.tool_policy import (
     TOOL_TIERS,
     ToolPolicy,
@@ -153,6 +154,7 @@ __all__ = [
     "LlmRequest",
     "LlmResponse",
     "LlmToolCall",
+    "LlmToolDescriptor",
     "MemorySessionStore",
     "ModeRegistry",
     "OfferPolicy",

@@ -96,6 +96,9 @@ class ErrorCode(str, Enum):
     STRUCTURED_UNREADABLE = "structured_unreadable"
     #: A structured turn returned a document its schema refuses.
     STRUCTURED_SCHEMA_VIOLATION = "structured_schema_violation"
+    #: A value a model client is handed (a tool schema, provider options, a
+    #: structured schema) is not plain, bounded JSON.
+    JSON_VALUE_REFUSED = "json_value_refused"
 
 
 class HarnessError(Exception):
