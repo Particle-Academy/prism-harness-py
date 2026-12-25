@@ -60,6 +60,10 @@ class ErrorCode(str, Enum):
     MODE_NOT_CONFIGURED = "mode_not_configured"
     #: A configured mode is malformed, or names something that does not exist.
     MODE_MALFORMED = "mode_malformed"
+    #: A run asked for more prompt caching than its mode allows.
+    CACHE_POLICY_WIDENED = "cache_policy_widened"
+    #: A run named a provider tool its mode does not declare, or named them malformed.
+    PROVIDER_TOOL_UNDECLARED = "provider_tool_undeclared"
     #: A tool policy is defined but the authorizer that would consult it is off.
     UNSAFE_AUTHORIZATION_CONFIGURATION = "unsafe_authorization_configuration"
     #: A tool call was refused by the call-time policy.

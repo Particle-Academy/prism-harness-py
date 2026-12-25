@@ -196,6 +196,73 @@ ModeRegistry({"modes": {"overseer": {"provider_options": {"thinking": {"type": "
 A value that is not a map is refused when the mode is resolved, with
 `mode_malformed`.
 
+## Provider tools per mode
+
+Provider tools are tools the provider runs itself, such as Anthropic's `web_fetch`. A mode
+declares the ones its runs may use, and every model request in a run of that mode carries
+them, as `request.provider_tools`. Pass them to your provider call (for prism-py,
+`with_provider_tools()`):
+
+```python
+ModeRegistry(
+    {
+        "modes": {
+            "research": {
+                "provider_tools": [
+                    {
+                        "type": "web_fetch_20250910",
+                        "name": "web_fetch",
+                        "options": {"max_uses": 5, "allowed_domains": ["example.com"]},
+                    },
+                ]
+            }
+        }
+    }
+)
+```
+
+Each entry is a mapping of `type`, an optional `name` and `options`, or an object with those
+attributes (prism-py's `ProviderTool`). The request carries plain
+`{"type", "name", "options"}` maps.
+
+- **Off by default.** A mode that declares none sends none. The harness has no default
+  provider tool.
+- **The mode's list is the only allow-list.** The `type` reaches your client as you declared
+  it, and the provider decides which types and versions it accepts. The harness keeps no list
+  of its own.
+- **A run can only narrow it.** Name the tools a session's runs keep:
+
+  ```python
+  session.using_provider_tools(["web_fetch"])
+  session.using_provider_tools([])  # none for this session's runs
+  session.using_provider_tools(None)  # back to everything the mode declares
+  ```
+
+  A run names tools. It cannot pass a declaration, so it cannot add a tool or change one's
+  options. A name the mode does not declare is refused with `provider_tool_undeclared`
+  before anything is sent or recorded: "The provider tool [code_execution] is not declared
+  by this mode. A run may narrow its mode's provider tools, never add one." Names are matched
+  exactly, so `"web_fetch "` or `"Web_Fetch"` is refused, not matched.
+- **A subagent stays within its parent.** A subagent's run sends only the provider tools its
+  own mode declares that are the same tool as one the run that started it sent: the same
+  `type`, the same `name` (or both unnamed) and equal `options` (key order aside). Sharing a
+  name is not enough. What the parent did not send is simply not sent; nothing is refused.
+  The bound is saved with the child, so a resume or a new message on it keeps it. A child
+  the runner started with no bound saved (an earlier version's record, a runner driven
+  outside any turn, a value that does not read as declarations) sends none. Only a session
+  the runner never started sends everything its mode declares.
+- A tool is identified by its `name`, or by its `type` when it has none. Declaring the same
+  one twice, a malformed entry, or options that are not plain data are refused with
+  `mode_malformed` when the mode is resolved. So are `type` or `name` inside `options`.
+- **Declarations are copied.** The harness copies what you declare to plain data when the
+  registry receives it, and each request gets its own copy. Changing your own object
+  afterwards changes nothing.
+- **Cache marks count.** A `cache_control` in a provider tool's options is a cache mark, and
+  it counts against Anthropic's four like any other (see Prompt caching). When the marks you
+  set leave no room, the harness leaves its own marks out.
+- **Results are stored like any reply.** A `web_fetch` result is kept with the assistant turn
+  like any other provider content, with every cache mark removed, and replayed from there.
+
 ## Provider and model per mode and subagent
 
 A mode, and a subagent declaration, can name a `provider` and a `model`. Each is
@@ -419,6 +486,143 @@ sent to the provider once. Return a call's provider ids on `LlmToolCall`
 (`result_id`, `reasoning_id`, `reasoning_summary`), and provider state for the
 turn as `LlmResponse.additional_content`: they are recorded and come back in
 `messages`.
+
+## Prompt caching
+
+A mode declares what its runs may cache at the provider; the default is the
+system prompt for five minutes, the moving conversation mark on, and an
+automatic prompt-cache key:
+
+```python
+{
+    "modes": {
+        "chat": {
+            "system_prompt": "...",
+            "cache": {"system": "1h", "conversation": "on", "key": "auto"},
+        }
+    }
+}
+```
+
+- `cache.system` is `off`, `5m` or `1h`; `cache.conversation` is `off` or
+  `on`; `cache.key` is `off` or `auto`. An unknown key or value is refused
+  with `mode_malformed`, never ignored.
+- `sensitive: true` never caches context or conversation (see below).
+- `context_position` is `conversation` (the default) or `system_prompt`, the
+  old behaviour, where volatile context is appended to the system prompt.
+- A session may NARROW its mode's policy (`session.using_cache(CachePolicy.off())`), never widen it: a
+  wider one is refused with `cache_policy_widened` before anything is sent or
+  recorded.
+
+The harness has no provider dependency, so it does not write cache hints
+itself. It hands your model client the intended layout on `request.layout`,
+the same JSON the PHP reference's `PromptLayout::toArray()` returns:
+
+- `systemBlocks`: send these as the system prompt, in order, instead of
+  `system_prompt`. Block #1 is the stable prefix; its `cacheTtl` (`5m`, `1h` or null)
+  is the breakpoint to set where the provider takes marks.
+- `contextMessages`: volatile context (the agent plan) as system messages, to
+  insert at `request.context_index`, right after the newest user message. Volatile
+  context is never sent as user text.
+- `conversationMark`: set Anthropic's top-level automatic `cache_control`.
+- `promptCacheKey`: send as OpenAI's or Mistral's `prompt_cache_key`. It is
+  derived only from what every user of the mode shares (provider, model, the
+  offered tool names in order, the mode prompt), never from a session,
+  participant, tenant, thread, Stable context or a secret, so it cannot link
+  one person's requests to another's.
+- `dropped`: harness marks given up to stay within Anthropic's four
+  breakpoints, or because a host mark's TTL order forbids them. A host's own
+  marks (`provider_options.cache_control`, `tool_result_cache_type`) count
+  first; the harness drops its own, never yours. `tool_result_cache_type`
+  counts whether or not the request holds a tool result. These two options
+  are all the harness can see: a mark your client or a custom provider adds
+  only inside its own mapping is not counted, so count any mark your client
+  adds against the same four.
+- `on_cache_marks_dropped`: the hook for what core drops from the request;
+  see below.
+- A run that drops any of its own marks emits one `CacheMarksDropped` event
+  (type `cache.marks_dropped`; `session_key`, `run_id`, `provider`, `model`,
+  `dropped`, and `harness_agent` for a named agent): the same
+  `{mark, reason}` codes, never prompt text. A run that drops none emits
+  nothing.
+
+Provider content the harness stores and replays (`content_blocks`,
+`thinking_blocks`, `provider_tool_results`) keeps no cache mark. When a row is
+written, and whenever one is read, the harness removes: each block's own
+`cache_control`; every one at any depth in a block's `content` (a list or an
+object); every one anywhere in a tool result (a block carrying `tool_use_id`,
+or whose type is `tool_result` or ends in `_tool_result`) and in every
+`provider_tool_results` entry, whatever it is called; and the same in a list
+of blocks nested in either list. Every cache mark at any depth across a
+replayed provider tool call or result entry (`provider_tool_calls`,
+`provider_tool_results`) is removed; a `*_use` block's `input` is kept as
+sent. A `cache_control` key in any ASCII letter
+case (`Cache_Control`, `CACHE_CONTROL`) is stripped the same way and never
+sent, because a decoder that ignores case reads it as the mark. Lookalikes are
+data and are kept: a key spelled with a Greek omicron or a fullwidth letter,
+with a zero-width space or a trailing space, or `cache_controls`. A tool
+call's `input` (a `*_use` block's) is never touched: an argument named
+`cache_control`, in any case, is kept byte for byte, wherever the call sits.
+So are a thinking `signature` and data outside a block's content (a
+citation). No mark from a provider's own answer reaches the request the
+harness hands your client.
+
+Each request carries its own copy of the layout, so a client may change it
+freely. A client that predates the layout reads `system_prompt` and is unchanged.
+
+Anything Prism core drops while it builds a request is reported in a
+`ProviderCacheMarksDropped` event (`type` `provider.cache_marks_dropped`), once
+for each request that dropped something, just before it is sent. This covers
+marks in tool output, which are data and never a breakpoint, and breakpoints
+Anthropic's budget gave up. The report reaches the harness through your client.
+The harness always sets `request.on_cache_marks_dropped`; it defaults to None,
+so a request you build by hand still works. Hand it to prism-py, or call it
+yourself only when it is set:
+
+```python
+from prism import Prism
+
+pending = Prism.text().using(request.provider, request.model)
+if request.on_cache_marks_dropped is not None:
+    pending.with_on_cache_marks_dropped(request.on_cache_marks_dropped)
+```
+
+The harness stores a tool result's output as JSON text, and core looks for
+marks only in structured values, not inside a string. So your client must
+decode JSON-string tool output (`json.loads`) before handing it to core:
+core can only see, and therefore report, a mark in tool output it was given
+as a value. A client that passes the string through sends the mark as
+plain text, and core reports nothing for it. The event carries
+`session_key`, `run_id`, `provider`, `model`, `step` (the request within the
+call: 0 for the first; the lowest step among its marks), `marks` and, for a
+named agent, `harness_agent`. `marks` are core's marks as core reports them:
+`{origin, reason, type, id, step}` for a mark in tool output, or
+`{origin, location, reason, step}` for a breakpoint. It holds codes only, never
+the tool output itself: any other key a client passes on is left out, and so is
+a mark that is not core's shape (`step` a whole number of zero or more). A code
+is letters, digits and `_ . : -`, 1 to 128 of them. A `type`, `id` or
+`location` that is not one is None, and a mark whose `origin` or `reason` is
+not one is dropped. A report with no mark of core's shape sends no event. A listener that raises
+is warned about like any other, and the request is still sent, with warnings
+turned into errors too. The hook reports nothing once the model call has
+returned.
+
+**Stable context and sensitive modes.** Context is Volatile unless its source
+explicitly declares it Stable; nothing is Stable by default. Stable text
+joins the cached system block, so it is shared with every later request that
+hits that cache: never declare per-user or per-tenant text Stable. A mode
+flagged `sensitive` goes further, whatever its sources declare:
+
+- every context is Volatile, so none of it sits in the cached block;
+- conversation caching is off (declaring it on is refused with
+  `mode_malformed`);
+- a host cache mark after the system prompt (`provider_options.cache_control`,
+  `tool_result_cache_type`, or a marked message) is refused with
+  `cache_policy_widened` before anything is sent, because it would cache the
+  context and the conversation. It is read from the request's shape, for
+  every provider whatever it is registered as, and the option counts whatever
+  value holds it (a dict, any Mapping, a dataclass);
+- context never feeds the prompt-cache key, sensitive or not.
 
 ## Structured turns
 
@@ -732,7 +936,15 @@ A row whose `tool_calls` holds no object call is not a step for any reader.
 
 A host's assistant row is sent with only its own provider content: reasoning
 the harness cannot verify, and provider items or blocks that are not exactly
-its text and its calls, are dropped. A host call that carries an earlier
+its text and its calls, are dropped. Its provider tool calls and results
+(`provider_tool_calls`, `provider_tool_results`) are never sent, from a host
+row of any type. A host row keeps its `content_blocks`, `output_items` and
+thinking only when every block type is exactly one of `text`, `thinking`,
+`redacted_thinking`, `tool_use`, `tool_result`, `fallback` and every item type
+exactly one of `message`, `reasoning`, `function_call`,
+`function_call_output`; any other type (a server tool's block or item, an
+unknown, missing or non-string type) drops all three, and the row is sent as
+its text and tool calls. A host call that carries an earlier
 call's id, tool and arguments is a copy, whether the earlier call is still
 open or already answered: sent again, its id would appear twice in one
 request, and a provider that requires unique call ids refuses that request.
