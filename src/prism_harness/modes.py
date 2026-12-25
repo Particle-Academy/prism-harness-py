@@ -9,6 +9,7 @@ from typing import Any
 from prism_harness.address import validate_agent
 from prism_harness.errors import HarnessError
 from prism_harness.registration import RegistrationCollision, registration_owner
+from prism_harness.step_deadline import step_deadline_seconds
 from prism_harness.subagents import Subagent, subagent_from_config
 
 __all__ = ["AgentMode", "ModeRegistry"]
@@ -40,6 +41,9 @@ class AgentMode:
     agents: list[str] = field(default_factory=list)
     #: Whether runs in this mode may keep an agent plan (G-360). Off unless set.
     plans: bool = False
+    #: The longest one model step in this mode may take, in seconds;
+    #: None leaves it to the agent or runtime ``step_deadline``.
+    step_deadline: float | None = None
 
     def needs_approval(self, tool: str) -> bool:
         """Whether a named tool needs a human before it runs IN THIS MODE.
@@ -193,6 +197,7 @@ class ModeRegistry:
             model=model if isinstance(model, str) else None,
             agents=agents,
             plans=plans,
+            step_deadline=_mode_step_deadline(wanted, mode.get("step_deadline")),
         )
 
     def _subagents_for(
@@ -331,3 +336,14 @@ def _provider_options(name: str, declared: object) -> dict[str, Any]:
         )
 
     return dict(declared)
+
+
+def _mode_step_deadline(name: str, declared: object) -> float | None:
+    """A mode's step deadline, refused as a malformed mode when it is not one."""
+    try:
+        return step_deadline_seconds(declared, f"harness mode [{name}]")
+    except (TypeError, ValueError) as refused:
+        raise HarnessError.mode_declaration(
+            f"Harness mode [{name}] declares a malformed step_deadline: expected a number "
+            "of seconds from 0.001 to 86400, or null."
+        ) from refused

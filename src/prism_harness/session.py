@@ -18,6 +18,7 @@ from typing import Any, Protocol, TypeVar
 from prism_harness.address import ParticipantRef, SessionAddress
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
 from prism_harness.errors import HarnessError
+from prism_harness.step_deadline import step_deadline_seconds
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
 from prism_harness.thread import _CONCURRENT, _LEASES, Thread, _put_fenced, _under_lease
@@ -165,6 +166,8 @@ class Session:
         self._cached_state: dict[str, Any] | None = None
         self._resolution_only = False
         self._resolved_mode: str | None = None
+        # This object's step deadline; never stored.
+        self._step_deadline: float | None = None
         # The runner start whose OWN run uses this Session object (G-387
         # round 11), and which Session objects count as this one: the
         # read-only views copied from it share the lineage.
@@ -267,6 +270,23 @@ class Session:
 
     def model(self) -> str | None:
         return self._read_str("model")
+
+    def with_step_deadline(self, seconds: float | None) -> Session:
+        """Hold every model step of the calls made through THIS object to
+        ``seconds``: from 0.001 to 86400, or None to clear it. It
+        outranks the mode's and the runtime's ``step_deadline``, and never the
+        run's remaining ``max_seconds``.
+
+        Not written to the session's state: another worker, another Session
+        object for the same conversation, and a subagent's child never see it.
+        A value outside the bounds, zero included, is refused here.
+        """
+        self._step_deadline = step_deadline_seconds(seconds, "with_step_deadline()")
+        return self
+
+    def step_deadline(self) -> float | None:
+        """The step deadline set on this object, if one was."""
+        return self._step_deadline
 
     def using_model(self, model: str) -> Session:
         return self._write("model", model)
@@ -1147,7 +1167,11 @@ class Session:
         return _stored_pair(tree, "session", "run")
 
     def complete_run(
-        self, run_id: str, finish_reason: str, tool_calls: Sequence[str] = ()
+        self,
+        run_id: str,
+        finish_reason: str,
+        tool_calls: Sequence[str] = (),
+        deadline_failure: str | None = None,
     ) -> Session:
         """``tool_calls`` is the NAMES of the tools this run invoked, in order.
 
@@ -1157,13 +1181,29 @@ class Session:
         carries them behind an opt-in capture gate with a length cap, and
         recording them a second time here, ungated, would quietly undo that
         decision for everyone who installed both.
+
+        ``deadline_failure`` is the CLASS label of a client error a
+        step deadline replaced, never its message; written only when set.
         """
         return self._finish_run(
-            run_id, "completed", {"finish_reason": finish_reason, "tool_calls": list(tool_calls)}
+            run_id,
+            "completed",
+            {
+                "finish_reason": finish_reason,
+                "tool_calls": list(tool_calls),
+                **({} if deadline_failure is None else {"deadline_failure": deadline_failure}),
+            },
         )
 
-    def fail_run(self, run_id: str, failure: str) -> Session:
-        return self._finish_run(run_id, "failed", {"failure": failure})
+    def fail_run(self, run_id: str, failure: str, deadline_failure: str | None = None) -> Session:
+        return self._finish_run(
+            run_id,
+            "failed",
+            {
+                "failure": failure,
+                **({} if deadline_failure is None else {"deadline_failure": deadline_failure}),
+            },
+        )
 
     @contextmanager
     def run_lease(self, ttl_seconds: float, new_message: bool = False) -> Iterator[None]:

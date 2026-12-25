@@ -12,6 +12,7 @@ error code where one exists, and nothing else.
 from __future__ import annotations
 
 import re
+from typing import cast
 
 from prism_harness.errors import ErrorCode, HarnessError
 from prism_harness.plans.budget import EXHAUSTED as PLAN_BUDGET_EXHAUSTED
@@ -38,10 +39,10 @@ def harness_code(error: BaseException) -> str | None:
     """A harness error's code, read ONCE and guarded: None for any other
     exception, for a code getter that raises, and for a code the harness never
     raises (a host's own subclass can return anything from ``code``)."""
-    if not isinstance(error, HarnessError):
+    if not issubclass(type(error), HarnessError):  # type(): a __class__ property cannot lie to it
         return None
     try:
-        code = error.code
+        code = cast(HarnessError, error).code
     except Exception:  # noqa: BLE001 - a getter that raises names no code
         return None
     return code if type(code) is str and code in HARNESS_CODES else None
