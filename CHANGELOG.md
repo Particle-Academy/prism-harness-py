@@ -95,6 +95,24 @@
   except that a call of the step at the end of the thread that has no result
   is left open; every request still answers it.
 
+### Documented: the store lock contract; no out-of-process tool calls
+
+- The README and `SessionStore.with_lock` now state the store lock contract:
+  what runs inside the lock, that it is not reentrant on one key, that the
+  thread-row readers stay synchronous, and what a custom store must guarantee.
+  Tests pin three parts of it on the built-in memory and file stores: the
+  lock is not reentrant on one key, it is released when the callback raises,
+  and the callback's exception is re-raised unchanged.
+- PHP journals the calls core runs in child processes from the parent; that
+  has no Python counterpart: every ungated call runs in this process and
+  thread, one at a time, after its started row. A test proves it at `send()`.
+  A scan of the code in src (comments and strings left out) fails if it ever
+  names `multiprocessing`, `concurrent.futures`, `ProcessPoolExecutor`,
+  `ThreadPoolExecutor`, `to_thread`, `run_in_executor`, `threading.Thread(`,
+  `os.fork` or `asyncio.gather`, or has a line beginning `from concurrent`, or
+  a line beginning `import subprocess` or `from subprocess` outside the file
+  store's two identity-query files.
+
 ### Changed
 
 - A mode, or a send's own tool list, that names a tool no source supplies
