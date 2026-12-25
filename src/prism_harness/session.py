@@ -18,6 +18,7 @@ from typing import Any, Protocol, TypeVar
 from prism_harness.address import ParticipantRef, SessionAddress
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
 from prism_harness.errors import HarnessError
+from prism_harness.runs import RunIndex, RunOwners
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
 from prism_harness.thread import _CONCURRENT, _LEASES, Thread, _put_fenced, _under_lease
@@ -135,6 +136,7 @@ class Session:
         actor: object | None = None,
         address_index: StoreAddressIndex | None = None,
         max_addresses_per_participant: int | None = None,
+        run_owners: RunOwners | None = None,
     ) -> None:
         if isinstance(participant, ParticipantRef) and actor is None:
             raise ValueError("Typed participants require an explicit authorization actor.")
@@ -147,6 +149,7 @@ class Session:
         self._actor = participant if actor is None else actor
         self._address_index = address_index
         self._raw_durable = durable
+        self._raw_ephemeral = ephemeral
         self._ephemeral = (
             IndexedSessionStore(ephemeral, address_index, self._address, "ephemeral")
             if address_index is not None
@@ -158,6 +161,9 @@ class Session:
             else durable
         )
         self._ttl_seconds = ttl_seconds
+        # Who owns the runs this session begins. Default: no
+        # installation id, so nothing is indexed for the reaper.
+        self._run_owners = run_owners if run_owners is not None else RunOwners()
         # Who says which tools this session's offer holds now (G-387 round
         # 18, G-493): the runtime the harness was given, or the one serving
         # the session. A write that parks a step asks it; with none, refused.
@@ -1010,6 +1016,7 @@ class Session:
         tree: dict[str, str] | str = "none",
         depth: int = 0,
         provisional: bool = False,
+        lease_seconds: int = 300,
     ) -> Session:
         """``tree`` and ``depth`` are the run's membership (G-381): the run tree
         it belongs to (``{session, run}``, ``host`` or ``none``) and how deep it
@@ -1030,10 +1037,13 @@ class Session:
         if provisional:
             member[_PROVISIONAL] = run_id
         self._remember_run_tree(run_id, member)
+        # Who owns the run, and until when: read by the run reaper.
+        owner = self._run_owners.owner(lease_seconds)
         run: dict[str, Any] = {
             "id": run_id,
             "status": "running",
             "mode": mode,
+            "owner": owner,
             "provider": provider,
             "model": model,
             "tree": dict(tree) if isinstance(tree, dict) else tree,
@@ -1050,7 +1060,11 @@ class Session:
             )
             return {**state, "run": {**marks, **run}}
 
-        return self._update_state(begun)
+        self._update_state(begun)
+        # A candidate for the reaper, only on an installation that reaps.
+        if self._run_owners.enabled():
+            RunIndex.add(self._raw_durable, self.key(), run_id, self.agent)
+        return self
 
     def resumed_run_tree(self, prompt: str) -> dict[str, str] | None:
         """The durable run tree the run parked on this session's approvals
@@ -1436,13 +1450,26 @@ class Session:
         return self
 
     def _finish_run(self, run_id: str, status: str, extra: dict[str, Any]) -> Session:
+        # On an installation that reaps, the read and the write of
+        # the run's end happen under the session's cancel lock, the lock the
+        # reaper ends a run under: a reaper can never write between them, so
+        # a run is ended exactly once, by the worker or by the reaper.
+        if not self._run_owners.enabled():
+            return self._end_run(run_id, status, extra)
+        return self._raw_ephemeral.with_lock(
+            f"{self.key()}:cancel-lock", lambda: self._end_run(run_id, status, extra), 10, 10
+        )
+
+    def _end_run(self, run_id: str, status: str, extra: dict[str, Any]) -> Session:
         """The run's outcome, applied to the run AS STORED at the write, under
         the state lock (and the run lease's fence, when this context holds
         one): a field another worker wrote on the run since this worker read
         it is kept, never overwritten from a cached copy."""
         finished_at = datetime.now(timezone.utc).isoformat()
+        ended = False
 
         def finished(state: dict[str, Any]) -> dict[str, Any]:
+            nonlocal ended
             current = self._run_of(state)
             raw = state.get("run")
             if (
@@ -1454,6 +1481,7 @@ class Session:
                 # An unconfirmed runner start that replaced no readable run
                 # (G-387 round 10): its outcome is written WITH its mark, so
                 # it stays absent and never becomes the session's current run.
+                ended = True
                 return {
                     **state,
                     "run": {**raw, "status": status, "finished_at": finished_at, **extra},
@@ -1465,6 +1493,12 @@ class Session:
             if current is not None and current.get("id") != run_id:
                 return state
 
+            # A run the reaper ended is never overwritten: a worker
+            # that wakes after it was reaped no longer owns its run.
+            if current is not None and isinstance(current.get("reaped"), dict):
+                raise HarnessError.session_lock_lost()
+
+            ended = True
             return {
                 **state,
                 "run": {
@@ -1476,7 +1510,10 @@ class Session:
                 },
             }
 
-        return self._update_state(finished)
+        self._update_state(finished)
+        if ended and self._run_owners.enabled():
+            RunIndex.remove(self._raw_durable, self.key(), run_id)
+        return self
 
 
 #: The runner start whose own run is in progress in this context, with the
