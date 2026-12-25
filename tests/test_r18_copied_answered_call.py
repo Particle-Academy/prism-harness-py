@@ -21,7 +21,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from test_g418_duplicate_item_ids import PROVIDERS, duplicate_ids
+from test_duplicate_item_ids import PROVIDERS, duplicate_ids
 from test_runtime import GUARDED, CountingTool, a_session
 
 from prism_harness import (
