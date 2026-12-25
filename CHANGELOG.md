@@ -97,6 +97,22 @@
 
 ### Changed
 
+- A refused call's provider items are stored sealed at every depth: an
+  object anywhere in a row's `additional_content` (inside an item, inside a
+  wrapper item, or under any other key) that names the call keeps only its
+  identity keys (`type`, `id`, `call_id`, `name`, `status`, `tool_use_id`),
+  each only when its value is text, and, on an item whose type is exactly `tool_use`, `server_tool_use` or
+  `mcp_tool_use`, its `input`, or on one exactly `function_call`, its
+  `arguments`, stored as the marker text `"]"`; every other key is dropped,
+  and every call such an object names is refused with it. A
+  `server_tool_use` or `mcp_tool_use` item naming a refused call, and an
+  item whose `type` or `name` is not text, is not stored at all, and neither
+  is any result block (`tool_use_id`) answering it. An `additional_content`
+  that is not an object is stored as an empty object beside a refused call.
+  Beside a refused
+  call, content nested deeper than 512 levels is stored in that sealed form
+  as a whole. Rows whose calls all run are stored exactly as before.
+
 - A mode, or a send's own tool list, that names a tool no source supplies
   now offers the tools that are supplied, as the reference does. It raised
   `HarnessError` coded `tool_not_available` before. Inside an agent

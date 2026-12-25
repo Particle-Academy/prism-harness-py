@@ -568,11 +568,34 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
         )
         for item, bad in naming
     ]
+    # And every object of the content, under any key and at any depth below
+    # :data:`_SEAL_DEPTH`, by every text it names a call by (:func:`_links`):
+    # an object naming a refused call is stored sealed whole
+    # (:func:`_sealed_at_depth`), so every call it names is refused with it;
+    # one whose walk reaches the depth bound is sealed whenever any call is
+    # refused, so then it refuses every call it names. Sealing a sealed row
+    # still changes nothing.
+    deep_names: list[tuple[set[int], bool]] = []
+    for found, at in _objects(content):
+        texts, deep = _links(found, at)
+        named = {
+            k
+            for text in texts
+            if text != ""
+            for k, call in enumerate(calls)
+            if text in (call.get("id"), call.get("result_id"))
+        }
+        if named:
+            deep_names.append((named, deep))
     grown = True
     while grown:
         grown = False
         for named, bad in names:
             if (bad or named & refused) and not named <= refused:
+                refused |= named
+                grown = True
+        for named, deep in deep_names:
+            if ((deep and refused) or named & refused) and not named <= refused:
                 refused |= named
                 grown = True
 
@@ -635,9 +658,231 @@ def as_ran(row: dict[str, Any]) -> dict[str, Any]:
             item[path[0]] = {**item[path[0]], path[1]: form}
         items[at] = item
     sealed = {**row, "tool_calls": stored}
-    if sealed_lists:
-        sealed["additional_content"] = {**content, **sealed_lists}
+    merged = {**content, **sealed_lists} if sealed_lists else content
+    whole = merged
+    if marked:
+        dropped: set[str] = set()
+        values = {key: _sealed_at_depth(entry, marked, 1, dropped) for key, entry in merged.items()}
+        if dropped:
+            values = {key: _without_results(entry, dropped, 1) for key, entry in values.items()}
+        values = {key: entry for key, entry in values.items() if entry is not _DROPPED}
+        if values.keys() != merged.keys() or any(values[key] is not merged[key] for key in merged):
+            whole = values
+    if sealed_lists or whole is not merged:
+        sealed["additional_content"] = whole
+    # Content that is not an object cannot be sealed item by item: beside a
+    # refused call it is not stored (an empty object in its place).
+    if "additional_content" in row and not isinstance(extra, dict) and None in ran:
+        sealed["additional_content"] = {}
     return sealed
+
+
+#: Every key that carries a call's arguments when an item naming a refused
+#: call is sealed at every depth (:func:`_sealed_at_depth`).
+_SEALED_KEYS = frozenset(("arguments", "input", "partial_json", "args", "parameters"))
+
+#: The keys an item's own identity is kept under.
+_OWN_ID_KEYS = ("id", "toolUseId")
+
+
+def _sealed_at_depth(value: Any, marked: Collection[str], depth: int, dropped: set[str]) -> Any:
+    """``value`` with every object in it, at any depth, that names a refused
+    call (one of ``marked``) stored in its sealed form (:func:`_sealed_form`):
+    an object names a call when any text in it outside its argument keys,
+    nested objects included but not a nested item of its own, is one of the
+    call's identities. An object naming none is walked for one that does (a
+    call item inside a wrapper) and otherwise kept. An object whose walk
+    reaches :data:`_SEAL_DEPTH` is stored in its sealed form too, and a list
+    or object AT that depth is the marker: nothing past the bound is kept
+    (fail closed).
+
+    An object to be sealed that is not stored at all (:func:`_not_stored`)
+    is :data:`_DROPPED`: left out of its list or object, its own id added to
+    ``dropped`` so that its result goes too (:func:`_without_results`). A
+    value with nothing to seal is returned as the same object."""
+    if isinstance(value, list):
+        if depth >= _SEAL_DEPTH:
+            return UNUSABLE_ARGUMENTS_RECORD
+        out = [_sealed_at_depth(entry, marked, depth + 1, dropped) for entry in value]
+        if all(a is b for a, b in zip(out, value, strict=True)):
+            return value
+        return [entry for entry in out if entry is not _DROPPED]
+    if not isinstance(value, dict):
+        return value
+    if depth >= _SEAL_DEPTH:
+        return UNUSABLE_ARGUMENTS_RECORD
+    texts, deep = _links(value, depth)
+    if deep or any(text in marked for text in texts):
+        if _not_stored(value):
+            own = value.get("id")
+            if type(own) is str and own != "":
+                dropped.add(own)
+            return _DROPPED
+        form = _sealed_form(value)
+        return value if form == value and list(form) == list(value) else form
+    inner = {
+        key: _sealed_at_depth(entry, marked, depth + 1, dropped) for key, entry in value.items()
+    }
+    if all(inner[key] is value[key] for key in value):
+        return value
+    return {key: entry for key, entry in inner.items() if entry is not _DROPPED}
+
+
+#: What an item of a refused call that is not stored at all is replaced by
+#: while sealing, before it is left out.
+_DROPPED: Any = object()
+
+#: Item types that are not stored at all for a refused call: a provider's own
+#: server or MCP tool use cannot carry the marker, so it goes whole, with its
+#: result.
+_NOT_STORED_TYPES = frozenset(("server_tool_use", "mcp_tool_use"))
+
+
+def _not_stored(value: Mapping[str, Any]) -> bool:
+    """Whether an item of a refused call goes whole rather than sealed: a
+    server or MCP tool use, or an item whose ``type`` or ``name`` is there
+    but is not text (nothing could pair it to its call once sealed)."""
+    kind = value.get("type")
+    if type(kind) is str and kind in _NOT_STORED_TYPES:
+        return True
+    return any(key in value and type(value[key]) is not str for key in ("type", "name"))
+
+
+def _without_results(value: Any, dropped: Collection[str], depth: int) -> Any:
+    """``value`` without any object, at any depth below :data:`_SEAL_DEPTH`,
+    whose ``tool_use_id`` is the id of an item left out (``dropped``): a
+    result is never stored without its use."""
+    if depth >= _SEAL_DEPTH:
+        return value
+    if isinstance(value, list):
+        out = [
+            _without_results(entry, dropped, depth + 1)
+            for entry in value
+            if not _answers(entry, dropped)
+        ]
+        same = len(out) == len(value) and all(a is b for a, b in zip(out, value, strict=True))
+        return value if same else out
+    if isinstance(value, dict):
+        if _answers(value, dropped):
+            return _DROPPED
+        inner = {
+            key: _without_results(entry, dropped, depth + 1)
+            for key, entry in value.items()
+            if not _answers(entry, dropped)
+        }
+        same = inner.keys() == value.keys() and all(inner[k] is value[k] for k in value)
+        return value if same else inner
+    return value
+
+
+def _answers(value: Any, dropped: Collection[str]) -> bool:
+    """Whether ``value`` is a result of an item left out."""
+    if not isinstance(value, dict):
+        return False
+    paired = value.get("tool_use_id")
+    return type(paired) is str and paired in dropped
+
+
+#: The deepest nesting walked when sealing, the same bound as the PHP
+#: reference's JSON encoder: content nested deeper, beside a refused call, is
+#: sealed whole rather than walked.
+_SEAL_DEPTH = 512
+
+
+def _sealed_form(value: dict[str, Any]) -> dict[str, Any]:
+    """An item of a refused call as it is stored: its identity keys
+    (:data:`_IDENTITY_KEYS`) whose value is exact text, the one argument key its type carries
+    the call in (:data:`_ARGUMENT_KEY_OF`, by its EXACT type) as the marker
+    TEXT, never an object, and nothing else, at any depth. An item of any
+    other type keeps its identity keys alone."""
+    kind = value.get("type")
+    marked = _ARGUMENT_KEY_OF.get(kind) if type(kind) is str else None
+    out: dict[str, Any] = {}
+    for key, entry in value.items():
+        # An identity key is kept only as exact text, copied as plain text;
+        # any other value (an object, a list, a number) is not kept.
+        if key in _IDENTITY_KEYS:
+            if type(entry) is str:
+                out[key] = str.__str__(entry)
+        elif key == marked:
+            out[key] = UNUSABLE_ARGUMENTS_RECORD
+    return out
+
+
+#: The keys an item of a refused call keeps as given.
+_IDENTITY_KEYS = frozenset(("type", "id", "call_id", "name", "status", "tool_use_id"))
+
+#: The key each provider item type carries a call's arguments in, kept as the
+#: marker text on an item of a refused call whose type is exactly this.
+_ARGUMENT_KEY_OF = {
+    "tool_use": "input",
+    "server_tool_use": "input",
+    "mcp_tool_use": "input",
+    "function_call": "arguments",
+}
+
+
+def _is_own_item(value: Mapping[str, Any]) -> bool:
+    """Whether an object is an item of its own: an identity and an argument
+    key (at its top level or under ``function``)."""
+    function = value.get("function")
+    return any(key in value for key in _OWN_ID_KEYS) and (
+        any(key in value for key in _SEALED_KEYS)
+        or (isinstance(function, dict) and any(key in function for key in _SEALED_KEYS))
+    )
+
+
+def _links(item: Mapping[str, Any], depth: int) -> tuple[list[str], bool]:
+    """Every text an item at ``depth`` could name a call by: any text in it
+    outside its argument keys (and ``function.arguments``), at any depth, but
+    not inside a nested item of its own; and whether the walk reached
+    :data:`_SEAL_DEPTH`, so that what lies past it is unknown."""
+    out: list[str] = []
+    deep = [False]
+
+    def walk(value: Any, at: int) -> None:
+        if isinstance(value, str):
+            out.append(value)
+            return
+        if not isinstance(value, (list, dict)):
+            return
+        if at >= _SEAL_DEPTH:
+            deep[0] = True
+            return
+        if isinstance(value, list):
+            for entry in value:
+                walk(entry, at + 1)
+        elif not _is_own_item(value):
+            for entry in value.values():
+                walk(entry, at + 1)
+
+    for key, value in item.items():
+        if key in _SEALED_KEYS:
+            continue
+        if key == "function" and isinstance(value, dict):
+            for inner, entry in value.items():
+                if inner != "arguments":
+                    walk(entry, depth + 2)
+            continue
+        walk(value, depth + 1)
+    return out, deep[0]
+
+
+def _objects(content: Mapping[str, Any]) -> list[tuple[dict[str, Any], int]]:
+    """Every object of the content's values, with its depth (each value at
+    depth 1), nested items included, below :data:`_SEAL_DEPTH`."""
+    out: list[tuple[dict[str, Any], int]] = []
+    stack: list[tuple[Any, int]] = [(value, 1) for value in content.values()]
+    while stack:
+        current, at = stack.pop()
+        if at >= _SEAL_DEPTH:
+            continue
+        if isinstance(current, dict):
+            out.append((current, at))
+            stack.extend((entry, at + 1) for entry in current.values())
+        elif isinstance(current, list):
+            stack.extend((entry, at + 1) for entry in current)
+    return out
 
 
 #: The provider-native lists of a row's additional content.

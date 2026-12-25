@@ -403,9 +403,23 @@ sealed whatever its `type` says. Every field of it that can carry arguments
 (`arguments`, `input`, `partial_json`, `function.arguments`) becomes the
 marker.
 
-`additional_content` beyond `output_items`, `content_blocks` and `tool_calls`
-is persisted exactly as supplied. Do not put raw provider responses there;
-they can carry the unvalidated text of refused tool calls. Your model client
+An object at any depth of `additional_content` (inside an item, inside a
+wrapper item, or under any other key) that names a malformed call, by any
+text in it outside its argument fields, keeps only its identity keys
+(`type`, `id`, `call_id`, `name`, `status`, `tool_use_id`), each only when
+its value is text, and, on a type
+exactly `tool_use`, `server_tool_use` or `mcp_tool_use`, its `input`, or on
+a type exactly `function_call`, its `arguments`, as the marker text; every
+other key of it is dropped, and every call it names is refused with it.
+Beside a malformed call, an object nested deeper than 512 levels is stored
+in that form as a whole. A `server_tool_use` or `mcp_tool_use` item naming a malformed
+call, or an item whose `type` or `name` is not text, is not stored at all,
+and neither is a result block whose `tool_use_id` answers it. An
+`additional_content` that is not an object is stored as an empty object
+beside a malformed call. Everything else in
+`additional_content` beyond `output_items`, `content_blocks` and
+`tool_calls` is persisted exactly as supplied, free text included. Do not put raw provider responses there;
+text outside an argument field is kept as it came. Your model client
 builds the runtime's rows, so this applies to what it returns in
 `LlmResponse.additional_content`, as well as to what a host records.
 

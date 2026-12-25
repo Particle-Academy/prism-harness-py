@@ -296,7 +296,8 @@ def test_each_call_item_is_sealed_to_what_ran(shape: str) -> None:
             assert items[1]["arguments"] == '{"city":"SECRET-OK-TEXT"}'
             assert items[2]["arguments"] == "{}"
         else:
-            assert items[0]["function"]["arguments"] == UNUSABLE_ARGUMENTS_RECORD
+            # The refused call's item keeps no ``function`` at all.
+            assert "function" not in items[0]
             assert items[1]["function"]["arguments"] == '{"city":"SECRET-OK-TEXT"}'
             assert items[2]["function"]["arguments"] == "{}"
 
@@ -394,10 +395,15 @@ def test_the_next_request_keeps_each_field_in_the_form_the_provider_carries_it(
         if shape == "anthropic":
             assert all(isinstance(item["input"], dict) for item in items[1:])
             continue
-        fields = [
-            item["arguments"] if shape == "responses" else item["function"]["arguments"]
-            for item in items
-        ]
+        if shape == "responses":
+            fields = [item["arguments"] for item in items]
+        else:
+            # The refused call's item keeps no ``function``: only those that ran.
+            assert "function" not in items[0]
+            fields = [
+                UNUSABLE_ARGUMENTS_RECORD,
+                *(item["function"]["arguments"] for item in items[1:]),
+            ]
         assert all(isinstance(field, str) for field in fields)
         assert [json.loads(field) for field in fields[1:]] == [{"city": "SECRET-OK-TEXT"}, {}]
 
