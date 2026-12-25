@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, ParamSpec, TypeVar
 
+from prism_harness.blank_turns import PLACEHOLDER, ROW_BLANK, ROW_ORIGIN, ROW_REASON
 from prism_harness.tool_arguments import arguments_as_json, usable_arguments
 from prism_harness.tool_policy import args_digest
 
@@ -230,7 +231,13 @@ def placed_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
       and not replayed; an assistant row that is not a step replays with no
       requests;
     - each decision is replayed as the one that STANDS (G-401): a denial when
-      any decision recorded for its approval is one."""
+      any decision recorded for its approval is one;
+    - a BLANK turn (an assistant row carrying ``harness_blank``,
+      which the reader leaves only on a row the runtime wrote) is sent as
+      :data:`~prism_harness.blank_turns.PLACEHOLDER` and nothing else, its
+      thinking and empty document included; and no row mark is sent.
+      Applied to what was stored, so the request after a blank step and
+      every later replay of it send the same bytes."""
     return _placed(rows, open_tail=False)
 
 
@@ -289,6 +296,8 @@ def _placed(rows: Sequence[Mapping[str, Any]], open_tail: bool) -> list[dict[str
     before: set[str] = set()
     for row in _replayed_rows(rows, open_tail):
         original = row
+        if row.get("type") == "assistant" and row.get(ROW_BLANK) is True:
+            row = assistant_row(PLACEHOLDER, [])
         if row.get("type") == "assistant" and isinstance(row.get("tool_approval_requests"), list):
             if not is_tool_step(row):
                 row = {**row, "tool_approval_requests": []}
@@ -2816,8 +2825,12 @@ def _normalise(row: Mapping[str, Any], view: list[dict[str, Any]]) -> dict[str, 
     if kind == "tool_approval_response":
         return tool_result_row([], [_decision(row)])
 
-    # Any other row as stored, less the harness's read-only flag: never sent.
-    return {key: value for key, value in row.items() if key != HARNESS}
+    # Any other row as stored, less the harness's read-only flag and the
+    # blank end_turn row marks: never sent.
+    return {key: value for key, value in row.items() if key not in _NEVER_SENT}
+
+
+_NEVER_SENT = frozenset((HARNESS, ROW_BLANK, ROW_ORIGIN, ROW_REASON))
 
 
 def _fold(

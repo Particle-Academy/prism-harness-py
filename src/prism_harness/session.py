@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol, TypeVar
 
+from prism_harness import blank_turns
 from prism_harness.address import ParticipantRef, SessionAddress
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
 from prism_harness.errors import HarnessError
@@ -276,6 +277,27 @@ class Session:
 
     def using_provider(self, provider: str) -> Session:
         return self._write("provider", provider)
+
+    def blank_continuations(self) -> int | None:
+        """The blank end_turn continuations this session's runs asked for, if
+        they asked. None: the mode's own limit. A stored value that
+        is not a whole number from 0 to 3 reads as not asked."""
+        limit = self.state().get("blank_continuations")
+        return limit if blank_turns.valid_limit(limit) else None
+
+    def using_blank_continuations(self, limit: int) -> Session:
+        """Ask for fewer blank end_turn continuations than the mode allows
+        (a cap). A LOWER bound only: a run that asks for more than its mode
+        allows is refused when it starts, never given the larger number.
+
+        :raises ValueError: outside 0..3, or not a whole number (a bool, a
+            float and a numeric string included).
+        """
+        if not blank_turns.valid_limit(limit):
+            raise ValueError(
+                f"blank_continuations must be a whole number from 0 to {blank_turns.MAX}."
+            )
+        return self._write("blank_continuations", limit)
 
     def state(self) -> dict[str, Any]:
         if self._cached_state is None:
