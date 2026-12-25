@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import secrets
 import socket
 import time
@@ -13,16 +14,44 @@ from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Any, Protocol, TypeVar
 
 from prism_harness.address import ParticipantRef, SessionAddress
-from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
+from prism_harness.address_index import (
+    IndexedSessionStore,
+    IndexLockScopeUnsupported,
+    StoreAddressIndex,
+    store_lock_rank,
+)
 from prism_harness.errors import HarnessError
+from prism_harness.events import HarnessEvents, RunCancelled, RunCancelRequested
+from prism_harness.pending_tools import RECORD_SUFFIX
+from prism_harness.pending_tools import view as pending_view
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
-from prism_harness.thread import _CONCURRENT, _LEASES, Thread, _put_fenced, _under_lease
+from prism_harness.thread import (
+    _CONCURRENT,
+    _LEASES,
+    _WRITE_LEASE,
+    Thread,
+    _put_fenced,
+    _under_lease,
+)
+from prism_harness.thread_rows import (
+    decided_unresolved_ids,
+    ended_approval_ids,
+    first_decisions,
+    in_progress_calls,
+    is_tool_step,
+    last_tool_step,
+    pending_approval_ids,
+    requested_step,
+    started_calls,
+    superseded_approval_ids,
+)
 
-__all__ = ["Participant", "Session"]
+__all__ = ["CancelOutcome", "Participant", "Session"]
 
 
 def _lease_record(lease: _TurnLease) -> dict[str, Any]:
@@ -50,6 +79,23 @@ def _live_lease(record: object) -> bool:
 
 #: How many runs' trees a session keeps in its durable half (G-381).
 _RUN_TREE_HISTORY = 20
+
+#: How many run ids a session remembers, so cancel() can tell one of
+#: its own earlier runs (``not-running``) from an id it never issued
+#: (``refused``); and how many cancel flags it keeps. The PHP reference's bound.
+RUN_HISTORY = 20
+
+#: The run id this port issues: a lowercase RFC 4122 v4 UUID, matched in full
+#:. Nothing is trimmed or folded first, so a padded, upper-cased or
+#: newline-terminated copy of a real id is refused like a made-up one.
+_RUN_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+_SCOPE_RANKS = {"process": 0, "host": 1, "distributed": 2}
+
+#: Beside a run slot that :meth:`Session.cancel` settled itself (a run parked
+#: on a person): that cancel announced its end, so no process running
+#: what is left of it announces it again.
+_SETTLED_BY_CANCEL = "settled_by_cancel"
 
 
 def lease_now() -> int:
@@ -89,6 +135,27 @@ def renew_turn_leases(run_id: str | None = None) -> None:
 R = TypeVar("R")
 
 
+class CancelOutcome(str, Enum):
+    """What :meth:`Session.cancel` did. The values are the wire
+    strings every port returns."""
+
+    #: The cancel flag is set: the run stops at its next step or tool, or, if
+    #: it was parked on a person, it is settled now. A repeat cancel of a run
+    #: still running answers ``ok`` again, and announces nothing.
+    OK = "ok"
+    #: The run is this session's and has ended, or its cancel was already
+    #: settled (a repeat cancel of a parked run). Nothing changed.
+    NOT_RUNNING = "not-running"
+    #: This session has no run at all. Nothing changed.
+    NO_TURN = "no-turn"
+    #: These stores cannot hold a cancel lock every process sharing them sees.
+    #: Nothing changed.
+    UNSUPPORTED = "unsupported"
+    #: Not a run id this session issued: malformed, forged, or another
+    #: session's. Nothing changed.
+    REFUSED = "refused"
+
+
 @dataclass(frozen=True)
 class Participant:
     """Who a session belongs to.
@@ -107,6 +174,15 @@ class OfferSource(Protocol):
     tools ``session``'s offer holds now. ``AgentRuntime`` is one."""
 
     def offers_now(self, session: Session) -> frozenset[str]: ...
+
+
+class HeldTools(Protocol):
+    """What settles the held tools of a run a cancel reached:
+    the runtime serving the session. Internal."""
+
+    def settle_cancelled_tools(self, session: Session, run_id: str) -> None: ...
+
+    def cancel_held_tools(self, session: Session, run_id: str) -> bool: ...
 
 
 class Session:
@@ -293,6 +369,10 @@ class Session:
 
     def thread(self) -> Thread:
         self._assert_writable()
+        return self._read_thread()
+
+    def _read_thread(self) -> Thread:
+        """The thread, for a read the read-only resolution view may make too."""
         store = (
             IndexedSessionStore(
                 self._raw_durable, self._address_index, self.address, "durable", "thread"
@@ -305,7 +385,16 @@ class Session:
             store,
             f"{self.key()}:thread",
             None if source is None else (lambda: source.offers_now(self)),
+            before_clear=self._refuse_while_pending,
         )
+
+    def _refuse_while_pending(self) -> None:
+        """A thread is not cleared while a turn waits on a tool that outlasts
+        it: its held step belongs to this conversation. Settle it
+        first (complete it, let its deadline pass, or cancel the run)."""
+        record = self.pending_tool_record()
+        if record is not None and record.get("held"):
+            raise HarnessError.awaiting_tool()
 
     def _served_by(self, source: OfferSource) -> Session:
         """Internal: the runtime serving this session, asked for its offer by
@@ -910,6 +999,10 @@ class Session:
                 )
 
         self._durable.with_lock(key, change, 10, 5)
+        # Confirmed: a reused run id no longer carries an earlier run's
+        # held-cancel mark. Best effort like the rest of this;
+        # the mark is also bound to the run it was written for.
+        self._forget_held_cancel(run_id)
 
         def confirmed(state: dict[str, Any]) -> dict[str, Any]:
             run = state.get("run")
@@ -980,11 +1073,37 @@ class Session:
         """The session's current run. A run a runner start began is ABSENT
         until its task row is in the thread (G-387 round 9): the run it
         replaced is read instead, so a start that failed before its task row
-        never stands in for the run the child is parked on."""
+        never stands in for the run the child is parked on.
+
+        A run a person cancelled reads ``status`` ``cancelled`` once
+        nothing is running it, even when no process wrote that: a run that
+        ended in a run tree a person cancelled, or one parked on a person."""
+        run = self._current_run()
+        return None if run is None else self._with_cancel(run)
+
+    def _with_cancel(self, run: dict[str, Any]) -> dict[str, Any]:
+        # A cancelled run says why it ended wherever it reads cancelled (R5):
+        # failure ``cancelled``, as for a run a cancel stopped while running.
+        status, run_id = run.get("status"), run.get("id")
+        if status == "cancelled":
+            return run if run.get("failure") == "cancelled" else {**run, "failure": "cancelled"}
+        if not isinstance(run_id, str):
+            return run
+        if status != "running" and self.cancel_requested_for(run_id):
+            return {**run, "status": "cancelled", "failure": "cancelled"}
+        # A run parked on a person stays ``running`` in its slot in this port:
+        # one parked in a tree a person cancelled reads cancelled too.
+        if status == "running" and self.cancel_requested_for(run_id) and self._parked_on(run_id):
+            return {**run, "status": "cancelled", "failure": "cancelled"}
+        return run
+
+    def _current_run(self) -> dict[str, Any] | None:
+        """The current run as stored, without the cancel reading of :meth:`run`."""
         return self._run_of(self.state())
 
     def _run_of(self, state: Mapping[str, Any]) -> dict[str, Any] | None:
-        """:meth:`run`, read from ``state`` (the state as stored at a write)."""
+        """:meth:`_current_run`, read from ``state`` (the state as stored at a
+        write)."""
         run = state.get("run")
         if not isinstance(run, dict) or not isinstance(run.get("id"), str):
             return None
@@ -999,7 +1118,7 @@ class Session:
                 and _PROVISIONAL not in previous
                 else None
             )
-        return run
+        return self._with_held_cancel(run)
 
     def begin_run(
         self,
@@ -1010,6 +1129,8 @@ class Session:
         tree: dict[str, str] | str = "none",
         depth: int = 0,
         provisional: bool = False,
+        parent_run_id: str | None = None,
+        root_run_id: str | None = None,
     ) -> Session:
         """``tree`` and ``depth`` are the run's membership (G-381): the run tree
         it belongs to (``{session, run}``, ``host`` or ``none``) and how deep it
@@ -1021,7 +1142,12 @@ class Session:
         ``provisional`` (a runner start): the run state and the run-tree
         history entry are absent to every reader until the run's task row is
         in the thread (G-387 round 9); :meth:`run` reads the run it replaced
-        meanwhile."""
+        meanwhile.
+
+        ``parent_run_id`` and ``root_run_id`` are the run's tags, kept so a
+        cancel from another process carries them on its events. The
+        run id also joins a bounded history (``run_history``), so cancel()
+        answers ``not-running`` for one of this session's earlier runs."""
         self._assert_writable()
         member: dict[str, Any] = {
             "tree": dict(tree) if isinstance(tree, dict) else tree,
@@ -1029,6 +1155,8 @@ class Session:
         }
         if provisional:
             member[_PROVISIONAL] = run_id
+        else:
+            self._forget_held_cancel(run_id)
         self._remember_run_tree(run_id, member)
         run: dict[str, Any] = {
             "id": run_id,
@@ -1039,16 +1167,32 @@ class Session:
             "tree": dict(tree) if isinstance(tree, dict) else tree,
             "depth": depth,
             "started_at": datetime.now(timezone.utc).isoformat(),
+            "parent_run_id": parent_run_id,
+            "root_run_id": root_run_id if root_run_id is not None else run_id,
         }
 
         def begun(state: dict[str, Any]) -> dict[str, Any]:
-            # The run it replaces as STORED at this write, never a cached copy.
+            # The run it replaces, and the run history, as STORED at this
+            # write, never a cached copy.
             marks = (
                 {_PROVISIONAL: run_id, _PREVIOUS: deepcopy(self._run_of(state))}
                 if provisional
                 else {}
             )
-            return {**state, "run": {**marks, **run}}
+            stored = state.get("run_history")
+            history = (
+                [entry for entry in stored if isinstance(entry, str)]
+                if isinstance(stored, list)
+                else []
+            )
+            history = list(
+                dict.fromkeys([entry for entry in history if entry != run_id] + [run_id])
+            )
+            return {
+                **state,
+                "run_history": history[-RUN_HISTORY:],
+                "run": {**marks, **run},
+            }
 
         return self._update_state(begun)
 
@@ -1158,12 +1302,515 @@ class Session:
         recording them a second time here, ungated, would quietly undo that
         decision for everyone who installed both.
         """
-        return self._finish_run(
+        self.end_run(
             run_id, "completed", {"finish_reason": finish_reason, "tool_calls": list(tool_calls)}
         )
+        return self
 
     def fail_run(self, run_id: str, failure: str) -> Session:
-        return self._finish_run(run_id, "failed", {"failure": failure})
+        self.end_run(run_id, "failed", {"failure": failure})
+        return self
+
+    def end_run(self, run_id: str, status: str, extra: dict[str, Any]) -> tuple[str, bool]:
+        """The run's terminal write, under the cancel lock.
+
+        A cancel that set the run's flag (or marked its run tree) before this
+        point ends the run ``cancelled``, recording what it would otherwise
+        have ended as in ``ended_as``, even when its last step had already
+        finished: a cancel that returned ``ok`` is never followed by a run
+        that reads ``completed``. Returns the status the run ended with, and
+        whether this process announces ``run.cancelled`` for it: never for a
+        run :meth:`cancel` settled itself, which announced it.
+
+        Internal: written by the runtime."""
+
+        return self._under_cancel_lock(lambda: self._write_run_end(run_id, status, extra))
+
+    def _write_run_end(self, run_id: str, status: str, extra: dict[str, Any]) -> tuple[str, bool]:
+        """:meth:`end_run`'s write. The CALLER holds the cancel lock, which is
+        never taken twice: :meth:`end_run` takes it for this alone."""
+        self._cached_state = None
+        stored = self.state().get("run")
+        if (
+            isinstance(stored, dict)
+            and stored.get("id") == run_id
+            and stored.get("status") == "cancelled"
+        ):
+            # Already ended cancelled: by this process's own last write
+            # (announced once, here) or by a cancel that settled it.
+            return "cancelled", stored.get(_SETTLED_BY_CANCEL) is not True
+        final, details = status, extra
+        if status != "cancelled" and self.cancel_requested_for(run_id):
+            final, details = "cancelled", {"failure": "cancelled", "ended_as": status}
+        self._finish_run(run_id, final, details)
+        return final, final == "cancelled"
+
+    def cancel_run(self, run_id: str) -> bool:
+        """End a run as cancelled. Returns whether this process
+        announces ``run.cancelled`` for it. Internal: called by the runtime
+        when a cancel stopped the run."""
+        return self.end_run(run_id, "cancelled", {"failure": "cancelled"})[1]
+
+    def run_status(self, run_id: str) -> str | None:
+        """The status of run ``run_id`` in the run slot AS STORED, read fresh
+        from the store, or None when the slot holds another run or none.
+        Never the cancel reading :meth:`run` applies: whether a waiting run
+        has ended, whether its held tools settle as cancelled and whether a
+        settled step resumes are decided on this. Internal."""
+        stored = self._ephemeral.get(self._ephemeral_key())
+        run = stored.get("run") if isinstance(stored, dict) else None
+        if not isinstance(run, dict) or run.get("id") != run_id:
+            return None
+        status = run.get("status")
+        return status if isinstance(status, str) else None
+
+    def _stored_run_tags(self, run_id: str) -> tuple[str | None, str | None]:
+        """The parent and root run ids stored on run ``run_id``'s slot."""
+        stored = self._ephemeral.get(self._ephemeral_key())
+        run = stored.get("run") if isinstance(stored, dict) else None
+        if not isinstance(run, dict) or run.get("id") != run_id:
+            return None, None
+        return _tag(run, "parent_run_id"), _tag(run, "root_run_id")
+
+    def close_cancelled_awaiting(
+        self, run_id: str, settle: Callable[[], None] | None = None
+    ) -> bool | None:
+        """End a run that waited on tools that outlast its turn and that a
+        cancel reached, its own or its run tree's, in ONE section
+        under the cancel lock, taken once and never again inside it: the
+        STORED status is checked, ``settle`` settles its held calls, and only
+        then is its end written ``cancelled``. So no reader finds the run
+        ended with its calls unsettled, and the status moves from
+        ``awaiting_tool`` to ``cancelled`` at most once.
+
+        True for the caller whose write ended it and took the run's one
+        announcement claim (:meth:`_claim_cancel_announcement`), which
+        announces ``run.cancelled``; False when it had already ended
+        cancelled, or when its own cancel already announced it; None, with
+        nothing done, when it is not a waiting run a cancel reached. While another holder keeps the cancel lock past
+        the wait this raises ``session_locked`` having written nothing. The
+        end is marked settled by the cancel, so no later end of the run
+        announces it again. Internal."""
+
+        def close() -> bool | None:
+            status = self.run_status(run_id)
+            if status == "cancelled":
+                return False
+            if status != "awaiting_tool" or not self.cancel_requested_for(run_id):
+                return None
+            if settle is not None:
+                settle()
+            self._finish_run(
+                run_id,
+                "cancelled",
+                {"failure": "cancelled", "finish_reason": "cancelled", _SETTLED_BY_CANCEL: True},
+            )
+            # Its one run.cancelled is claimed with its end: none when its own
+            # cancel already announced it.
+            return self._claim_cancel_announcement(run_id)
+
+        return self._under_cancel_lock(close)
+
+    def run_was_cancelled(self, run_id: str) -> bool:
+        """Whether this run ended cancelled. Internal."""
+        stored = self.state().get("run")
+        run = self._with_cancel(stored) if isinstance(stored, dict) else None
+        return (
+            isinstance(run, dict) and run.get("id") == run_id and run.get("status") == "cancelled"
+        )
+
+    # -- cancel -----------------------------------------------------
+
+    def cancel(
+        self,
+        run_id: str,
+        events: HarnessEvents | None = None,
+        held_tools: HeldTools | None = None,
+    ) -> CancelOutcome:
+        """Ask this session's run to stop, from any process.
+
+        The flag is DURABLE: written to the session's durable store, so the
+        process running the run sees it at its next check even when the caller
+        is a different process. The run checks it before every model step and
+        immediately before every tool call. A tool call already executing is
+        NOT interrupted: it finishes, its result is recorded, and the next step
+        or tool is refused with ``Not run: the run was cancelled.``. The run
+        then ends ``cancelled`` and never resumes. Cancelling a run stops the
+        whole run tree it began in: its subagents, and the runs that tree
+        resumes in other sessions.
+
+        A run parked on a person (approvals nobody decided, or decided ones no
+        resume has acted on yet) is settled at once: its approvals read
+        ``cancelled`` (:meth:`approval_status`), deciding one is refused, and
+        an empty-prompt resume of it is refused with ``run_cancelled``.
+
+        ``run_id`` must be this session's run: its current run, or one of its
+        last 20. Anything else is ``refused``, whatever session it belongs to,
+        and nothing in a thread row or a tool result can make it this
+        session's. ``events`` receives ``run.cancel_requested`` (and, for a
+        parked run, ``run.cancelled``) once the flag is written;
+        :meth:`AgentRuntime.cancel <prism_harness.AgentRuntime.cancel>` passes
+        the runtime's own.
+
+        WHO MAY CANCEL IS THE APPLICATION'S DECISION, as with approvals: the
+        session is scoped to a participant, but "this user may stop THIS run"
+        is a question only the host can answer. Authorize before calling.
+
+        A run WAITING ON TOOLS THAT OUTLAST ITS TURN (``awaiting_tool``,
+        tools that outlast their turn) is settled here too: its flag is written, its pending
+        calls settle "Tool call was interrupted, it may have run" under the
+        session lock, its held step is recorded and it ends ``cancelled``,
+        never resuming; ``run.cancel_requested`` (``awaiting_tool``) first,
+        ``run.cancelled`` last, announced by this cancel once it has tried
+        to settle the calls, even when that settle is left for later (the
+        settle that ends the run then announces nothing more). While another request
+        holds the session lock, or when no runtime serves the session
+        (``held_tools``, the runtime :meth:`AgentRuntime.cancel` passes), the
+        flag stands and whoever reaches the run next (a completion, an expiry,
+        a new request) settles it as cancelled first. A run that had already
+        ENDED (failed or completed) while its step was held has only its held
+        tools cancelled, decided under the session lock (``ok``, the run
+        keeping its status; ``session_locked`` while another request holds
+        it, with nothing written).
+        """
+        self._assert_writable()
+        if not self._cancel_supported():
+            return CancelOutcome.UNSUPPORTED
+        if type(run_id) is not str or _RUN_ID.fullmatch(run_id) is None:
+            return CancelOutcome.REFUSED
+        if held_tools is None:
+            source = self._offer_source
+            if callable(getattr(source, "settle_cancelled_tools", None)) and callable(
+                getattr(source, "cancel_held_tools", None)
+            ):
+                held_tools = source  # type: ignore[assignment]
+
+        # Whether the run holds a step on tools that outlast its turn, read
+        # without a lock: decided again under the session lock.
+        record = self.pending_tool_record()
+        holding = record is not None and record.get("run_id") == run_id and bool(record.get("held"))
+        announced: list[RunCancelRequested | RunCancelled] = []
+        # A waiting run's run.cancelled: announced after its calls settle,
+        # whatever that settle does.
+        last: list[RunCancelled] = []
+        settle = [False]
+        ended_holding = [False]
+
+        def decide() -> CancelOutcome:
+            # Read fresh: the run is written by whichever process executes it.
+            self._cached_state = None
+            state = self.state()
+            run = self._current_run()
+            if run is None:
+                return CancelOutcome.NO_TURN
+            if run.get("id") != run_id:
+                history = state.get("run_history")
+                return (
+                    CancelOutcome.NOT_RUNNING
+                    if isinstance(history, list) and run_id in history
+                    else CancelOutcome.REFUSED
+                )
+            requested = self.cancel_requested_for(run_id)
+            status = run.get("status")
+            parked = self._parked_on(run_id)
+            parent, root = _tag(run, "parent_run_id"), _tag(run, "root_run_id")
+            if status == "running" and not parked:
+                # Twice is harmless: the flag is already set, and the run
+                # stops once. Only the first cancel announces it.
+                if not requested:
+                    self._record_cancel(run_id)
+                    self._cancel_tree_of(run_id)
+                    announced.append(
+                        RunCancelRequested(
+                            run_id=run_id,
+                            session_key=self.key(),
+                            parent_run_id=parent,
+                            root_run_id=root,
+                            harness_agent=self.agent,
+                            state="running",
+                            at=_now(),
+                        )
+                    )
+                return CancelOutcome.OK
+            if status == "awaiting_tool":
+                # Waiting on tools that outlast its turn: no
+                # process runs it, so it is settled after this lock. A repeat
+                # cancel announces nothing, but finishes a settle an earlier
+                # one could not make.
+                settle[0] = True
+                if requested:
+                    return CancelOutcome.NOT_RUNNING
+                self._record_cancel(run_id)
+                self._cancel_tree_of(run_id)
+                at = _now()
+                announced.append(
+                    RunCancelRequested(
+                        run_id=run_id,
+                        session_key=self.key(),
+                        parent_run_id=parent,
+                        root_run_id=root,
+                        harness_agent=self.agent,
+                        state="awaiting_tool",
+                        at=at,
+                    )
+                )
+                # Its one run.cancelled is announced by this cancel, as in
+                # every port: the claim stops the settle that ends it from
+                # announcing a second, and it is announced even when that
+                # settle has to wait for a busy session. Claimed only when
+                # this cancel has someone to tell; otherwise the settle that
+                # ends the run claims and announces it.
+                if events is not None and self._claim_cancel_announcement(run_id):
+                    last.append(
+                        RunCancelled(
+                            run_id=run_id,
+                            session_key=self.key(),
+                            parent_run_id=parent,
+                            root_run_id=root,
+                            harness_agent=self.agent,
+                            at=at,
+                        )
+                    )
+                return CancelOutcome.OK
+            if not requested and status in ("failed", "completed") and holding:
+                # It ENDED while its step was held: only its held tools are
+                # cancelled, decided again under the SESSION lock, where no
+                # completion or new turn can interleave. Nothing is written
+                # here.
+                ended_holding[0] = True
+                return CancelOutcome.NOT_RUNNING
+            if requested or status == "cancelled" or not parked:
+                return CancelOutcome.NOT_RUNNING
+            # Parked on a person: no process is running it, so it is settled
+            # here. Its approvals now read cancelled and cannot be decided,
+            # an approved call no resume acted on included.
+            self._record_cancel(run_id)
+            self._cancel_tree_of(run_id)
+            at = _now()
+            # A parked run stays ``running`` in its slot in this port, so the
+            # cancel writes its end, marked as announced here. Only into its
+            # own slot: a runner start's provisional run beside it is left
+            # alone (run() reads the parked run cancelled from its flag).
+            stored = state.get("run")
+            if isinstance(stored, dict) and stored.get("id") == run_id:
+                self._finish_run(
+                    run_id, "cancelled", {"failure": "cancelled", _SETTLED_BY_CANCEL: True}
+                )
+            announced.append(
+                RunCancelRequested(
+                    run_id=run_id,
+                    session_key=self.key(),
+                    parent_run_id=parent,
+                    root_run_id=root,
+                    harness_agent=self.agent,
+                    state="parked",
+                    at=at,
+                )
+            )
+            announced.append(
+                RunCancelled(
+                    run_id=run_id,
+                    session_key=self.key(),
+                    parent_run_id=parent,
+                    root_run_id=root,
+                    harness_agent=self.agent,
+                    at=at,
+                )
+            )
+            return CancelOutcome.OK
+
+        outcome = self._under_cancel_lock(decide)
+        if ended_holding[0]:
+            if held_tools is None:
+                return outcome
+            return (
+                CancelOutcome.OK
+                if held_tools.cancel_held_tools(self, run_id)
+                else CancelOutcome.NOT_RUNNING
+            )
+        if events is not None:
+            for event in announced:
+                events.emit(event)
+        try:
+            if settle[0] and held_tools is not None:
+                try:
+                    held_tools.settle_cancelled_tools(self, run_id)
+                except HarnessError as error:
+                    # A busy session: the flag is durable, and the next
+                    # completion, expiry or request settles the run first.
+                    if error.code != "session_locked":
+                        raise
+        finally:
+            # The request first, the cancellation last: whatever the settle
+            # between them did.
+            if events is not None:
+                for ended in last:
+                    events.emit(ended)
+        return outcome
+
+    def approval_status(self, approval_id: str) -> str:
+        """Where an approval stands: ``pending``, ``approved``,
+        ``denied``, ``cancelled`` (its run was cancelled before anyone decided,
+        or it was approved and never started before a person cancelled its
+        run), ``superseded`` (never decided and a later turn ended it, or
+        decided and a runner start or a later step ended its call),
+        ``interrupted`` (approved, started, and never given a result: it may
+        have run, and never runs again) or ``unknown`` (this thread never
+        issued it). An approval of a cancelled run never reads ``pending``."""
+        rows, entries = self._read_thread().snapshot()
+        asker = _asker(rows, approval_id)
+        run_id = entries[asker].run_id if asker is not None else None
+        if asker is None or not run_id:
+            return "unknown"
+        decision = _decision_for(rows, asker, approval_id)
+        if decision is not None:
+            if approval_id in ended_approval_ids(rows) | superseded_approval_ids(rows):
+                return "superseded"
+            if decision and is_tool_step(rows[asker]):
+                running = in_progress_calls(rows, asker)
+                if any(
+                    index in running and started == approval_id
+                    for index, started in started_calls(rows, asker).items()
+                ):
+                    return "interrupted"
+            # Approved, never started, in a run a person then cancelled: it
+            # never ran and now never will, so it is not ``approved``.
+            if (
+                decision
+                and self.cancel_requested_for(run_id)
+                and approval_id in _approved_awaiting(rows)
+            ):
+                return "cancelled"
+            return "approved" if decision else "denied"
+        if self.cancel_requested_for(run_id):
+            return "cancelled"
+        return "pending" if approval_id in pending_approval_ids(rows) else "superseded"
+
+    def approval_run_cancelled(self, approval_id: str) -> bool:
+        """Whether the run that asked for this approval was cancelled, or
+        began in a run tree a person cancelled: a decision on it is
+        refused. Internal."""
+        rows, entries = self._read_thread().snapshot()
+        asker = _asker(rows, approval_id)
+        if asker is None:
+            return False
+        run_id = entries[asker].run_id
+        return bool(run_id) and self.cancel_requested_for(str(run_id))
+
+    def cancel_requested_for(self, run_id: str) -> bool:
+        """Whether a person cancelled this run, read from the durable
+        store every time: its own flag, or the run tree it began in, whichever
+        session the cancel was made on. Internal: read by the runtime's cancel
+        checks."""
+        record = self._durable.get(self._cancel_key()) or {}
+        runs = record.get("runs")
+        if isinstance(runs, dict) and run_id in runs:
+            return True
+        tree = self._run_tree(run_id)
+        return tree is not None and _tree_cancelled(self._durable, tree)
+
+    def tree_cancelled(self, tree: Mapping[str, str]) -> bool:
+        """Whether a person cancelled a run of this run tree, read
+        from this session's durable store, where every tree's mark lives.
+        Internal."""
+        return _tree_cancelled(self._durable, tree)
+
+    def resumes_cancelled_run(self, prompt: str) -> bool:
+        """Whether an empty-prompt turn would continue a cancelled run
+        : one parked on approvals of a cancelled run, or a current run
+                a person cancelled, while it ran or by cancelling its run tree later.
+                Such a turn is refused before anything begins: a cancelled run never
+                resumes, and a new message is a new turn. Internal."""
+        if prompt != "":
+            return False
+        rows, entries = self._read_thread().snapshot()
+        at = requested_step(rows)
+        run_id = entries[at].run_id if at is not None else None
+        if run_id and self.cancel_requested_for(str(run_id)):
+            return True
+        # ONE rule for every cancelled run (R1'): an empty prompt continues
+        # the current run, and a run a person cancelled is never continued.
+        current = self._current_run()
+        current_id = current.get("id") if current is not None else None
+        return isinstance(current_id, str) and self.cancel_requested_for(current_id)
+
+    def _parked_on(self, run_id: str) -> bool:
+        """Whether the thread's paused step was asked by this run and is still
+        waiting on a person: an approval nobody decided, or a decided one no
+        resume has acted on (its call has no outcome). Both are a run waiting
+        on a person: a cancel settles it, or the next empty-prompt turn would
+        run an approved call of a run the person stopped."""
+        rows, entries = self._read_thread().snapshot()
+        at = requested_step(rows)
+        if at is None or entries[at].run_id != run_id:
+            return False
+        return bool(pending_approval_ids(rows) or decided_unresolved_ids(rows))
+
+    def _cancel_tree_of(self, run_id: str) -> None:
+        """Mark the run tree a cancelled run began in, so the other
+        runs of it, parked in other sessions or running in other processes,
+        stop too. A run in the host's tree, or in none, marks nothing."""
+        tree = self._run_tree(run_id)
+        if tree is not None:
+            _cancel_tree(self._durable, tree, _now())
+
+    def _cancel_key(self) -> str:
+        return f"{self.key()}:cancel"
+
+    def _claim_cancel_announcement(self, run_id: str) -> bool:
+        """Claim a cancelled waiting run's one ``run.cancelled``: True the
+        first time for a run, False ever after. Durable, beside the cancel
+        flags under a key of its own (``<sessionKey>:cancel-announced`` =
+        ``{"runs": {"<runId>": "<iso8601>"}}``, the record every port keeps)
+        and bounded like them. Called under the cancel lock."""
+        key = f"{self.key()}:cancel-announced"
+        record = self._durable.get(key) or {}
+        stored = record.get("runs")
+        runs = dict(stored) if isinstance(stored, dict) else {}
+        if run_id in runs:
+            return False
+        runs[run_id] = _now()
+        self._durable.put(key, {"runs": dict(list(runs.items())[-RUN_HISTORY:])})
+        return True
+
+    def _record_cancel(self, run_id: str) -> None:
+        record = self._durable.get(self._cancel_key()) or {}
+        stored = record.get("runs")
+        runs = dict(stored) if isinstance(stored, dict) else {}
+        runs.pop(run_id, None)
+        runs[run_id] = _now()
+        # Bounded: the newest flags are the ones a run or an approval can
+        # still ask about.
+        self._durable.put(self._cancel_key(), {"runs": dict(list(runs.items())[-RUN_HISTORY:])})
+
+    def _cancel_supported(self) -> bool:
+        """Whether the cancel lock is seen by every process these stores are
+        shared with: the lock store's lock scope covers the sharing scope of
+        both the ephemeral store (the run) and the durable store (the flag).
+        A process-local lock over a host-shared store cannot serialise a
+        cancel with a run in another process."""
+        try:
+            lock = store_lock_rank(self._lock_store)
+        except IndexLockScopeUnsupported:
+            return False
+        for store in (self._ephemeral, self._durable):
+            sharing = getattr(store, "sharing_scope", None)
+            scope = sharing() if callable(sharing) else None
+            if not isinstance(scope, str) or scope not in _SCOPE_RANKS:
+                return False
+            if _SCOPE_RANKS[scope] > lock:
+                return False
+        return True
+
+    def _under_cancel_lock(self, work: Callable[[], R]) -> R:
+        """Run a cancel decision, or a run's end, under this session's cancel
+        lock, so a cancel racing a run's last step cannot both return ``ok``
+        and leave the run ``completed``: whichever takes the lock second sees
+        the other. Its own key, never the session lock, which a running run
+        may hold; the order is always session lock, then cancel lock."""
+        if not self._cancel_supported():
+            return work()
+        return self._lock_store.with_lock(f"{self.key()}:cancel-lock", work, 10, 10)
 
     @contextmanager
     def run_lease(self, ttl_seconds: float, new_message: bool = False) -> Iterator[None]:
@@ -1283,6 +1930,146 @@ class Session:
 
         store.with_lock(key, renew, 10, 5)
 
+    def await_tool(self, run_id: str, tool_calls: Sequence[str] = ()) -> bool:
+        """The run parked on tools that outlast its turn: status
+        ``awaiting_tool``. Not ``running``, so no reaper takes it for a dead
+        run. Written under the cancel lock, through the run's fence: False,
+        with nothing written, when a cancel reached the run first (it then
+        ends cancelled instead). Internal."""
+
+        def write() -> bool:
+            if self.cancel_requested_for(run_id):
+                return False
+            self._finish_run(
+                run_id,
+                "awaiting_tool",
+                {"finish_reason": "awaiting_tool", "tool_calls": list(tool_calls)},
+            )
+            return True
+
+        return self._under_cancel_lock(write)
+
+    def mark_held_cancelled(self, run_id: str) -> Session:
+        """Internal, under the session lock: the held tools of run ``run_id``,
+        which had already ended, were cancelled. Kept
+        outside the run row, so a run begun meanwhile is never overwritten
+        (r4): one durable key per run (``<session>:held-cancel:<run_id>``)
+        and the session's index of them (``<session>:held-cancel``), bounded
+        to the last :data:`HELD_CANCEL_RUNS` runs as the reference bounds it
+        to its run history; a mark that falls out is removed. The index is
+        only ever written here, under the lock. :meth:`run` reads the mark as
+        ``held_cancelled``, and only for the run it was written for (its
+        ``started_at``), so a run id begun again never inherits it even when
+        the clearing write never landed."""
+        self._assert_writable()
+        runs = [known for known in self._held_cancel_index() if known != run_id]
+        runs.append(run_id)
+        kept = runs[-HELD_CANCEL_RUNS:]
+        stored = self._ephemeral.get(self._ephemeral_key())
+        current = stored.get("run") if isinstance(stored, dict) else None
+        started = (
+            current.get("started_at")
+            if isinstance(current, dict) and current.get("id") == run_id
+            else None
+        )
+
+        def write() -> None:
+            # FENCED like every write the run's session makes: a lease lost
+            # meanwhile writes no mark.
+            for dropped in runs[:-HELD_CANCEL_RUNS]:
+                self._forget_fenced(self._held_cancel_key(dropped))
+            _put_fenced(
+                self._durable,
+                self._held_cancel_key(run_id),
+                {"run_id": run_id, "started_at": started, "held_cancelled": True},
+            )
+            _put_fenced(self._durable, self._held_cancel_index_key(), {"runs": kept})
+
+        self._fenced(write)
+        return self
+
+    def _forget_held_cancel(self, run_id: str) -> None:
+        """A run id begun again never inherits the mark of an earlier run.
+        Reached only from writers that assert writability first
+        (:meth:`begin_run`, :meth:`confirm_child_start`). One
+        delete of that run's own key, never a read-modify-write of the index,
+        so it needs no lock and can lose no other run's mark; a stale index
+        entry is harmless (pruning it forgets a key already gone). Fenced."""
+        self._fenced(lambda: self._forget_fenced(self._held_cancel_key(run_id)))
+
+    def _fenced(self, write: Callable[[], R]) -> R:
+        """Run a durable write through the fence of the lease this context
+        holds on the session (its run lease, or its lock's), as run state
+        writes are: a lease lost meanwhile writes nothing and raises
+        ``session_lock_lost``. Without one, the write runs as is."""
+        fence = _LEASES.get().get(f"{self.key()}:state")
+        if fence is None:
+            return write()
+        result: R = fence(write)
+        return result
+
+    def _forget_fenced(self, key: str) -> None:
+        """``forget``, inside a fence only while its lease is still ours."""
+        lease = _WRITE_LEASE.get()
+        if lease is not None and not lease():
+            raise HarnessError.session_lock_lost()
+        self._durable.forget(key)
+
+    def _held_cancel_key(self, run_id: str) -> str:
+        return f"{self.key()}:held-cancel:{run_id}"
+
+    def _held_cancel_index_key(self) -> str:
+        return f"{self.key()}:held-cancel"
+
+    def _held_cancel_index(self) -> list[str]:
+        stored = self._durable.get(self._held_cancel_index_key())
+        runs = stored.get("runs") if isinstance(stored, dict) else None
+        return [run for run in runs if isinstance(run, str)] if isinstance(runs, list) else []
+
+    def _with_held_cancel(self, run: dict[str, Any]) -> dict[str, Any]:
+        """The run as read, with ``held_cancelled`` from its own key. Read only
+        for a run that ended (the one case it can be set)."""
+        run_id = run.get("id")
+        if run.get("status") not in ("failed", "completed") or not isinstance(run_id, str):
+            return run
+        mark = self._durable.get(self._held_cancel_key(run_id))
+        if (
+            isinstance(mark, dict)
+            and mark.get("run_id") == run_id
+            and mark.get("started_at") == run.get("started_at")
+            and mark.get("held_cancelled") is True
+        ):
+            return {**run, "held_cancelled": True}
+        return run
+
+    # -- tools that outlast their turn ----------------------------
+
+    def pending_tools(self) -> list[dict[str, Any]]:
+        """The calls this session's turn is waiting on: ``tool_call_id``,
+        ``tool_name``, ``deadline_at``, ``handle``, ``status``. Never a
+        capability and never its hash."""
+        return pending_view(self.pending_tool_record())
+
+    def pending_tool_record(self) -> dict[str, Any] | None:
+        """Internal: the durable record at ``<sessionKey>:pending-tools``."""
+        record = self._durable.get(self.key() + RECORD_SUFFIX)
+        return record if isinstance(record, dict) and record else None
+
+    def put_pending_tool_record(self, record: dict[str, Any] | None) -> None:
+        """Internal: write (or, with None, remove) the pending-tool record.
+        FENCED by the lease this context holds on the session: a run that
+        lost its session writes no record."""
+        self._assert_writable()
+        key = self.key() + RECORD_SUFFIX
+
+        def write() -> None:
+            if record is None:
+                self._forget_fenced(key)
+            else:
+                _put_fenced(self._durable, key, record)
+
+        self._fenced(write)
+
     def lock(
         self,
         callback: Callable[[Session], R],
@@ -1322,11 +2109,11 @@ class Session:
                 # Under the lease key's lock, as every lease write is (G-472
                 # W2b): read and claim as one step.
                 current = self._lock_store.get(lease_key)
-                if (
-                    mine is not None
-                    and isinstance(current, dict)
-                    and current.get("token") == mine.token
-                ):
+                if mine is not None:
+                    # Inside this session's own live turn its run lease is
+                    # the fence, ALWAYS: a lease another worker took is never
+                    # claimed back here, so every write this section makes
+                    # then finds it gone and stores nothing.
                     return mine.token
                 if _live_lease(current):
                     return None
@@ -1503,6 +2290,83 @@ def outside_any_start() -> Iterator[None]:
         _OWN_START.reset(token)
 
 
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _tag(run: Mapping[str, Any], key: str) -> str | None:
+    value = run.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _tree_cancel_key(tree: Mapping[str, str]) -> str:
+    return f"{tree['session']}:run-tree:{tree['run']}:cancelled"
+
+
+def _tree_cancelled(store: SessionStore, tree: Mapping[str, str]) -> bool:
+    """Whether a person cancelled a run of this run tree."""
+    return isinstance(store.get(_tree_cancel_key(tree)), dict)
+
+
+def _cancel_tree(store: SessionStore, tree: Mapping[str, str], at: str) -> None:
+    """Mark a run tree cancelled: every run of it stops, the ones
+    parked on a person in other sessions included. Kept apart from the tree's
+    budget record, durable, and never evicted, so a child answered long after
+    the cancel still reads it."""
+    store.put(_tree_cancel_key(tree), {"at": at})
+
+
+def _asker(rows: Sequence[Mapping[str, Any]], approval_id: str) -> int | None:
+    """The index of the assistant row that FIRST asked for an approval id, or
+    None when no row of the thread issued it."""
+    if not isinstance(approval_id, str) or approval_id == "":
+        return None
+    for index, row in enumerate(rows):
+        if row.get("type") != "assistant":
+            continue
+        requests = row.get("tool_approval_requests")
+        if isinstance(requests, list) and any(
+            isinstance(request, dict) and request.get("approval_id") == approval_id
+            for request in requests
+        ):
+            return index
+    return None
+
+
+def _decision_for(rows: Sequence[Mapping[str, Any]], asker: int, approval_id: str) -> bool | None:
+    """The decision that stands for an approval id, recorded after the row
+    that asked for it: the first one, unless a later one denies an approve
+    (ANY DENY IS FINAL). None when nobody decided."""
+    if asker == last_tool_step(rows):
+        found = first_decisions(rows).get(approval_id)
+        return None if found is None else found.get("approved") is True
+    decided: bool | None = None
+    for row in rows[asker + 1 :]:
+        kind = row.get("type")
+        if kind == "tool_result":
+            responses = row.get("tool_approval_responses")
+        elif kind == "tool_approval_response":
+            responses = [row]
+        else:
+            continue
+        for response in responses if isinstance(responses, list) else []:
+            if isinstance(response, dict) and response.get("approval_id") == approval_id:
+                approved = response.get("approved") is True
+                decided = approved if decided is None else (decided and approved)
+    return decided
+
+
+def _approved_awaiting(rows: Sequence[Mapping[str, Any]]) -> set[str]:
+    """The approvals of the paused step that stand APPROVED and whose call
+    has no outcome and was never started: approvals no run has acted on."""
+    decisions = first_decisions(rows)
+    return {
+        approval
+        for approval in decided_unresolved_ids(rows)
+        if decisions.get(approval, {}).get("approved") is True
+    }
+
+
 def _refs_pair(value: object) -> dict[str, dict[str, str] | None]:
     """Saved run tree and plan budget refs, normalised: none for anything else."""
     refs = value if isinstance(value, dict) else {}
@@ -1521,6 +2385,10 @@ def _stored_pair(value: object, first: str, second: str) -> dict[str, str] | Non
 
 
 _MAX_SAFE_INTEGER = 2**53 - 1
+
+#: The held-cancel marks kept per session (the reference bounds them to its
+#: RUN_HISTORY, 20).
+HELD_CANCEL_RUNS = 20
 
 #: The mark a runner start puts on everything it writes before its task row
 #: (G-387 round 9): the start's run id. Absent to every reader until that run's

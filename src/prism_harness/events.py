@@ -11,8 +11,15 @@ __all__ = [
     "HarnessEvent",
     "HarnessEvents",
     "HarnessListener",
+    "HeldToolsCancelled",
+    "PendingToolSettled",
     "PlanUpdated",
+    "RunAwaitingTool",
+    "RunCancelRequested",
+    "RunCancelled",
     "RunFailed",
+    "RunFallbackSkipped",
+    "RunFellBack",
     "RunFinished",
     "RunStarted",
     "ToolApprovalAsked",
@@ -69,6 +76,167 @@ class RunFailed:
     #: The named agent this run spends as (G-321), or None in the legacy
     #: namespace -- where :meth:`HarnessEvents.to_dict` omits it, so a legacy
     #: event keeps its shape. Unrelated to agent-integrations' presence id.
+    harness_agent: str | None = None
+
+
+@dataclass(frozen=True)
+class RunFellBack:
+    """A step's call failed on an availability failure, and the step is being
+    tried on the next binding the host listed.
+
+    ``reason`` is ``rate_limited``, ``overloaded``, ``server_error``,
+    ``connection`` or ``stalled``. A switch loses the provider's prompt
+    cache: ``cache_lost`` says so. ``primary_may_still_bill`` is true only
+    for ``stalled``. Bindings are ``{provider, model, account}``; never a
+    credential. :meth:`HarnessEvents.to_dict` writes ``from_`` as ``from``.
+    """
+
+    type: str = field(default="run.fell_back", init=False)
+    session_key: str = ""
+    run_id: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str = ""
+    from_: dict[str, str | None] = field(default_factory=dict)
+    to: dict[str, str | None] = field(default_factory=dict)
+    reason: str = ""
+    primary_may_still_bill: bool = False
+    cache_lost: bool = True
+    at: str = ""
+    harness_agent: str | None = None
+
+
+@dataclass(frozen=True)
+class RunFallbackSkipped:
+    """A listed fallback binding was passed over for a step:
+    ``non_portable_content`` (the conversation carries a provider file id,
+    and nothing is re-uploaded) or ``limit_exhausted`` (a window read for its
+    account and provider is empty and not yet reset)."""
+
+    type: str = field(default="run.fallback_skipped", init=False)
+    session_key: str = ""
+    run_id: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str = ""
+    binding: dict[str, str | None] = field(default_factory=dict)
+    reason: str = ""
+    at: str = ""
+    harness_agent: str | None = None
+
+
+@dataclass(frozen=True)
+class RunCancelRequested:
+    """A person asked a run to stop, emitted once, by the process that
+    wrote the durable flag, BEFORE :class:`RunCancelled`. ``state`` is
+    ``running`` (the run stops at its next check), ``parked`` (it was
+    waiting on a person and is settled now, with :class:`RunCancelled` right
+    after it), ``awaiting_tool`` (it waited on tools that outlast its turn:
+    its pending calls are settled and it never resumes) or
+    ``ended_holding`` (it had already ended, failed or completed, while its
+    step was held: its held tools are cancelled, closed by
+    :class:`HeldToolsCancelled`, never :class:`RunCancelled`)."""
+
+    type: str = field(default="run.cancel_requested", init=False)
+    run_id: str = ""
+    session_key: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
+    #: The named agent this run spends as, or None in the legacy
+    #: namespace, where :meth:`HarnessEvents.to_dict` omits it.
+    harness_agent: str | None = None
+    state: str = "running"
+    at: str = ""
+
+
+@dataclass(frozen=True)
+class RunCancelled:
+    """A run ended because a person cancelled it, or the run tree it began in
+    . Emitted INSTEAD of ``run.finished`` or ``run.failed``, never
+        beside them."""
+
+    type: str = field(default="run.cancelled", init=False)
+    run_id: str = ""
+    session_key: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
+    #: As on :class:`RunCancelRequested`.
+    harness_agent: str | None = None
+    at: str = ""
+
+
+@dataclass(frozen=True)
+class HeldToolsCancelled:
+    """The pending calls a run held were cancelled after the run had already
+    ended, failed or completed: what was cancelled is the held
+    tools, NOT the run, which keeps the status it ended with. Closes the pair
+    its :class:`RunCancelRequested` (state ``ended_holding``) opened. Never
+    :class:`RunCancelled`, which replaces a run's end, and this run's end was
+    already announced. Emitted once the calls are settled, with the ids of
+    those still pending (each the provider's tool call id)."""
+
+    type: str = field(default="run.held_tools_cancelled", init=False)
+    session_key: str = ""
+    run_id: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
+    harness_agent: str | None = None
+    #: The reference's turn id; this port has none, so always None.
+    turn_id: str | None = None
+    tool_call_ids: tuple[str, ...] = ()
+    at: str = ""
+
+
+@dataclass(frozen=True)
+class PendingToolSettled:
+    """A held call of a run waiting on tools that outlast its turn settled,
+    and its result is now recorded: one event per call, once the step that
+    held it is recorded and every durable decision about it is made (the
+    run's end included). ``status`` is ``done``, ``expired`` or
+    ``cancelled``.
+
+    Its place among the run events is the same in every port: after
+    ``run.cancel_requested``, before ``run.cancelled`` or
+    ``run.held_tools_cancelled`` when a cancel settled it, and before the
+    resumed turn's own events.
+
+    ``completed_by`` is WHO COMPLETED THE CALL, a trust property: the actor
+    the host names on the completing call (``actor`` on
+    :meth:`~prism_harness.AgentRuntime.complete_tool` and
+    :meth:`~prism_harness.AgentRuntime.expire_pending_tools`), otherwise
+    ``host``, as for a completion after the deadline and calls a cancel
+    settled. Never a value the model, the tool's output, the job or the turn
+    that went pending asserted."""
+
+    type: str = field(default="run.pending_tool_settled", init=False)
+    session_key: str = ""
+    run_id: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
+    harness_agent: str | None = None
+    #: The reference's turn id; this port has none, so always None.
+    turn_id: str | None = None
+    #: The provider's id for the call, or None when it had none.
+    tool_call_id: str | None = None
+    tool_name: str = ""
+    status: str = ""
+    completed_by: str = "host"
+    at: str = ""
+
+
+@dataclass(frozen=True)
+class RunAwaitingTool:
+    """A run parked on tools that outlast its turn. The session
+    takes no new message until each call completes or reaches its deadline.
+    Never a capability, never a hash: call ids and the earliest deadline."""
+
+    type: str = field(default="run.awaiting_tool", init=False)
+    session_key: str = ""
+    run_id: str = ""
+    parent_run_id: str | None = None
+    root_run_id: str = ""
+    tool_call_ids: tuple[str, ...] = ()
+    #: The earliest deadline of the held calls, unix seconds.
+    deadline_at: int = 0
+    at: str = ""
     harness_agent: str | None = None
 
 
@@ -175,6 +343,8 @@ HarnessEvent = (
     RunStarted
     | RunFinished
     | RunFailed
+    | RunCancelRequested
+    | RunCancelled
     | ToolAutoAllowed
     | ToolApprovalAsked
     | ToolApproved
@@ -182,6 +352,11 @@ HarnessEvent = (
     | ToolApprovalExpired
     | PlanUpdated
     | PlanBudgetExhausted
+    | RunFellBack
+    | RunFallbackSkipped
+    | RunAwaitingTool
+    | HeldToolsCancelled
+    | PendingToolSettled
 )
 HarnessListener = Callable[[HarnessEvent], None]
 
@@ -245,6 +420,12 @@ class HarnessEvents:
     def to_dict(event: HarnessEvent) -> dict[str, Any]:
         """For a consumer that wants to persist or forward the event as data."""
         data = {"type": event.type, **asdict(event)}
+        if "from_" in data:
+            # ``from`` is a Python keyword; the wire name is the reference's.
+            moved = {("from" if key == "from_" else key): value for key, value in data.items()}
+            data = moved
+        if isinstance(event, (RunAwaitingTool, HeldToolsCancelled)):
+            data["tool_call_ids"] = list(event.tool_call_ids)
         if isinstance(event, _ToolDecision):
             return data
         if data.get("harness_agent") is None:

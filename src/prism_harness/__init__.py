@@ -14,7 +14,14 @@ from prism_harness.events import (
     HarnessEvent,
     HarnessEvents,
     HarnessListener,
+    HeldToolsCancelled,
+    PendingToolSettled,
+    RunAwaitingTool,
+    RunCancelled,
+    RunCancelRequested,
     RunFailed,
+    RunFallbackSkipped,
+    RunFellBack,
     RunFinished,
     RunStarted,
     ToolApprovalAsked,
@@ -23,8 +30,10 @@ from prism_harness.events import (
     ToolAutoAllowed,
     ToolDenied,
 )
+from prism_harness.fallback import FallbackBinding, LimitWindows, ProviderUnavailable, RateLimit
 from prism_harness.harness import AgentHarness, AgentHarnessConfig, PendingSession, PrismHarness
 from prism_harness.modes import AgentMode, ModeRegistry
+from prism_harness.pending_tools import CompleteOutcome, PendingTool, pending_tool
 from prism_harness.plans import (
     AdvanceOutcome,
     PlanBudgetExhausted,
@@ -50,7 +59,7 @@ from prism_harness.runtime import (
     StructuredAgentResponse,
     record_approval,
 )
-from prism_harness.session import Participant, Session
+from prism_harness.session import CancelOutcome, Participant, Session
 from prism_harness.skills import SkillRegistry
 from prism_harness.stores.base import Durability, SessionStore
 from prism_harness.stores.file import FileSessionStore
@@ -136,19 +145,24 @@ __all__ = [
     "AgentTaskSource",
     "AuthorizedTool",
     "CallPolicy",
+    "CancelOutcome",
     "ChildBinding",
+    "CompleteOutcome",
     "DoctorFinding",
     "DoctorReport",
     "Durability",
     "ErrorCode",
+    "FallbackBinding",
     "FileSessionStore",
     "HarnessError",
     "HarnessEvent",
     "HarnessEvents",
     "HarnessListener",
     "HarnessTool",
+    "HeldToolsCancelled",
     "IndexLockScopeUnsupported",
     "IndexRecoveryRequired",
+    "LimitWindows",
     "LlmClient",
     "LlmRequest",
     "LlmResponse",
@@ -161,6 +175,8 @@ __all__ = [
     "ParticipantRef",
     "PendingApproval",
     "PendingSession",
+    "PendingTool",
+    "PendingToolSettled",
     "PlanBudgetExhausted",
     "PlanBudgetInvalid",
     "PlanHandle",
@@ -171,10 +187,17 @@ __all__ = [
     "Plans",
     "PlansDisabled",
     "PrismHarness",
+    "ProviderUnavailable",
+    "RateLimit",
     "RegistrationCollision",
+    "RunAwaitingTool",
     "RunBudget",
+    "RunCancelRequested",
+    "RunCancelled",
     "RunContext",
     "RunFailed",
+    "RunFallbackSkipped",
+    "RunFellBack",
     "RunFinished",
     "RunLedger",
     "RunStarted",
@@ -223,6 +246,7 @@ __all__ = [
     "is_person_only_tool",
     "is_well_formed_tool_name",
     "normalise_tool_name",
+    "pending_tool",
     "record_approval",
     "schema_name",
     "schema_problems",

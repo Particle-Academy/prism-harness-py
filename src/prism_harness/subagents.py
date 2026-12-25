@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 from prism_harness.errors import HarnessError
+from prism_harness.fallback import FallbackBinding, parse_fallback
 
 __all__ = [
+    "CANCELLED",
     "MAX_DEPTH",
     "ChildBinding",
     "RunBudget",
@@ -33,6 +35,10 @@ __all__ = [
 #: and a config that produced one is a mistake worth reporting rather than
 #: executing.
 MAX_DEPTH = 4
+
+#: The reason a ledger stopped by a person's durable cancel carries,
+#: so a cancel is never confused with a spent budget or a host's own stop.
+CANCELLED = "run cancelled"
 
 
 @dataclass(frozen=True)
@@ -176,6 +182,10 @@ class RunLedger:
         # second ledger: every charge also lands in the tree's total above.
         self._agent_cost: dict[str, float] = {}
         self._agent_unmetered: dict[str, int] = {}
+        # Durable cancel flags this tree watches, one per run executing on it
+        # in this process. Each reads the store when polled.
+        self._cancel_probes: dict[int, Callable[[], bool]] = {}
+        self._probe_sequence = 0
 
     @classmethod
     def start(cls, root_run_id: str) -> RunLedger:
@@ -258,6 +268,37 @@ class RunLedger:
         self._cancelled = True
         self._cancel_reason = reason
 
+    def watch_cancel(self, probe: Callable[[], bool]) -> Callable[[], None]:
+        """Watch a run's durable cancel flag.
+
+        Every check this tree makes before a step, a tool or a child reads it;
+        once one reads true the tree is cancelled, for every run on it, and
+        stays cancelled with the reason :data:`CANCELLED`. Returns the
+        unwatch, called when that run ends. Internal: registered by the
+        runtime for each run it executes.
+        """
+        self._probe_sequence += 1
+        key = self._probe_sequence
+        self._cancel_probes[key] = probe
+
+        def unwatch() -> None:
+            self._cancel_probes.pop(key, None)
+
+        return unwatch
+
+    def cancel_requested(self) -> bool:
+        """Whether a person cancelled this tree, reading every watched
+        flag now. A budget stop, or a host's own :meth:`cancel`, is not a
+        person's cancel and never reads as one."""
+        if self._cancelled:
+            return self._cancel_reason == CANCELLED
+        for probe in list(self._cancel_probes.values()):
+            if probe():
+                self._cancelled = True
+                self._cancel_reason = CANCELLED
+                return True
+        return False
+
     def remaining_cost(self, budget: RunBudget) -> float | None:
         if budget.max_cost_usd is None:
             return None
@@ -324,7 +365,9 @@ class RunLedger:
         stop is chosen from this code (G-387).
 
         A time or cost limit that is not a finite number (forged past the
-        constructor) is read as spent, never as no limit."""
+        constructor) is read as spent, never as no limit. Every watched
+        durable cancel flag is read first."""
+        self.cancel_requested()
         if self._cancelled:
             return "cancelled"
         steps: Any = budget.max_steps
@@ -516,6 +559,11 @@ class RunContext:
     spend_ceiling: float | None = None
     #: Set by the runner for a subagent child; None resolves like a root run.
     binding: ChildBinding | None = None
+    #: This run's narrowing of its mode's fallback list: only the
+    #: mode's bindings this list also names may answer it. None keeps the
+    #: mode's list; an empty tuple turns fallback off. It can never add a
+    #: binding the mode does not list. Not inherited by a child run.
+    fallback: tuple[FallbackBinding, ...] | None = None
 
     @classmethod
     def root(cls, run_id: str, budget: RunBudget) -> RunContext:
@@ -544,6 +592,15 @@ class RunContext:
 
     def with_binding(self, binding: ChildBinding) -> RunContext:
         return replace(self, binding=binding)
+
+    def with_fallback(self, bindings: Sequence[object] | None) -> RunContext:
+        """Narrow this run's fallback to the listed bindings. Each
+        entry is ``{provider, model, account?}``, read as strictly as a mode's
+        list (``ValueError`` when malformed). None keeps the mode's list."""
+        return replace(
+            self,
+            fallback=None if bindings is None else parse_fallback(bindings, "A run context"),
+        )
 
     def agent_stop(self) -> HarnessError | None:
         """Why this context's agent may not call a model again, or None.

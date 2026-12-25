@@ -8,6 +8,7 @@ from typing import Any
 
 from prism_harness.address import validate_agent
 from prism_harness.errors import HarnessError
+from prism_harness.fallback import FallbackBinding, parse_fallback
 from prism_harness.registration import RegistrationCollision, registration_owner
 from prism_harness.subagents import Subagent, subagent_from_config
 
@@ -40,6 +41,10 @@ class AgentMode:
     agents: list[str] = field(default_factory=list)
     #: Whether runs in this mode may keep an agent plan (G-360). Off unless set.
     plans: bool = False
+    #: The bindings a run in this mode may fall back to, in order, when its
+    #: provider is unavailable. Empty by default: nothing falls back
+    #: unless the host lists it here.
+    fallback: tuple[FallbackBinding, ...] = ()
 
     def needs_approval(self, tool: str) -> bool:
         """Whether a named tool needs a human before it runs IN THIS MODE.
@@ -180,6 +185,9 @@ class ModeRegistry:
                 f"Harness mode [{wanted}] declares a malformed plans flag: expected true or false."
             )
 
+        # Refused (ValueError), never ignored, when malformed.
+        fallback = parse_fallback(mode.get("fallback"), f"Harness mode [{wanted}]")
+
         return AgentMode(
             name=wanted,
             system_prompt=prompt,
@@ -193,6 +201,7 @@ class ModeRegistry:
             model=model if isinstance(model, str) else None,
             agents=agents,
             plans=plans,
+            fallback=fallback,
         )
 
     def _subagents_for(
