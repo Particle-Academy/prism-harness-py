@@ -963,9 +963,17 @@ _RAN = ["echo:1"]
 _REPLACED = ["Tool call was not run because a later step replaced it"]
 
 
-def _cell(acted: str, outcomes: list[str], replaced: bool, decided: bool | None) -> dict[str, Any]:
+def _cell(
+    acted: str,
+    outcomes: list[str],
+    replaced: bool,
+    decided: bool | None,
+    stopped: str | None = None,
+) -> dict[str, Any]:
     return {
         "acted": acted,
+        # The code the resume raised, or None.
+        "stopped": stopped,
         "outcomes": outcomes,
         "replaced": replaced,
         "decided": decided,
@@ -1011,6 +1019,14 @@ for _side in RESOLUTION_SIDES:
         RESOLUTION_EXPECTED[("parked", _side, _action)] = _SUPERSEDED_CELL
         RESOLUTION_EXPECTED[("resolving", _side, _action)] = _RAN_CELL
         RESOLUTION_EXPECTED[("resolved", _side, _action)] = _RAN_CELL
+    # The changed copy recorded while the approved call runs is a NEW step:
+    # its call, asked under the same approval id, is undecided (that id's
+    # decision is not its own). The running call keeps its one result, and
+    # the resume stops before its next model step, as it does for any newer
+    # step waiting on approval.
+    RESOLUTION_EXPECTED[("resolving", _side, "binding")] = _cell(
+        "recorded", _RAN, False, True, "run_not_permitted"
+    )
     # A raw denial before anything acted on the approval stands (G-401 (d)):
     # the call is denied, its reason its one outcome. Once the call started
     # or ran it is not the decision that stood (round 16): nothing changes.
@@ -1193,7 +1209,11 @@ def _resolution(phase: str, side: str, action: str) -> dict[str, Any]:
     world.fresh()
     if phase == "resolving":
         world.during = act
-    world.runtime.send(world.root(), "")
+    stopped: str | None = None
+    try:
+        world.runtime.send(world.root(), "")
+    except HarnessError as error:
+        stopped = str(error.code)
     if phase == "resolved":
         act()
     waiting = getattr(world, "waiting", None)
@@ -1213,6 +1233,7 @@ def _resolution(phase: str, side: str, action: str) -> dict[str, Any]:
 
     return {
         "acted": acted[0] if acted else "never",
+        "stopped": stopped,
         "outcomes": outcomes,
         # Read as every reader takes the rows (G-387 round 16): the
         # harness's marks count only with its own flag.

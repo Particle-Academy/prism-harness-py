@@ -570,6 +570,34 @@
 - Reading a long thread is linear: one index per read, and a resume reads the
   thread a bounded number of times.
 
+### Fixed
+
+- A decision applies only to the call it was recorded for. A step whose
+  approval request reuses an earlier approval id for another call is treated
+  as undecided: the turn that writes it parks, no decision can be recorded
+  for it under that id, and a resume answers it "No approval response
+  provided" without running it. A changed copy of a waiting step recorded
+  while its approved call runs stops the resume with `run_not_permitted`
+  (`parked_elsewhere`); a copy that differs only in how a number is written
+  (`1.0` for `1`, `-0.0` for `0`) is the same step.
+- A step runs none of its gated calls when two of its calls share the id the
+  model gave them (`result_id` when a call carries one, such as a Responses
+  `call_id`, else `id`). Calls whose model ids differ are distinct calls even
+  when another id they carry is shared, and each runs only on its own
+  approval.
+- An approval binds arguments as the same values copies of a call are paired
+  by: integers are bound exactly at any size, so two different integers
+  beyond 2**53 are two different arguments, and an integer too large for a
+  float is bound rather than refused. `args_digest()`, and so the
+  `args_digest` of decision events and of plan bindings, changes only for
+  integers of magnitude 2**53 or more; `canonical_json()` is unchanged. A
+  decision whose stored binding names the earlier digest of such arguments
+  never runs its call.
+- Argument text that is not JSON (it does not parse, or carries NaN or
+  Infinity) cannot be bound: `binding_digest()` refuses it with
+  `malformed_tool_call_arguments`, and a request for such a call never binds
+  it.
+
 ### Parity
 
 - harness-plans 0.1.9: the `step_allowance` op (hpl-0072..hpl-0083) runs

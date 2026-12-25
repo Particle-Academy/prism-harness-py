@@ -11,6 +11,7 @@ prism-parity's ``harness-thread-rows`` corpus pins it.
 from __future__ import annotations
 
 import functools
+import itertools
 import json
 import math
 import operator
@@ -21,6 +22,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, ParamSpec, TypeVar
 
+from prism_harness.errors import HarnessError
 from prism_harness.tool_arguments import arguments_as_json, usable_arguments
 from prism_harness.tool_policy import args_digest
 
@@ -814,7 +816,8 @@ def _copy_key(call: object) -> tuple[str, str, str] | None:
         arguments = {}  # no arguments (coordinator ruling, round 18)
     elif isinstance(raw, str):
         try:
-            arguments = json.loads(raw)
+            # NaN and Infinity are not JSON: such text is keyed as text.
+            arguments = json.loads(raw, parse_constant=_not_json)
         except ValueError:
             arguments = None
         if not isinstance(arguments, (dict, list)):
@@ -824,6 +827,10 @@ def _copy_key(call: object) -> tuple[str, str, str] | None:
     elif not isinstance(raw, (dict, list)):
         return (call["id"], name, _RAW_ARGUMENTS + json.dumps(raw))
     return (call["id"], name, _canonical(arguments))
+
+
+def _not_json(name: str) -> Any:
+    raise ValueError(f"{name} is not valid JSON")
 
 
 #: The marker a call key gives arguments that are no object or list: never a
@@ -1432,7 +1439,10 @@ def requested_step(rows: Sequence[Mapping[str, Any]]) -> int | None:
             for request in _dicts(row.get("tool_approval_requests"))
             if not ix.asked_earlier(request.get("approval_id"), index)
         ]
-        return index if asked or asked_apart else None
+        # A NEW step that asks again under an id an earlier step asked for,
+        # about a call that is not that earlier call, asked for that call
+        # with no decision: it is the paused step, as any undecided step is.
+        return index if asked or asked_apart or held_calls(rows, index) else None
     return None
 
 
@@ -2256,24 +2266,44 @@ REPEATED_CALL_ID = "Tool call was not run because another call in this step has 
 
 
 def repeats_call_ids(assistant: Mapping[str, Any]) -> bool:
-    """Whether a tool call id repeats among one step's calls (an empty or
-    missing id counts), or a ``tool_call_id`` or an ``approval_id`` among its
-    approval requests (G-392, G-387 round 13).
+    """Whether a MODEL call id (:func:`_model_call_id`) repeats among one
+    step's calls (an empty or missing id counts), or among the calls its
+    approval requests name, or an ``approval_id`` repeats among them.
 
     Such a step cannot say which decision answers which call, so none of its
-    gated calls runs.
+    gated calls runs. Calls whose model call ids differ are distinct calls
+    even when another id they carry (a Responses item id) is shared.
     """
-    ids = [_text(call.get("id")) for call in step_calls(assistant)]
+    calls = step_calls(assistant)
+    ids = [_model_call_id(call) for call in calls]
     requests = _dicts(assistant.get("tool_approval_requests"))
-    asked = [_text(request.get("tool_call_id")) for request in requests]
-    # A repeated APPROVAL id (G-387 round 13) cannot say which call it
-    # decides either: the same step, failed closed.
+    # A request names its call by ``tool_call_id`` and is paired with it by
+    # position: it is keyed by the model call id of that call. One left
+    # unpaired is keyed by the first call its ``tool_call_id`` names, so a
+    # second request for one call is a repeat; else by the id it names.
+    asked: list[str] = []
+    for request, index in paired_requests(assistant):
+        wanted = _text(request.get("tool_call_id"))
+        if index is None:
+            index = next(
+                (i for i, call in enumerate(calls) if _text(call.get("id")) == wanted), None
+            )
+        asked.append(ids[index] if index is not None else "\x00" + wanted)
+    # A repeated approval id cannot say which call it decides either: the
+    # same step, failed closed.
     approvals = [_text(request.get("approval_id")) for request in requests]
     return (
         len(set(ids)) != len(ids)
         or len(set(asked)) != len(asked)
         or len(set(approvals)) != len(approvals)
     )
+
+
+def _model_call_id(call: Mapping[str, Any]) -> str:
+    """The id the model gave a call, which its result answers: ``result_id``
+    when the call carries one (a Responses ``call_id``), else ``id``."""
+    result_id = call.get("result_id")
+    return result_id if isinstance(result_id, str) and result_id else _text(call.get("id"))
 
 
 def paired_requests(
@@ -2375,6 +2405,66 @@ def step_requests(
     pairs = paired_requests(assistant, ran)
     ix.requests[index] = pairs
     return list(pairs)
+
+
+@_reading
+def held_calls(rows: Sequence[Mapping[str, Any]], index: int) -> dict[int, str]:
+    """The calls of the step at ``rows[index]`` that are HELD, by call index,
+    each with the approval id its request carries.
+
+    A request whose approval id an earlier row already asked for asks for
+    nothing (:func:`step_requests`), so no decision recorded under that id
+    ever answers it. When the call it names is not the call the earlier
+    request was for (another id, tool or arguments: not a copy), the step is
+    a NEW one asking again under a reused id. That call is held: gated, with
+    NO decision. The step parks as any step with an undecided gated call
+    does, no decision can be recorded for it under the reused id, and a
+    resume answers it as undecided; it never runs. A call that already has an
+    outcome, or started, is not held."""
+    row = rows[index]
+    if not is_tool_step(row):
+        return {}
+    ix = _index(rows)
+    reused = [
+        (request, call)
+        for request, call in paired_requests(row)
+        if call is not None and ix.asked_earlier(request.get("approval_id"), index)
+    ]
+    if not reused:
+        return {}
+    calls = step_calls(row)
+    done = set(call_results(calls, owned_rows(rows, index))) | set(started_calls(rows, index))
+    held: dict[int, str] = {}
+    for request, call in reused:
+        approval = request["approval_id"]
+        if call in done or _copy_key(calls[call]) == _asked_for(rows, approval):
+            continue
+        held.setdefault(call, approval)
+    return held
+
+
+def _asked_for(rows: Sequence[Mapping[str, Any]], approval: str) -> tuple[str, str, str] | None:
+    """The identity (:func:`_copy_key`) of the call the FIRST request for
+    ``approval`` was issued for, or None when that request names no call of
+    its own step (a 0.1.0 request row, a request paired with nothing)."""
+    first = _index(rows).first_ask.get(approval)
+    if first is None or not is_tool_step(rows[first]):
+        return None
+    calls = step_calls(rows[first])
+    for request, call in step_requests(rows, first):
+        if call is not None and request.get("approval_id") == approval:
+            return _copy_key(calls[call])
+    return None
+
+
+@_reading
+def held_approval_ids(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    """The approval ids of the paused step's HELD calls (:func:`held_calls`):
+    the step is paused on them, and none of them can be decided."""
+    index = requested_step(rows)
+    if index is None:
+        return []
+    return list(dict.fromkeys(held_calls(rows, index).values()))
 
 
 @_reading
@@ -2495,17 +2585,31 @@ NOT_THE_APPROVED_CALL = (
 
 
 def binding_digest(arguments: object) -> str:
-    """The digest a binding names for ``arguments``: of the decoded value when
-    they are stored as a JSON string, and of ``{}`` for anything that is not
-    an object or an array."""
+    """The digest a binding names for ``arguments`` (:func:`args_digest`):
+    of the decoded value when they are stored as a JSON string, and of
+    ``{}`` for anything else that is not an object or an array.
+
+    Argument text that is not JSON (it does not parse, or carries NaN or
+    Infinity) cannot be bound: refused ``malformed_tool_call_arguments``."""
     if isinstance(arguments, str):
         try:
-            arguments = json.loads(arguments)
-        except ValueError:
-            arguments = {}
+            arguments = json.loads(arguments, parse_constant=_not_json)
+        except (ValueError, RecursionError):
+            raise HarnessError.malformed_tool_call_arguments() from None
     if not isinstance(arguments, (dict, list)):
         arguments = {}
-    return args_digest(arguments)
+    try:
+        return args_digest(arguments)
+    except (TypeError, ValueError, RecursionError):
+        raise HarnessError.malformed_tool_call_arguments() from None
+
+
+def _binding_digest_or_none(arguments: object) -> str | None:
+    """:func:`binding_digest`, or None for arguments no approval can bind."""
+    try:
+        return binding_digest(arguments)
+    except HarnessError:
+        return None
 
 
 def bound_step(row: dict[str, Any]) -> dict[str, Any]:
@@ -2536,7 +2640,9 @@ def bound_step(row: dict[str, Any]) -> dict[str, Any]:
             taken.add(index)
             bare[CALL_BINDING] = {
                 "tool_name": _text(calls[index].get("name")),
-                "args_digest": binding_digest(calls[index].get("arguments")),
+                # None for arguments that cannot be bound: such a binding
+                # never binds a call.
+                "args_digest": _binding_digest_or_none(calls[index].get("arguments")),
             }
         requests.append(bare)
     return {**row, "tool_approval_requests": requests}
@@ -2556,9 +2662,9 @@ def binds(request: Mapping[str, Any], call: Mapping[str, Any], held: object = No
     name, digest = binding.get("tool_name"), binding.get("args_digest")
     if not isinstance(name, str) or not isinstance(digest, str):
         return False
-    if name != call.get("name") or digest != binding_digest(call.get("arguments")):
+    if name != call.get("name") or digest != _binding_digest_or_none(call.get("arguments")):
         return False
-    return held is None or digest == binding_digest(held)
+    return held is None or digest == _binding_digest_or_none(held)
 
 
 @_reading
@@ -2856,8 +2962,50 @@ def _fold(
 
 
 def _canonical(value: Any) -> str:
-    """The arguments as one canonical string: sorted keys, no whitespace."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    """The arguments as one canonical string for COMPARISON: sorted keys, no
+    whitespace, and one spelling per number (:func:`_comparable`). Never
+    stored; what is stored keeps the bytes it was given.
+
+    A value holding a non-finite number (NaN, an infinity) is equal to
+    nothing, itself included: its key is unique and never canonical JSON."""
+    try:
+        comparable = _comparable(value)
+    except _NonFinite:
+        return f"\x00unequal:{next(_UNEQUAL)}"
+    return json.dumps(comparable, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+#: Every integer of at most this magnitude has an exact float.
+_EXACT_FLOAT_INTEGERS = 2**53
+
+#: A fresh number for each key that must equal no other.
+_UNEQUAL = itertools.count()
+
+
+class _NonFinite(Exception):
+    """A value holds NaN or an infinity."""
+
+
+def _comparable(value: Any) -> Any:
+    """``value`` with each number written one way, recursively through maps
+    and lists: a finite float with an integral value of magnitude at most
+    2**53 is the equal int (``1.0`` is ``1``, ``-0.0`` is ``0``). Any other
+    float stays a float, an int keeps every digit (never passed through a
+    float), and a boolean stays a boolean (``true`` is not ``1``). A
+    non-finite float raises :class:`_NonFinite`."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise _NonFinite
+        if value.is_integer() and abs(value) <= _EXACT_FLOAT_INTEGERS:
+            return int(value)
+        return value
+    if isinstance(value, Mapping):
+        return {key: _comparable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_comparable(item) for item in value]
+    return value
 
 
 def _decision(value: Mapping[str, Any]) -> dict[str, Any]:

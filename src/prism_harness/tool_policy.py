@@ -285,7 +285,7 @@ class _Text(str):
     """Output already formatted, queued between the values still to format."""
 
 
-def _scalar(value: object) -> str | None:
+def _scalar(value: object, exact_integers: bool = False) -> str | None:
     if value is None:
         return "null"
     if value is True:
@@ -293,8 +293,11 @@ def _scalar(value: object) -> str | None:
     if value is False:
         return "false"
     if isinstance(value, int):
-        # A JSON number is a double: beyond 2**53 it is formatted as one.
-        return str(value) if abs(value) < _EXACT_INTEGER else _number(float(value))
+        # A JSON number is a double: beyond 2**53 it is formatted as one,
+        # unless every digit is asked for (an argument digest).
+        if exact_integers or abs(value) < _EXACT_INTEGER:
+            return str(value)
+        return _number(float(value))
     if isinstance(value, float):
         return _number(value)
     if isinstance(value, str):
@@ -309,6 +312,10 @@ def canonical_json(value: object) -> str:
     accepted up to ``_MAX_ARGUMENT_DEPTH`` levels deep, and a digest that ran
     out of call stack on one of them would fail every decision about that call.
     """
+    return _canonical_text(value, exact_integers=False)
+
+
+def _canonical_text(value: object, exact_integers: bool) -> str:
     out: list[str] = []
     pending: list[object] = [value]
     while pending:
@@ -316,7 +323,7 @@ def canonical_json(value: object) -> str:
         if isinstance(item, _Text):
             out.append(item)
             continue
-        scalar = _scalar(item)
+        scalar = _scalar(item, exact_integers)
         if scalar is not None:
             out.append(scalar)
         elif isinstance(item, (list, tuple)):
@@ -342,6 +349,12 @@ def canonical_json(value: object) -> str:
 
 
 def args_digest(args: object) -> str:
-    """``sha256:`` and the hex sha256 of the arguments' canonical JSON. Never the arguments."""
-    canonical = canonical_json({} if args is None else args)
+    """``sha256:`` and the hex sha256 of the arguments' canonical JSON. Never the arguments.
+
+    The canonical JSON of :func:`canonical_json`, except that an integer is
+    written with every digit at any size: two different integers never share
+    a digest. So arguments get one digest exactly when they are the same
+    values: keys in any order, ``1`` and ``1.0``, ``-0.0`` and ``0`` alike,
+    ``true`` never ``1``."""
+    canonical = _canonical_text({} if args is None else args, exact_integers=True)
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
