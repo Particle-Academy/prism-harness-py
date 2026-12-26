@@ -7,13 +7,18 @@ import json
 import os
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from prism_harness.errors import HarnessError
 from prism_harness.stores._file_lock_identity import file_lock_identity_status
 from prism_harness.stores._file_owner_lock import pending_file_owner_releases, with_file_owner_lock
-from prism_harness.stores._file_state_io import read_state_text, replace_state_file
+from prism_harness.stores._file_state_io import (
+    flush_renamed_file,
+    read_state_text,
+    replace_state_file,
+)
 from prism_harness.stores.base import Durability, T
 
 __all__ = ["FileSessionStore"]
@@ -97,15 +102,26 @@ class FileSessionStore:
         )
 
         self.directory.mkdir(parents=True, exist_ok=True)
-        temporary.write_text(document, encoding="utf-8")
-
         try:
+            with temporary.open("w", encoding="utf-8") as stream:
+                stream.write(document)
+                stream.flush()
+                os.fsync(stream.fileno())
             # Atomic on both POSIX and Windows. A reader sees the whole old
             # payload or the whole new one, never half of either.
             replace_state_file(temporary, target)
         except OSError:
             temporary.unlink(missing_ok=True)
             raise
+        # The caller may act once this returns, so what it stored is on disk by then, as far
+        # as the system can do it. The file is in place: nothing from here on is an error.
+        flush_renamed_file(target)
+        with suppress(OSError):
+            folder = os.open(self.directory, os.O_RDONLY)  # Windows opens no folder here
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
 
     def forget(self, key: str) -> None:
         self._path_for(key).unlink(missing_ok=True)

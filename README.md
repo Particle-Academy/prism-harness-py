@@ -162,8 +162,10 @@ The mode is written to both. A run that finds the `ephemeral` state gone goes on
 in the mode that was set, also for an approval that is still open. If that mode is
 no longer configured, the run fails with `mode_not_configured`, and if the durable
 store cannot be read, it fails before anything runs. A chat from an earlier
-version is covered once it has had one run with this version. `forget()` removes
-the mode from both; the next run then uses the default mode. One entry stays in
+version is covered once it has had one run with this version. A looser mode lasts
+too: switch back with `using_mode()` when you meant it for one turn. `forget()` removes
+the mode from both; the next run then uses the default mode. It also drops the model,
+the provider and the run record. One entry stays in
 the `durable` store and says that the mode was forgotten. The entry holds the
 session's key as the store writes it, and nothing of the conversation. Without a
 named agent, that key contains the participant's id and the scope in readable
@@ -439,11 +441,12 @@ Each call is decided by its own approval:
   Messages the runtime itself records in the run, such as the model's answer
   after a resume, never replace a step. Neither does the text you send with the
   next turn: an approved call runs first, then that text is stored.
-- **To stop a call for certain, record a denial for it.** A message recorded
-  after a call has started does not stop that call. `record_approval(session,
-  approval_id, False)` also works while another worker is resuming the step: it
-  stops the call, or raises `approval_not_pending` when the call has already
-  started. A denial that stands in a `tool_result` row on the row itself,
+- **To stop a call for certain, record a denial under the call's own approval
+  id.** A message recorded after a call has started does not stop that call.
+  `record_approval(session, approval_id, False)` also works while another worker
+  is resuming the step: either the call does not start after that, or it raises
+  an error: `approval_not_pending` when it comes too late. After any other error,
+  record the denial again. A denial that stands in a `tool_result` row on the row itself,
   together with the id of the call, stops the call, but when the row holds no
   `result` and no list, the model reads an empty result instead of the reason.
   Give the denial with `record_approval()`.
@@ -469,6 +472,15 @@ Each call is decided by its own approval:
   result, it may have run` in the history sent to the model. That answer is
   never stored as the result of a started call: the call's own result, when it
   lands, is its one stored outcome.
+- **The mode is read again before each call.** If the mode was switched since the
+  run began and no longer has the tool, the call does not run and the model is
+  told. If it now asks for approval, the call does not run without one. (In a
+  session without a named agent, with `allow_legacy_tool_list_widening`, a tool you
+  name in `send()` does not have to be in the mode. If the mode asks for approval,
+  the call still needs it.) This holds in both directions. If the new mode asks
+  nobody about a tool, the next call of it in the running run starts without asking
+  a person, also when a person refused an earlier call like it. A call that was
+  already asked about still needs its answer.
 - **The decision is read again when the call starts.** If a denial was recorded
   since, the call does not run, and the model reads its reason.
 - **Steps your application records itself.** The harness cannot know whether your
@@ -603,12 +615,19 @@ plain WSGI application write `asyncio.run` around a dictionary lookup.
   host's PID namespace but has a `boot_id` of its own, as LXC can set up.
 
   Not supported, because a live owner can then be taken for one from an earlier
-  start: sharing the folder between a machine and a copy of it made while it ran
-  (a clone, a snapshot or a restored backup).
+  start: sharing the folder between a machine and a copy of it made while it ran or
+  was hibernated (a clone, a snapshot or a restored backup).
 
   Recovery after a real restart was tested on one Linux system, a Debian 12
   virtual machine. Not tested: a real Windows restart, hibernation, Fast Startup,
   LXC and macOS.
+
+  `FileSessionStore` asks the system to force the record that an approved call has
+  started to disk before the tool runs. Windows does not promise this for the last
+  step, the rename of the file, so after a power cut or a system crash the call can
+  still run again. The same can happen on any system when flushing the folder fails,
+  or when data is reported as written before it is, as macOS can do. A power cut was
+  not tested on any system.
 
   A `session_locked` error from this store says what is known of the owner in
   `lock_owner`, which is `None` when no owner was established:
