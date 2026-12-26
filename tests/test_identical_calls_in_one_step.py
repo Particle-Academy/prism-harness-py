@@ -1,5 +1,4 @@
-"""Two identical gated calls in one step each end with exactly one outcome
-(G-392).
+"""Two identical gated calls in one step each end with exactly one outcome.
 
 Identical means the same call id, tool and arguments: a provider that gives
 every call to one function the same id, asked for one tool twice with the same

@@ -57,13 +57,11 @@ class RunFailed:
 
 @dataclass(frozen=True)
 class ToolApprovalExpired:
-    """Not run: the approval was stored by 0.5.2 or earlier without a marker, on
-    a call stored as no arguments, which cannot be told apart from a garbled
-    call. The model is told to call again.
+    """A person approved the call, but the approval has expired. The approval no
+    longer runs the call.
 
-    Carries the arguments' DIGEST, never the arguments: ``args_digest`` is the
-    sha256 of the RFC 8785 canonical JSON of no arguments (``{}``), the same
-    value later versions emit for this event.
+    Carries the arguments' digest, never the arguments: ``args_digest`` is the
+    sha256 of the RFC 8785 canonical JSON of the call's arguments as they are read.
     """
 
     type: str = field(default="tool_approval_expired", init=False)

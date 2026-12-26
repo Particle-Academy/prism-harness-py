@@ -140,7 +140,7 @@ def test_failed_model_step_never_dispatches_tools_or_continues_on_resume(
         any(row["type"] == "tool_result" and "Not run" in json.dumps(row) for row in rows)
         == with_tools
     )
-    record_approval(session, "failed-call", True)
+    refuses_approval(session, "failed-call")
     runtime.send(session, "")
     assert state["models"] == 2
     assert state["tools"] == 0
@@ -154,6 +154,20 @@ def test_failed_model_step_reason_is_bounded_for_dynamic_callers() -> None:
         factory("model_step_failed", "bounded", finish_reason="owned-not-a-reason")
 
 
+def refuses_approval(session: Session, approval_id: str) -> None:
+    """An approve is refused with ``approval_not_pending`` and stores nothing."""
+    refuses_decision(session, approval_id, True)
+
+
+def refuses_decision(session: Session, approval_id: str, approved: bool) -> None:
+    """The decision is refused with ``approval_not_pending`` and stores nothing."""
+    stored = [entry.message for entry in session.thread().messages()]
+    with pytest.raises(HarnessError) as refused:
+        record_approval(session, approval_id, approved)
+    assert refused.value.code == "approval_not_pending"
+    assert [entry.message for entry in session.thread().messages()] == stored
+
+
 def a_session(mode: str = "chat") -> Session:
     directory = tempfile.mkdtemp(prefix="prism-harness-runtime-")
     harness = PrismHarness(
@@ -161,7 +175,7 @@ def a_session(mode: str = "chat") -> Session:
         stores={"ephemeral": "memory", "durable": "files"},
     )
     session = harness.for_(Participant("User", 1)).session("support")
-    session.using_mode(mode).using_provider("anthropic").using_model("claude-sonnet-4-5")
+    session.using_mode(mode).using_provider("anthropic").using_model("claude-sonnet-5-5")
     return session
 
 
@@ -226,7 +240,7 @@ def test_does_not_record_a_user_message_for_an_empty_prompt() -> None:
     assert [m.message["type"] for m in session.thread().messages()] == ["assistant"]
 
 
-# -- what the next step is sent back (G-58) ------------------------------------
+# -- what the next step is sent back ------------------------------------
 
 
 def test_records_call_arguments_ids_and_provider_state_and_sends_them_on_the_next_step() -> None:
@@ -660,11 +674,21 @@ def test_resumes_an_approval_recorded_by_0_1_0_in_the_rows_it_wrote() -> None:
         ]
     )
 
-    resumed = guarded_runtime(
-        scripted([LlmResponse(text="Finished.", finish_reason="stop")]), counts
-    ).send(session, "")
+    read: list[str] = []
 
-    assert counts == {"echo": 1}
+    def client(request: LlmRequest) -> LlmResponse:
+        read.extend(
+            entry["result"]
+            for row in request.messages
+            if row["type"] == "tool_result"
+            for entry in row["tool_results"]
+        )
+        return LlmResponse(text="Finished.", finish_reason="stop")
+
+    resumed = guarded_runtime(client, counts).send(session, "")
+
+    assert counts == {}
+    assert read == ["Tool call has no stored result, it may have run"]
     assert resumed.text == "Finished."
 
 

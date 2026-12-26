@@ -1,4 +1,4 @@
-"""The mark on a result row naming the step it answers (G-392, G-407).
+"""The mark on a result row naming the step it answers.
 
 Every result row the harness writes for a step (its ungated results, a failed
 step's refusals, a resolution) carries ``harness_answers_step: {position}``,

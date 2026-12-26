@@ -1,5 +1,5 @@
 """Results are matched to calls with both sides' arguments in the same parsed
-form (G-392).
+form.
 
 Another writer (the PHP reference) may store a call's arguments, and a
 result's, as a JSON string. A result is credited to the call it answers
@@ -140,7 +140,8 @@ def test_a_newest_steps_result_is_never_credited_to_an_earlier_open_call(
 
     assert counts == {}
     texts = results(session)
-    assert texts.count("Tool call was not run because a later step replaced it") == 1
+    assert "Tool call has no stored result, it may have run" in texts
+    assert "Tool call was not run because a later step replaced it" not in texts
     assert texts.count("echo:X") >= 1
 
 

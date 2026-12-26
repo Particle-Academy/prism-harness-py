@@ -10,6 +10,7 @@ from typing import Any, TypeVar
 
 from prism_harness.address import ParticipantRef, SessionAddress
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
+from prism_harness.errors import HarnessError
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
 from prism_harness.thread import Thread
@@ -42,9 +43,10 @@ class Session:
 
     State is split deliberately:
 
-    - mode, model, provider and run bookkeeping are EPHEMERAL. Lose them and the
-      next turn falls back to a default, which is a shrug.
-    - the thread and stored capabilities are DURABLE.
+    - model, provider and run bookkeeping are EPHEMERAL. Lose them and the next
+      turn falls back to a default, which is a shrug.
+    - the thread, stored capabilities and a copy of the mode are DURABLE. The
+      mode decides which tools run and who is asked, so it never falls back.
     """
 
     def __init__(
@@ -144,10 +146,66 @@ class Session:
     def mode(self) -> str | None:
         if self._resolved_mode is not None:
             return self._resolved_mode
-        return self._read_str("mode")
+        return self._stored_mode()
+
+    def _stored_mode(self) -> str | None:
+        """The mode as it is stored now, whatever this session read before."""
+        return self._read_mode(self._ephemeral.get(self._ephemeral_key()) or {})[0]
+
+    def _read_mode(self, state: dict[str, Any]) -> tuple[str | None, bool]:
+        """The mode that counts, and whether only the short-lived ``state`` says so. The one
+        place that chooses between the two copies: the start of a run and the looks
+        before each call all come here.
+
+        ``using_mode()`` writes ``mode_kept`` beside the short-lived mode. A mode without
+        it, or with another one, was set by an earlier version, which knows no kept copy,
+        and counts. Otherwise the kept copy does: another process may have switched it. A
+        damaged one is refused until the mode is set again or forgotten.
+        """
+        mode = state.get("mode")
+        known = mode if isinstance(mode, str) else None
+        if known is not None and state.get("mode_kept") != known:
+            return known, True
+        kept = self._durable.get(self._mode_key())
+        if kept is None:
+            # Lost, or a store that does not keep it: forget() leaves a mark.
+            return known, known is not None
+        mode = kept.get("mode")
+        if mode is None and kept.get("forgotten") is True:
+            return None, False
+        if not isinstance(mode, str):
+            raise HarnessError.mode_not_configured(str(mode))
+        return mode, False
 
     def using_mode(self, mode: str) -> Session:
-        return self._write("mode", mode)
+        """Lasts until it is switched or forgotten. When one of its two copies
+        cannot be written, the error is raised."""
+        self._assert_writable()
+        return self._durable.with_lock(
+            self._mode_key(),
+            lambda: self._keep_mode(mode)._change_locked(
+                lambda _: {"mode": mode, "mode_kept": mode}
+            ),
+        )
+
+    def _keep_mode(self, mode: str | None) -> Session:
+        if mode is not None:
+            self._durable.put(self._mode_key(), {"mode": mode})
+        return self
+
+    def _keep_stored_mode(self) -> None:
+        """Copies a mode only the short-lived state has. It is read again under the
+        lock, so a switch made meanwhile stands. A kept mode that counts is not written."""
+
+        def copy_it(state: dict[str, Any]) -> dict[str, Any]:
+            mode, alone = self._read_mode(state)
+            if not alone:
+                return {}
+            self._keep_mode(mode)
+            return {"mode_kept": mode}
+
+        if self._read_mode(self._ephemeral.get(self._ephemeral_key()) or {})[1]:
+            self._change(copy_it)
 
     def model(self) -> str | None:
         return self._read_str("model")
@@ -167,9 +225,16 @@ class Session:
         return deepcopy(self._cached_state) if self._resolution_only else self._cached_state
 
     def forget(self) -> Session:
+        """Drop the ephemeral half and the mode. THE CONVERSATION IS UNTOUCHED."""
         self._assert_writable()
-        """Drop the ephemeral half. THE CONVERSATION IS UNTOUCHED."""
-        self._ephemeral.forget(self._ephemeral_key())
+
+        def drop() -> None:
+            # A mark, because another process may still hold the mode in its short-lived
+            # state, and an entry that is only gone does not say that it was forgotten.
+            self._durable.put(self._mode_key(), {"mode": None, "forgotten": True})
+            self._ephemeral.forget(self._ephemeral_key())
+
+        self._durable.with_lock(self._mode_key(), drop)
         self._cached_state = None
         return self
 
@@ -191,7 +256,6 @@ class Session:
         return thread if thread.exists() else None
 
     def tasks(self, lease_seconds: float = DEFAULT_LEASE_SECONDS) -> StoreTaskSource:
-        self._assert_writable()
         """This session's task list, in the DURABLE half.
 
         The same reasoning as :meth:`thread`, and the reason the address is the
@@ -205,6 +269,7 @@ class Session:
         :class:`~prism_harness.tasks.StoreTaskSource` checks again anyway,
         because a consumer can build one over any store it likes.
         """
+        self._assert_writable()
         store = (
             IndexedSessionStore(
                 self._raw_durable, self._address_index, self.address, "durable", "tasks"
@@ -313,6 +378,9 @@ class Session:
     def _ephemeral_key(self) -> str:
         return f"{self.key()}:ephemeral"
 
+    def _mode_key(self) -> str:
+        return f"{self.key()}:mode"
+
     def _durable_key(self) -> str:
         return f"{self.key()}:durable"
 
@@ -321,36 +389,51 @@ class Session:
         return value if isinstance(value, str) else None
 
     def _write(self, key: str, value: Any) -> Session:
+        return self._change(lambda _: {key: value})
+
+    def _change(self, change: Callable[[dict[str, Any]], dict[str, Any]]) -> Session:
+        """Every write of the ephemeral half but a switch of the mode, which holds
+        this lock already. A switch comes before the read or after the write."""
         self._assert_writable()
-        state = {**self.state(), key: value}
-        self._ephemeral.put(self._ephemeral_key(), state, self._ttl_seconds)
+        return self._durable.with_lock(self._mode_key(), lambda: self._change_locked(change))
+
+    def _change_locked(self, change: Callable[[dict[str, Any]], dict[str, Any]]) -> Session:
+        # Only the changed fields, on top of the state as it is stored now. Another
+        # worker or a tool may have changed the other fields since this session
+        # read them, so they are never written back from its own copy.
+        state = self._ephemeral.get(self._ephemeral_key()) or {}
+        changed = change(state)
+        if changed:
+            state = {**state, **changed}
+            self._ephemeral.put(self._ephemeral_key(), state, self._ttl_seconds)
         self._cached_state = state
         return self
 
     def _write_capabilities(self, mutate: Callable[[dict[str, Any]], dict[str, Any]]) -> Session:
         self._assert_writable()
-        stored = self._durable.get(self._durable_key()) or {}
-        capabilities = stored.get("capabilities")
-        current = capabilities if isinstance(capabilities, dict) else {}
-        self._durable.put(self._durable_key(), {**stored, "capabilities": mutate(current)})
+
+        def change() -> None:
+            stored = self._durable.get(self._durable_key()) or {}
+            capabilities = stored.get("capabilities")
+            current = capabilities if isinstance(capabilities, dict) else {}
+            self._durable.put(self._durable_key(), {**stored, "capabilities": mutate(current)})
+
+        self._durable.with_lock(self._durable_key(), change)
         return self
 
     def _finish_run(self, run_id: str, status: str, extra: dict[str, Any]) -> Session:
-        current = self.run()
+        def finish(state: dict[str, Any]) -> dict[str, Any]:
+            run = state.get("run")
+            current = run if isinstance(run, dict) and isinstance(run.get("id"), str) else {}
 
-        # A run that is not the one in flight does not overwrite it. A late
-        # worker reporting on a superseded run would otherwise mark the live one
-        # finished.
-        if current is not None and current.get("id") != run_id:
-            return self
+            # A run that is not the one in flight does not overwrite it. A late
+            # worker reporting on a superseded run would otherwise mark the live one
+            # finished.
+            if current.get("id", run_id) != run_id:
+                return {}
 
-        return self._write(
-            "run",
-            {
-                **(current or {"id": run_id}),
-                "id": run_id,
-                "status": status,
-                "finished_at": datetime.now(timezone.utc).isoformat(),
-                **extra,
-            },
-        )
+            finished_at = datetime.now(timezone.utc).isoformat()
+            ended = {"id": run_id, "status": status, "finished_at": finished_at, **extra}
+            return {"run": {**current, **ended}}
+
+        return self._change(finish)

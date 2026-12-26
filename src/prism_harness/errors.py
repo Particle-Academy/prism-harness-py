@@ -8,6 +8,14 @@ from typing import Literal
 
 __all__ = ["ErrorCode", "HarnessError"]
 
+#: Only for a lock that was not obtained.
+_HELD = "Another worker is holding it, so nothing was done under the lock."
+_NOT_TAKEN_OVER = (
+    "Its owner cannot be proved dead, so it was not taken over and nothing was done under the lock."
+)
+_STARTED = "These tool calls of this turn were started before the error: "
+_CALLS_NAMED, _CHARACTERS_SHOWN = 20, 100
+
 
 class ErrorCode(str, Enum):
     """The stable identity of a failure.
@@ -33,6 +41,8 @@ class ErrorCode(str, Enum):
     MODEL_STEP_FAILED = "model_step_failed"
     #: A stored payload could not be mapped back into a value object.
     UNMAPPABLE_CONTENT = "unmappable_content"
+    #: A model's reply does not say which model made its tool calls.
+    UNREPLAYABLE_STORED_CONTENT = "unreplayable_stored_content"
     #: A session was asked to do something needing a runtime it does not have.
     NO_AGENT_RUNTIME = "no_agent_runtime"
     #: A mode was asked for that the application has not configured.
@@ -43,6 +53,8 @@ class ErrorCode(str, Enum):
     UNSAFE_AUTHORIZATION_CONFIGURATION = "unsafe_authorization_configuration"
     #: A tool call was refused by the call-time policy.
     CALL_NOT_AUTHORIZED = "call_not_authorized"
+    #: A decision named an approval that waits for none. Nothing was recorded.
+    APPROVAL_NOT_PENDING = "approval_not_pending"
     #: A skill file was asked for that would resolve outside its own skill.
     SKILL_PATH_REFUSED = "skill_path_refused"
     #: A task was added under an id the source already holds.
@@ -85,6 +97,7 @@ class HarnessError(Exception):
         document: str | None = None,
         problems: Sequence[str] = (),
         finish_reason: Literal["error", "unknown"] | None = None,
+        lock_owner: Literal["running", "unproven"] | None = None,
     ) -> None:
         super().__init__(message)
         self.code: str = code.value if isinstance(code, ErrorCode) else code
@@ -101,6 +114,18 @@ class HarnessError(Exception):
         self.document = document
         #: Every way a document missed its schema, rather than only the first.
         self.problems: list[str] = list(problems)
+        #: On ``session_locked`` from a ``FileSessionStore``: ``running`` when a
+        #: process with the owner's PID runs on this machine (after a crash,
+        #: possibly another one that got the same PID), ``unproven`` when the
+        #: owner cannot be proved dead (another machine or container, or a record
+        #: this machine cannot read or place). Either can outlive its owner and
+        #: need an operator; the README says how. ``None`` where no owner was
+        #: established.
+        self.lock_owner = lock_owner
+        #: The tool calls a turn had started when this error ended it, in one
+        #: sentence, or an empty text. For the application: no model reads it.
+        #: Any other error that ends a turn after a call started has it too.
+        self.harness_started_calls = ""
 
     def __repr__(self) -> str:
         return f"HarnessError(code={self.code!r}, message={self.message!r})"
@@ -109,10 +134,10 @@ class HarnessError(Exception):
 
     @classmethod
     def session_locked(cls, key: str, wait_seconds: float) -> HarnessError:
+        """The message never holds the key: a tool's error is read by the model."""
         return cls(
             ErrorCode.SESSION_LOCKED,
-            f"Could not acquire the lock on session [{key}] within {wait_seconds}s. "
-            "Another worker is holding it; the callback was NOT run.",
+            f"Could not acquire the session lock within {wait_seconds}s. {_HELD}",
         )
 
     @classmethod
@@ -132,6 +157,18 @@ class HarnessError(Exception):
             "Either point this slot at a durable driver, or -- if this store really does persist "
             "-- declare it durable when you register it. That declaration is an assertion about "
             "your infrastructure, not a preference.",
+        )
+
+    @classmethod
+    def session_lock_owned(
+        cls, wait_seconds: float, owner: Literal["running", "unproven"]
+    ) -> HarnessError:
+        """``session_locked``, with what is known of the owner. Never the key, a path or a PID."""
+        return cls(
+            ErrorCode.SESSION_LOCKED,
+            f"Could not acquire the session lock within {wait_seconds}s. "
+            + (_HELD if owner == "running" else _NOT_TAKEN_OVER),
+            lock_owner=owner,
         )
 
     @classmethod
@@ -161,6 +198,19 @@ class HarnessError(Exception):
             ErrorCode.MODEL_STEP_FAILED,
             f"Model step failed: {finish_reason}.",
             finish_reason=finish_reason,
+        )
+
+    @classmethod
+    def calls_of_two_models(cls) -> HarnessError:
+        """A reply that switched models partway and does not say which model made
+        each of its calls: a call of the model that declined the turn may not
+        run. Refused when the reply arrives, before any of its calls runs and
+        before anything of the step is stored."""
+        return cls(
+            ErrorCode.UNREPLAYABLE_STORED_CONTENT,
+            "A provider step does not say which model made its tool calls, as when the "
+            "provider switched models partway, so the step was refused and nothing of the "
+            "step was stored. A client built on prism-ai-core needs version 0.13.0 or later.",
         )
 
     @classmethod
@@ -234,6 +284,54 @@ class HarnessError(Exception):
             "indistinguishable from a finished one, so losing it is a correctness failure rather "
             "than a cache miss. Point the source at a durable store -- or, if this one really "
             "does persist, declare it durable when you register it.",
+        )
+
+    @classmethod
+    def approval_given_before(cls, approval_id: str) -> HarnessError:
+        return cls(
+            ErrorCode.APPROVAL_NOT_PENDING,
+            f"The approval [{approval_id}] is not pending: its call may already have run, "
+            "so approving it is not recorded. Deny it with a reason instead.",
+        )
+
+    @classmethod
+    def approval_not_asked(cls, approval_id: str) -> HarnessError:
+        return cls(
+            ErrorCode.APPROVAL_NOT_PENDING,
+            f"The approval [{approval_id}] is not pending: this conversation holds no question "
+            "with that id, so the decision is not recorded.",
+        )
+
+    @classmethod
+    def approval_without_call(cls, approval_id: str) -> HarnessError:
+        return cls(
+            ErrorCode.APPROVAL_NOT_PENDING,
+            f"The approval [{approval_id}] is not pending: its question names no call of its step, "
+            "so approving it is not recorded and runs nothing.",
+        )
+
+    @classmethod
+    def approval_answered(cls, approval_id: str) -> HarnessError:
+        return cls(
+            ErrorCode.APPROVAL_NOT_PENDING,
+            f"The approval [{approval_id}] is not pending: its call already has a result, "
+            "so approving it is not recorded and runs nothing.",
+        )
+
+    @classmethod
+    def approval_started(cls, approval_id: str) -> HarnessError:
+        return cls(
+            ErrorCode.APPROVAL_NOT_PENDING,
+            f"The approval [{approval_id}] is not pending: it was approved and its call has "
+            "already started or has a result, so denying it is not recorded and stops nothing.",
+        )
+
+    @classmethod
+    def approval_denied(cls, approval_id: str) -> HarnessError:
+        return cls(
+            ErrorCode.APPROVAL_NOT_PENDING,
+            f"The approval [{approval_id}] is not pending: it was denied, so approving it is "
+            "not recorded.",
         )
 
     @classmethod
@@ -421,3 +519,45 @@ class HarnessError(Exception):
             document=document,
             problems=problems,
         )
+
+
+def _on_one_line(text: str) -> str:
+    """A name or an id for a log: all but plain ASCII, and what frames an id, as its
+    code, and no longer than the limit. A code is never cut."""
+    shown = []
+    for one in text[: _CHARACTERS_SHOWN + 1]:
+        code = one.encode("utf-16-be", "surrogatepass").hex()
+        plain = " " <= one <= "~" and one not in "[]\\"
+        shown.append(
+            one if plain else "".join(f"\\u{code[at : at + 4]}" for at in range(0, len(code), 4))
+        )
+    if len("".join(shown)) <= _CHARACTERS_SHOWN:
+        return "".join(shown)
+    while len("".join(shown)) > _CHARACTERS_SHOWN - 3:
+        shown.pop()
+    return "".join([*shown, "..."])
+
+
+def _name_the_started_calls(error: Exception, calls: Sequence[tuple[str, str | None]]) -> None:
+    """Say beside the error which calls, by name and id, its turn had started, in place
+    of what it said of an earlier turn. Its message stays: a tool that runs a turn of
+    its own hands that to the outer model."""
+    said = ""
+    if calls:
+        named = [
+            f"{_on_one_line(name)} [{_on_one_line(call_id) if call_id else 'no id'}]"
+            for name, call_id in calls[:_CALLS_NAMED]
+        ]
+        if len(calls) > _CALLS_NAMED:
+            named.append(f"and {len(calls) - _CALLS_NAMED} more")
+        said = f"{_STARTED}{', '.join(named)}."
+    # Not by setattr() or add_note(): an error of the application may refuse those.
+    own = vars(error)
+    if said or "harness_started_calls" in own:
+        own["harness_started_calls"] = said
+    notes = own.get("__notes__", [])
+    kept = [note for note in notes if not str(note).startswith(_STARTED)]
+    if said and hasattr(error, "add_note"):
+        kept.append(said)
+    if kept != notes:
+        own["__notes__"] = kept

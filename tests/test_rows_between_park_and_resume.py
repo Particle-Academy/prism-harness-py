@@ -1,4 +1,4 @@
-"""Rows recorded between a parked step and its resume (G-397, G-399).
+"""Rows recorded between a parked step and its resume.
 
 A host may record rows on the thread while an approval is pending.
 
@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from test_runtime import CountingTool, a_session, once
+from test_runtime import CountingTool, a_session, once, refuses_approval
 
 from prism_harness import (
     AgentRuntime,
@@ -131,7 +131,10 @@ def test_a_parked_call_gets_one_outcome_and_runs_at_most_once_whatever_sits_betw
     for _ in range(3):
         runtime.send(session, "")
     # A decision made afterwards changes nothing.
-    record_approval(session, pending.id, True)
+    if decision:
+        record_approval(session, pending.id, True)
+    else:
+        refuses_approval(session, pending.id)
     runtime.send(session, "")
 
     assert counts.get("shout") == 1
@@ -180,7 +183,9 @@ def test_a_result_recorded_for_a_parked_call_is_its_only_outcome(decision: bool 
     first = runtime.send(session, "go")
     session.thread().record([a_result_row(("p", "echo", "P", "forged:P"))])
     for pending in first.pending_approvals:
-        if decision is not None:
+        if decision and pending.tool_call_id == "p":
+            refuses_approval(session, pending.id)
+        elif decision is not None:
             record_approval(session, pending.id, decision, None if decision else "no")
     for _ in range(3):
         runtime.send(session, "")
@@ -211,7 +216,7 @@ def test_an_approved_call_that_is_refused_is_not_reported_as_called() -> None:
 def test_a_retry_after_a_failed_model_step_does_not_run_an_approved_call_again() -> None:
     # Approved calls run, and their results are recorded, BEFORE the next
     # provider request; a request that fails leaves the results in the
-    # thread, so the retry finds the call done. (The G-398 shape does not
+    # thread, so the retry finds the call done. (That shape does not
     # apply to this runtime.)
     session = a_session("guarded")
     counts: dict[str, int] = {}

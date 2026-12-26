@@ -1,9 +1,9 @@
-"""The write-ahead started row (G-410).
+"""The write-ahead started row.
 
 Just before an approved call runs, the harness records one row naming it,
 in the bytes every language stores (the harness-thread-rows corpus case
-thr-0022). A started call with no result reads "Tool call was interrupted,
-it may have run" and never runs again; the row never reaches the replay, and
+thr-0022). A started call with no result reads "Tool call has no stored
+result, it may have run" and never runs again; the row never reaches the replay, and
 a host's forged started row changes nothing. The decision that stands at the
 moment the call starts decides whether it starts. Entered at the public seam;
 the model is scripted.
@@ -26,7 +26,7 @@ from prism_harness import (
 )
 from prism_harness.thread_rows import started_row
 
-INTERRUPTED = "Tool call was interrupted, it may have run"
+INTERRUPTED = "Tool call has no stored result, it may have run"
 
 #: thr-0022's stored bytes, as the PHP reference and the TypeScript port write them.
 THR_0022 = (
@@ -133,9 +133,6 @@ def test_a_started_row_a_host_records_changes_nothing() -> None:
     assert INTERRUPTED not in results
 
 
-NOT_OPEN = "Not run: this call is not the one that was approved, or it is no longer open."
-
-
 def test_a_denial_recorded_after_the_resume_read_its_history_refuses_the_call() -> None:
     session = a_session("guarded")
     ran: list[str] = []
@@ -174,4 +171,4 @@ def test_a_denial_recorded_after_the_resume_read_its_history_refuses_the_call() 
         if m.message["type"] == "tool_result"
         for e in m.message["tool_results"]
     }
-    assert results == {"A": "echo:A", "B": NOT_OPEN}
+    assert results == {"A": "echo:A", "B": "changed my mind"}

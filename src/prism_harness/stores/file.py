@@ -67,14 +67,10 @@ class FileSessionStore:
         try:
             document = json.loads(raw)
         except json.JSONDecodeError as error:
-            raise HarnessError.unmappable_content(
-                f"the stored payload for [{key}] is not valid JSON"
-            ) from error
+            raise HarnessError.unmappable_content("the stored payload is not valid JSON") from error
 
         if not isinstance(document, dict):
-            raise HarnessError.unmappable_content(
-                f"the stored payload for [{key}] is not an object"
-            )
+            raise HarnessError.unmappable_content("the stored payload is not an object")
 
         expires_at = document.get("expires_at")
         if isinstance(expires_at, (int, float)) and expires_at <= time.time():
@@ -82,7 +78,12 @@ class FileSessionStore:
             return None
 
         payload = document.get("payload")
-        return payload if isinstance(payload, dict) else None
+        if isinstance(payload, dict):
+            return payload
+        if key.endswith(":mode"):
+            # Read as missing, a damaged mode would let the default mode decide.
+            raise HarnessError.unmappable_content("the stored payload is not an object")
+        return None
 
     def put(self, key: str, payload: dict[str, Any], ttl_seconds: float | None = None) -> None:
         target = self._path_for(key)

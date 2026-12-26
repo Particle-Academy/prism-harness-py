@@ -1,5 +1,5 @@
 """A structured step with text and a gated call, in the two shapes a client
-built on prism-py's Anthropic mapping hands over (G-405).
+built on prism-py's Anthropic mapping hands over.
 
 prism-py maps a Messages body whose content holds a text block (here a
 document that misses the schema) and a ``tool_use`` block as follows:

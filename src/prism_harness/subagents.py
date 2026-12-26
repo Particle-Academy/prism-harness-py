@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -40,6 +41,15 @@ class RunBudget:
     max_output_tokens_per_call: int | None = None
 
     def __post_init__(self) -> None:
+        # A value that no spending can reach would be no cap at all.
+        if not _is_amount(self.max_steps) or self.max_steps % 1:
+            raise ValueError("A step budget must be a whole, non-negative number of steps.")
+        if self.max_cost_usd is not None and not _is_amount(self.max_cost_usd):
+            raise ValueError("A cost budget must be a finite, non-negative number of USD or null.")
+        if self.max_seconds is not None and not _is_amount(self.max_seconds):
+            raise ValueError(
+                "A time budget must be a finite, non-negative number of seconds or null."
+            )
         output = self.max_output_tokens_per_call
         if output is not None and (
             isinstance(output, bool) or not isinstance(output, int) or output < 1
@@ -48,16 +58,12 @@ class RunBudget:
 
     @classmethod
     def from_config(cls, config: dict[str, Any], default_steps: int = 8) -> RunBudget:
-        output = config.get("max_output_tokens_per_call")
-        if output is not None and (
-            isinstance(output, bool) or not isinstance(output, int) or output < 1
-        ):
-            raise ValueError("Output ceilings must be positive integers or null.")
+        steps = config.get("max_steps")
         return cls(
-            max_steps=_int_or(config.get("max_steps"), default_steps),
-            max_cost_usd=_float_or_none(config.get("max_cost_usd")),
-            max_seconds=_int_or_none(config.get("max_seconds")),
-            max_output_tokens_per_call=output,
+            max_steps=default_steps if steps is None else steps,
+            max_cost_usd=config.get("max_cost_usd"),
+            max_seconds=config.get("max_seconds"),
+            max_output_tokens_per_call=config.get("max_output_tokens_per_call"),
         )
 
     def nested_within(self, parent: RunBudget, ledger: RunLedger) -> RunBudget:
@@ -89,7 +95,7 @@ class RunBudget:
             max_steps=min(parent.max_steps, ledger.steps + self.max_steps),
             max_cost_usd=_lesser(
                 parent.max_cost_usd,
-                None if self.max_cost_usd is None else ledger.cost_usd + self.max_cost_usd,
+                None if self.max_cost_usd is None else ledger.cost_usd + float(self.max_cost_usd),
             ),
             max_seconds=_int_or_none(
                 _lesser(
@@ -128,6 +134,7 @@ class RunLedger:
         self.root_run_id = root_run_id
         self._started_at = time.monotonic() if started_at is None else started_at
         self._steps = 0
+        self._calls = 0
         self._cost_usd = 0.0
         self._unmetered_runs = 0
         self._cancelled = False
@@ -140,6 +147,11 @@ class RunLedger:
     @property
     def steps(self) -> int:
         return self._steps
+
+    @property
+    def calls(self) -> int:
+        """The tool calls the tree's finished runs have started."""
+        return self._calls
 
     @property
     def cost_usd(self) -> float:
@@ -163,6 +175,9 @@ class RunLedger:
     def record_steps(self, steps: int) -> None:
         self._steps += max(0, steps)
 
+    def record_calls(self, calls: int) -> None:
+        self._calls += max(0, calls)
+
     def record_cost(self, usd: float | None) -> None:
         """Charge a run's cost to the tree.
 
@@ -171,13 +186,14 @@ class RunLedger:
         a cost budget that can never trip -- enforced in the documentation,
         absent at runtime, and indistinguishable from a tree that genuinely
         spent nothing. Counted separately so :meth:`exhaustion` can say the cap
-        is UNENFORCEABLE instead of quietly failing open.
+        is UNENFORCEABLE instead of quietly failing open. A cost that is no
+        finite number of zero or more says as little, and counts as None.
         """
-        if usd is None:
+        if usd is None or not _is_amount(usd):
             self._unmetered_runs += 1
             return
 
-        self._cost_usd += max(0.0, usd)
+        self._cost_usd += float(usd)
 
     def cancel(self, reason: str = "cancelled") -> None:
         """Stop the tree.
@@ -200,6 +216,17 @@ class RunLedger:
         if budget.max_seconds is None:
             return None
         return max(0, int(budget.max_seconds - self.elapsed_seconds()))
+
+    def _stopped(self, budget: RunBudget) -> bool:
+        """Whether the tree was cancelled or its time is over: no call starts then."""
+        return self._cancelled or (
+            budget.max_seconds is not None and self.elapsed_seconds() >= budget.max_seconds
+        )
+
+    def _told(self, reason: str) -> str:
+        """``reason`` as a model may read it: the application's own words for a
+        cancel are not for it. They stay on ``cancel_reason``."""
+        return "its run was cancelled" if self._cancelled else reason
 
     def exhaustion(self, budget: RunBudget) -> str | None:
         """Why the tree may not spend again -- or None when it may.
@@ -339,15 +366,15 @@ def _lesser(a: float | None, b: float | None) -> float | None:
     return min(a, b)
 
 
-def _int_or(value: Any, fallback: int) -> int:
-    return (
-        int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else fallback
-    )
+def _is_amount(value: Any) -> bool:
+    """A finite number of zero or more. ``True`` and text are no numbers here."""
+    if isinstance(value, bool):
+        return False
+    try:
+        return bool(0 <= value <= sys.float_info.max)
+    except (TypeError, ValueError, ArithmeticError):
+        return False
 
 
-def _int_or_none(value: Any) -> int | None:
-    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
-
-
-def _float_or_none(value: Any) -> float | None:
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+def _int_or_none(value: float | None) -> int | None:
+    return None if value is None else int(value)

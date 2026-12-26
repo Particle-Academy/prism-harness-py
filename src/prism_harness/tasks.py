@@ -16,6 +16,7 @@ store contract -- is spelling, per prism-parity decision 0002.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import time
 from collections.abc import Callable, Iterable, Sequence
@@ -652,9 +653,9 @@ class StoreTaskSource:
 
         if exhausted is not None:
             raise HarnessError.run_not_permitted(
-                f"The lease on task [{task.id}] cannot be extended: {exhausted}. The lease is "
-                "bounded by the run, and a run that may not spend again may not keep holding "
-                "the task either."
+                f"The lease on task [{task.id}] cannot be extended: {ledger._told(exhausted)}. "
+                "The lease is bounded by the run, and a run that may not spend again may not "
+                "keep holding the task either."
             )
 
         remaining = ledger.remaining_seconds(budget)
@@ -809,7 +810,10 @@ class TaskCompletionTool:
             raise HarnessError.task_identifier_blank("task")
 
         _require_identifier(task_id, "task")
-        task = self._source.find(task_id)
+        try:
+            task = self._source.find(task_id)
+        except Exception as error:  # noqa: BLE001 - its text is not for the model
+            return _source_failed(error, "The task could not be read. No outcome was recorded.")
 
         if task is None:
             raise HarnessError.task_not_found(task_id)
@@ -823,7 +827,19 @@ class TaskCompletionTool:
             raise HarnessError.task_lease_not_held(task_id, "this agent is not holding it")
 
         outcome = self._outcome(args)
-        self._source.release(task, self._worker, outcome)
+        try:
+            self._source.release(task, self._worker, outcome)
+        except Exception as error:  # noqa: BLE001 - its text is not for the model
+            if isinstance(error, HarnessError) and error.code == "task_lease_not_held":
+                # The source's own names the worker that holds the task now.
+                raise HarnessError.task_lease_not_held(
+                    task_id, "this agent is not holding it"
+                ) from None
+            return _source_failed(
+                error,
+                "The outcome could not be stored for certain. Check the task before you "
+                "report it again.",
+            )
 
         return {"task_id": task_id, "state": outcome.state().value}
 
@@ -873,6 +889,17 @@ class TaskCompletionTool:
             raise HarnessError.task_outcome_not_supplied()
 
         return TaskOutcome.parse(supplied)
+
+
+def _source_failed(error: Exception, told: str) -> str:
+    """What the model reads when the task source fails. An error about the task itself
+    is raised as it is; of any other the text goes to the log alone."""
+    if isinstance(error, HarnessError) and (
+        error.code.startswith("task_") or error.code == "call_not_authorized"
+    ):
+        raise error
+    logging.getLogger(__name__).warning("The source of an agent's task failed.", exc_info=error)
+    return told
 
 
 def _expire(records: Iterable[dict[str, Any]], now: float) -> bool:

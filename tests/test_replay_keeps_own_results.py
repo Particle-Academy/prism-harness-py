@@ -1,4 +1,4 @@
-"""The replay keeps each call's own result (G-392).
+"""The replay keeps each call's own result.
 
 The thread view folds a step's consecutive tool result rows into one, and a
 later row's result for the SAME call replaces an earlier one. The same call is

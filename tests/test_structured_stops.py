@@ -1,4 +1,4 @@
-"""A structured turn that stops before its answer (G-395).
+"""A structured turn that stops before its answer.
 
 ``send_structured`` returns a ``StructuredAgentResponse`` on every path. A run
 that stops for a person, or runs out of steps, has no document yet: it says so

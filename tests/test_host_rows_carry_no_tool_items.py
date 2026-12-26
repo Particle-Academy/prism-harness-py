@@ -1,4 +1,4 @@
-"""A host's assistant row without tool calls sends no tool call (G-415).
+"""A host's assistant row without tool calls sends no tool call.
 
 An assistant row can carry provider-native content in ``additional_content``:
 Anthropic ``content_blocks`` and OpenAI ``output_items``, which a client built

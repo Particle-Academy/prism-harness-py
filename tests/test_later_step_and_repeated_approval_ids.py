@@ -1,11 +1,12 @@
-"""Two more approval pairing rules (G-392).
+"""Two more approval pairing rules.
 
 1. An earlier parked step followed by a later tool-call step: each gated call
-   of the earlier step with no result of its own gets one denial, "Tool call
-   was not run because a later step replaced it", written once. A decision
-   for the earlier step never runs anything.
+   of the earlier step with no result of its own gets one outcome, written
+   once. The application recorded the step, so the call may have run. A
+   decision for the earlier step never runs anything.
 2. A step whose approval requests repeat an APPROVAL id runs none of its
-   gated calls; each gets the repeated-id denial.
+   gated calls. The application recorded the step: each reads the reason of a
+   no, or that it may have run.
 
 Entered at the public seam (``send``, ``record_approval``) over steps stored
 as another writer left them; the model is scripted.
@@ -16,12 +17,11 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from test_runtime import a_session, guarded_runtime, once
+from test_runtime import a_session, guarded_runtime, once, refuses_approval
 
 from prism_harness import Session, record_approval
 
-REPEATED = "Tool call was not run because another call in this step has the same id"
-REPLACED = "Tool call was not run because a later step replaced it"
+MAY_HAVE_RUN = "Tool call has no stored result, it may have run"
 
 
 def call(call_id: str, name: str, value: str) -> dict[str, Any]:
@@ -70,12 +70,15 @@ def test_an_earlier_parked_step_replaced_by_a_later_one_is_denied_once(decided: 
 
     for _ in range(3):
         runtime.send(session, "")
-    record_approval(session, "apr_old", True)
+    if decided:
+        record_approval(session, "apr_old", True)
+    else:
+        refuses_approval(session, "apr_old")
     runtime.send(session, "")
 
     assert counts == {"echo": 1}
     found = outcomes(session)
-    assert found["old"] == [REPLACED]
+    assert found["old"] == [MAY_HAVE_RUN]
     assert found["new"] == ["echo:new"]
     # An ungated call is nobody's to deny.
     assert "old-ungated" not in found
@@ -132,12 +135,16 @@ def test_a_step_whose_requests_repeat_an_approval_id_runs_none_of_its_gated_call
             ),
         ]
     )
-    for approved in decisions:
-        record_approval(session, "apr_same", approved, None if approved else "no")
+    for nth, approved in enumerate(decisions):
+        if approved and False in decisions[:nth]:
+            refuses_approval(session, "apr_same")
+        else:
+            record_approval(session, "apr_same", approved, None if approved else "no")
     runtime = guarded_runtime(once([]), counts)
 
     runtime.send(session, "")
     runtime.send(session, "")
 
     assert counts == {}
-    assert outcomes(session) == {"A": [REPEATED], "B": [REPEATED]}
+    text = "no" if False in decisions else MAY_HAVE_RUN
+    assert outcomes(session) == {"A": [text], "B": [text]}

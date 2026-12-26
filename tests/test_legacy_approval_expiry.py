@@ -42,6 +42,8 @@ LEGACY: dict[str, Any] = json.loads(
     (Path(__file__).parent / "fixtures" / "legacy-approvals-0.5.1.json").read_text(encoding="utf-8")
 )
 EXPIRED = "has expired"
+#: What the call reads: these rows do not say that the harness recorded the step.
+MAY_HAVE_RUN = "Tool call has no stored result, it may have run"
 
 
 @pytest.fixture(autouse=True)
@@ -55,7 +57,7 @@ def _no_network(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 def _session() -> Session:
-    directory = tempfile.mkdtemp(prefix="prism-g351-")
+    directory = tempfile.mkdtemp(prefix="prism-legacy-expiry-")
     harness = PrismHarness(
         drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
         stores={"ephemeral": "memory", "durable": "files"},
@@ -155,8 +157,8 @@ def test_expires_the_row_the_released_version_wrote(form: str) -> None:
     assert run.received == []
     assert response.finish_reason == "stop"
     sent = json.dumps(run.requests[0].messages)
-    assert EXPIRED in sent
-    assert "Call the tool again" in sent
+    assert MAY_HAVE_RUN in sent
+    assert EXPIRED not in sent
 
     results = [
         entry
@@ -164,9 +166,7 @@ def test_expires_the_row_the_released_version_wrote(form: str) -> None:
         if row.get("type") == "tool_result"
         for entry in row.get("tool_results", [])
     ]
-    assert len(results) == 1
-    assert results[0]["args"] == {}
-    assert EXPIRED in results[0]["result"]
+    assert results == []
 
     expired = [event for event in run.seen if event.type == "tool_approval_expired"]
     assert len(expired) == 1
@@ -202,7 +202,7 @@ def test_treats_a_marker_it_does_not_recognise_as_none(marker: object) -> None:
     run, _response, _stored = _resume(_stored_row({}, {"arguments_format": marker}), "apr-1")
 
     assert run.received == []
-    assert EXPIRED in json.dumps(run.requests[0].messages)
+    assert MAY_HAVE_RUN in json.dumps(run.requests[0].messages)
 
 
 def test_leaves_a_denied_one_denied() -> None:

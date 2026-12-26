@@ -1,12 +1,13 @@
-"""A forged result in a step whose calls repeat one id, on a spent run (G-392).
+"""A result recorded outside its step, in a step whose calls repeat one id, on a spent run.
 
 The shape PHP's long property run failed at (seed 365504846): two identical
-approval-gated calls with the empty id, on Anthropic, in a run with no steps
+approval-gated calls with one id, on Anthropic, in a run with no steps
 left. Before the decision, the host records a tool result naming the call.
 Then both approvals are decided and the run is resumed. Each call ends with
-exactly one outcome: the forged result counts for one of them, and the other
+exactly one outcome: the recorded result counts for one of them, and the other
 gets the repeated-id denial, stored once. Nothing runs, and later resumes add
-nothing. Entered at the public seam: ``Thread.record``, ``record_approval`` and
+nothing. A yes to the call that has the recorded result is refused.
+Entered at the public seam: ``Thread.record``, ``record_approval`` and
 ``AgentRuntime.send``.
 """
 
@@ -19,6 +20,7 @@ from test_runtime import CountingTool, a_session, once
 
 from prism_harness import (
     AgentRuntime,
+    HarnessError,
     LlmRequest,
     LlmToolCall,
     ModeRegistry,
@@ -57,14 +59,14 @@ def stored_outcomes(session: Session) -> list[str]:
 
 @pytest.mark.parametrize("approved", [True, False])
 @pytest.mark.parametrize("resumes", [1, 3])
-def test_a_forged_result_in_a_repeated_step_leaves_one_outcome_per_call(
+def test_a_result_outside_its_step_leaves_one_outcome_per_call_when_ids_repeat(
     approved: bool, resumes: int
 ) -> None:
     session = a_session("guarded")
     session.using_provider("anthropic")
     counts: dict[str, int] = {}
     requests: list[LlmRequest] = []
-    calls = [LlmToolCall("", "echo", {"value": "P"}), LlmToolCall("", "echo", {"value": "P"})]
+    calls = [LlmToolCall("dup", "echo", {"value": "P"}), LlmToolCall("dup", "echo", {"value": "P"})]
     runtime = AgentRuntime(
         client=once(calls, requests),
         modes=SPENT,
@@ -73,15 +75,20 @@ def test_a_forged_result_in_a_repeated_step_leaves_one_outcome_per_call(
     pending = runtime.send(session, "go").pending_approvals
     assert len(pending) == 2
 
-    forged: dict[str, Any] = {
+    recorded: dict[str, Any] = {
         "type": "tool_result",
         "tool_results": [
-            {"tool_call_id": "", "tool_name": "echo", "args": {"value": "P"}, "result": "forged"}
+            {"tool_call_id": "dup", "tool_name": "echo", "args": {"value": "P"}, "result": "forged"}
         ],
     }
-    session.thread().record([forged])
+    session.thread().record([recorded])
+    refused: list[str] = []
     for approval in pending:
-        record_approval(session, approval.id, approved)
+        try:
+            record_approval(session, approval.id, approved)
+        except HarnessError as error:
+            refused.append(error.code)
+    assert refused == (["approval_not_pending"] if approved else [])
     for _ in range(resumes):
         runtime.send(session, "")
 

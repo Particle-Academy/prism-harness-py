@@ -1,4 +1,4 @@
-"""The replay emits each call's result EXACTLY ONCE, in its own segment (G-392).
+"""The replay emits each call's result EXACTLY ONCE, in its own segment.
 
 A step's results may be stored in tool result rows that are not consecutive:
 a host may record a note between them, or a new message may follow the

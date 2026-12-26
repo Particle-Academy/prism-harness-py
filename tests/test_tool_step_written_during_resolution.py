@@ -1,4 +1,4 @@
-"""A step with tool calls written while an approved call runs (G-392, G-404).
+"""A step with tool calls written while an approved call runs.
 
 The writer may be the host (``Thread.record``) or another run on the same
 session (its own loop records its step). Resolution writes the results it
@@ -131,5 +131,12 @@ def test_the_call_that_ran_keeps_its_result_and_the_later_call_its_own(
         if message["type"] == "tool_result"
         for entry in message["tool_results"]
     ]
-    assert ("c1", "a", "echo:a") in replayed
+    # The result goes under the id its own call has in the request.
+    [sent] = [
+        call["id"]
+        for message in last.messages
+        for call in message.get("tool_calls") or []
+        if call["arguments"] == {"value": "a"}
+    ]
+    assert (sent, "a", "echo:a") in replayed
     assert not any(value == "b" and result == "echo:a" for _, value, result in replayed)

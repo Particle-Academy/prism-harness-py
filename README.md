@@ -21,11 +21,11 @@ harness = PrismHarness(
 )
 
 session = harness.for_(Participant("User", 7)).session("support")
-session.using_mode("plan").using_model("claude-sonnet-4-5")
+session.using_mode("plan").using_model("claude-sonnet-5-5")
 
 
 def advance(live):
-    live.begin_run("run-1", "plan", "anthropic", "claude-sonnet-4-5")
+    live.begin_run("run-1", "plan", "anthropic", "claude-sonnet-5-5")
 
 
 session.lock(advance)  # whatever must not happen twice
@@ -73,6 +73,13 @@ request or logical state change. Reads may physically purge expired entries,
 exactly as an ordinary store read does. Explicit state writes during resolution
 refuse.
 
+A named agent keeps its own copy of its modes, made when the agent is first
+used. A later change to the configuration or to the application's other modes
+does not reach it. A tool that now needs approval keeps running without it
+there. Change such a mode with `modes.for_agent("support").replace(name, mode,
+owner, owner)`, where `owner` is the label the mode has now; that change counts
+from the next call.
+
 The mode list is the ceiling for named and legacy sessions. Caller-supplied
 names narrow it; omitting names uses the mode's full list, and an explicit empty
 list offers no tools. A requested `*` selects the mode's ceiling. Other names
@@ -106,19 +113,65 @@ ParticipantRef requires a registered ParticipantAdapters actor resolver; child
 construction retains its parent's bound actor. Plain Participant values continue
 to work.
 
+The offer policy is asked when a run begins and again right before each call,
+whether the call needed an approval or not. If it then says no, the call does not
+run and the model reads `Not run: {tool} is not available to this run`. The call
+policy is asked right before each call too. Both see the session as it is at that
+moment, its mode included. If a policy raises, the run ends with that error, the
+call does not run, and an approval it had stays recorded. A tool that a provider
+or factory handed out for the run is not looked up again.
+
+A tool of yours that calls another guarded tool inside its own `handle()` is only
+partly covered: the inner call asks that tool's call policy, but neither its
+offer policy nor the mode, and no person. If that policy raises an error, the
+model reads `The tool failed: ` and that error's message for your tool.
+
+A cap belongs to one `RunLedger`: a run you start with a new ledger starts the
+count again, also in the same session. The limits you declare for a subagent
+hold for the run its parent starts.
+
+A subagent takes the provider and the model set on its parent's session with
+`using_provider()` and `using_model()`. A default from `AgentRuntime`'s `config`
+is not passed on: the subagent's request then says `unknown`. Set both on the
+session before a run that may call a subagent. Under a named agent, a subagent
+that has run before keeps the provider and model it was given last, also when the
+parent's session no longer names them. When a session's short-lived state is
+lost, its next run uses the configured default provider and model.
+
+When a subagent fails, the model that called it does not read the error's
+message. The child's own run record (`session.run()`) and its `RunFailed` event
+keep it.
+
 ## Resolved, never held
 
 A server handles a request and moves on, so a session cannot be an object kept
 in memory the way a single-process agent's is. Every call rebuilds one from a
 store, which is what makes a fresh worker see the same mode, model and
-conversation as the request that set them.
+conversation as the request that set them. All workers of a session must use the
+same durable store: without it, a worker can miss a mode that another worker
+switched.
 
 ## The two halves
 
 | Slot | Holds | Losing it means |
 |---|---|---|
-| `ephemeral` | active mode, selected model, run bookkeeping | falls back to a default |
-| `durable` | threads, stored capabilities | work is gone |
+| `ephemeral` | selected model and provider, run bookkeeping, active mode | the mode is kept, the rest falls back to a default |
+| `durable` | threads, stored capabilities, a copy of the active mode | work is gone |
+
+The mode is written to both. A run that finds the `ephemeral` state gone goes on
+in the mode that was set, also for an approval that is still open. If that mode is
+no longer configured, the run fails with `mode_not_configured`, and if the durable
+store cannot be read, it fails before anything runs. A chat from an earlier
+version is covered once it has had one run with this version. `forget()` removes
+the mode from both; the next run then uses the default mode. One entry stays in
+the `durable` store and says that the mode was forgotten. The entry holds the
+session's key as the store writes it, and nothing of the conversation. Without a
+named agent, that key contains the participant's id and the scope in readable
+form.
+
+`using_mode()` raises an error when a store cannot write the change. The new
+mode can already be in use then: set the mode you want again before the next
+run.
 
 **A store that reports itself volatile is REFUSED for the durable slot**, at the
 moment a session is opened. That is the guard the package exists for: a cache is
@@ -143,6 +196,10 @@ resolve the same session**.
 and writing the new messages as one operation. Two turns landing concurrently
 would otherwise both read position 4 and both write position 5, silently losing
 a message — the race the reference tracks as prism-harness#2.
+
+Whoever can write an assistant message with tool calls and approval requests
+decides what a later approval runs. Never build such a message from client input
+or from an imported transcript.
 
 ## Attachments
 
@@ -300,6 +357,10 @@ The step, cost, and assistant response are recorded before the error is raised.
 Tools requested by that response are refused, with no pending approval authority,
 so approving or resuming later cannot execute them. A new turn can still be sent.
 
+When an error ends a turn after tool calls were started,
+`getattr(error, "harness_started_calls", "")` names them. From Python 3.11 it is
+also a note, so a traceback shows it.
+
 ## Approvals
 
 A mode names the tools a person must approve:
@@ -334,50 +395,101 @@ if response.finish_reason == "awaiting_approval":
     runtime.send(session, "")
 ```
 
-On resume the approved calls run once and denied calls return their reason, and
-then the model continues. The model is not asked to make the calls again. A
-pending call with no decision is refused with "No approval response provided".
-A call that has a result never runs again. Who may approve is your application's
-decision: authorize before calling `record_approval()`.
+On resume the harness runs the approved calls that have no stored result and no
+stored start. A denied call returns its reason, or `User denied tool execution`
+when it has none, and then the model continues. A result your application stores
+for it after that is kept in the thread but not sent for that call. The model is
+not asked to make the calls again. A pending call with no decision is refused with
+`No approval response provided`. Who may approve is your application's decision:
+authorize before calling `record_approval()`.
 
-Each call is decided by its own approval, and every approval-gated call ends
-with exactly one recorded outcome:
+Only `True` approves; any other value is a denial. A denial is final.
+`record_approval()` raises a `HarnessError` with the code `approval_not_pending`
+and records nothing for an approval that was denied before, for a first approval
+that comes after the call already has a result, and for a denial that comes too
+late: the call was approved and has already started, or has a result. When two
+approval ids ask about the same call, such a late decision can be recorded
+without an error; it runs nothing. A decision for an approval id that was never
+asked is refused with the same error. Record the step with its question before
+the decision. A denial whose id differs from the asked one only by spaces or
+invisible characters at its ends, or is written as another form of the same
+number, counts for that question.
 
-- **Repeated ids are denied.** If the paused step holds two tool calls with the
-  same call id (an empty id counts), or two approval requests name the same
-  call or share one approval id, none of the step's approval-gated calls runs,
+Each call is decided by its own approval:
+
+- **A call whose answer is not clear does not run.** If the paused step holds
+  two tool calls with the same call id, none of its approval-gated calls runs,
   whatever was decided. Each gets `Tool call was not run because another call in
-  this step has the same id`. Some providers give every call to one function
-  the same id, so asking one tool twice in one step does this.
+  this step has the same id`. A call also does not run when it is not clear
+  which answer belongs to it, or when an answer stored for its step cannot be
+  read. A stored question that names no call of its step stops it too, unless an
+  earlier step asked first under the same approval id. One about a call of an
+  earlier step does so only until it is answered; an answer stored after a later
+  user or assistant message comes too late for that. The model reads the reason.
+- **Several calls without an id ask nobody.** If a reply holds more than one call
+  without an id, those that need approval do not run, and the model reads that
+  it can call the tool again in a reply of its own.
 - **A replaced step runs nothing.** A paused step is replaced when a later step
   with tool calls is recorded after it, or when your application records a user
-  or assistant message on the thread (through `Thread.record`) while the
-  approval is pending. Each of its approval-gated calls without a result gets
-  `Tool call was not run because a later step replaced it`, once, in a row
-  marked `harness_replaced_step`; a decision recorded for it is kept and runs
-  nothing. Messages the runtime itself records in the run, such as the model's
-  answer after a resume, never replace a step.
+  or assistant message on the thread (through `Thread.record`). The harness
+  checks this again right before each call starts. Each approval-gated call
+  without a result then gets `Tool call was not run because a later step
+  replaced it`, once; a decision recorded for it is kept and runs nothing. If a
+  person refused the call, the model reads the refusal instead of that text.
+  Messages the runtime itself records in the run, such as the model's answer
+  after a resume, never replace a step. Neither does the text you send with the
+  next turn: an approved call runs first, then that text is stored.
+- **To stop a call for certain, record a denial for it.** A message recorded
+  after a call has started does not stop that call. `record_approval(session,
+  approval_id, False)` also works while another worker is resuming the step: it
+  stops the call, or raises `approval_not_pending` when the call has already
+  started. A denial that stands in a `tool_result` row on the row itself,
+  together with the id of the call, stops the call, but when the row holds no
+  `result` and no list, the model reads an empty result instead of the reason.
+  Give the denial with `record_approval()`.
 - **Record decisions before messages.** If your application records user or
   assistant messages while an approval is pending, record every decision first
   and resume, then record the message.
 - **Results answer their own step.** Every result row the harness writes names
   the step it answers (`harness_answers_step`). A result counts only for that
   step, even when another step was recorded while a call ran, and a mark a host
-  writes on its own row is ignored. Neither mark is sent to the model.
-- **A started call reads interrupted.** Just before an approved call runs, the
-  harness records that it started (`harness_started`). A started call with no
-  result, because the store failed after the tool ran, the process stopped or
-  the call is still running, is answered `Tool call was interrupted, it may
-  have run` in the history sent to the model. That answer is never stored: the
-  call's own result, when it lands, is its one stored outcome. It is never run
-  again, and it may already have had its effect; a new approval is a new call.
-- **The decision is read again when the call starts.** If the decision that
-  stands for its approval is no longer an approve at that moment, the call does
-  not run and reads `Not run: this call is not the one that was approved, or it
-  is no longer open.`
+  writes on its own row is ignored. Neither mark is sent to the model. Give the
+  result the id of the call it is for. A result under an id that no call has does
+  not count, and an approved call then still runs. A result without a call id
+  in a row of a type the harness does not know stops nothing, and neither does a
+  result in a `system`, `tool_approval_request` or `tool_approval_response` row:
+  store results in a `tool_result` row. Store a result only under the id of a
+  call in the conversation. With one that names no call, prism-ai-core 0.13.0 or
+  later refuses each later OpenAI Responses or Anthropic request with
+  `unresolved_tool_result`. Start a new session then.
+- **A started call reads that it may have run.** Just before an approved call
+  runs, the harness records that it started (`harness_started`). A started call
+  with no result, because the store failed after the tool ran, the process
+  stopped or the call is still running, is answered `Tool call has no stored
+  result, it may have run` in the history sent to the model. That answer is
+  never stored as the result of a started call: the call's own result, when it
+  lands, is its one stored outcome.
+- **The decision is read again when the call starts.** If a denial was recorded
+  since, the call does not run, and the model reads its reason.
+- **Steps your application records itself.** The harness cannot know whether your
+  application ran a call of such a step, so the model reads that it may have
+  run where the harness did not run it and no person decided, unless a person
+  was asked and the tool still needs approval, or the step repeats a call
+  unchanged that was still waiting for a person.
+- **Approvals stored before an update to 0.5.5.** Some of them no longer run
+  their call; see the changelog. Record every decision with `record_approval()`:
+  a step and its approval that are both written with `thread().record()` do not
+  run the call. An approval stored that way for a step that 0.5.4 or later stored
+  still runs the call. Never build such a row from client input: check who may
+  approve first.
 - **An empty send continues the turn's step count.** A resume counts the steps
   the turn has taken since its user message, so a run that ended
   `budget_exhausted` stays out of steps however many empty sends follow.
+
+If your own store writes inside a database transaction of your app, do not call
+the session inside that transaction: if it is rolled back, the stored start of an
+approved call is lost, and the call can run again. Call it after the commit. The
+stores in this package are not affected.
 
 ## Task lists
 
@@ -401,9 +513,10 @@ methods: `claim`, `release`, `pending` and `find`. `find` is on the contract
 because `release` takes a task while every caller outside the loop — a tool, an
 HTTP route, a worker resuming after a restart — holds only an id.
 
-A lease must be a finite number of seconds greater than zero. A zero or negative
-one is refused rather than clamped: it would expire the instant it was granted,
-so the claim it should protect would be stealable by the next caller.
+A lease must be a whole number of seconds greater than zero. Anything else is
+refused rather than clamped or rounded. A zero or negative lease would expire
+the instant it was granted, so the claim it should protect would be stealable by
+the next caller.
 
 `claim()` is **one call**, not a read followed by a mark: the read that picks the
 task and the write that takes it happen inside one store lock, so two workers get
@@ -467,9 +580,48 @@ plain WSGI application write `asyncio.run` around a dictionary lookup.
 - **`FileSessionStore`** — durable. Payload writes remain atomic. Cross-process
   local locks follow [decision 0022](https://github.com/Particle-Academy/prism-parity/blob/main/docs/decisions/0022-local-file-lock-ownership.md):
   a complete nonce-bound owner directory is published atomically; TTL expiry
-  never proves that a live holder died. Recovery requires a matching established
-  native boot/PID realm and a proven dead or explicitly released owner. Local
+  never proves that a live holder died. A lock is taken over only when its owner
+  is explicitly released or proven dead: its PID is gone in the same system
+  start and PID namespace, or the machine's own records show that the owner
+  belonged to an earlier start of this machine. On Linux its PID must then be
+  gone as well. Those records are the Windows
+  System event log and the systemd journal (`journalctl --list-boots`). Local
   filesystems on one host only; SMB/NFS are unsupported.
+
+  The records are read only when a lock names another start. That first lookup
+  usually takes a second or two and is given up after 10 seconds, so one save can
+  take that much longer than the wait it asked for. Other saves in the same
+  process keep to their own wait meanwhile. A lookup that fails leaves the lock
+  held and is repeated after a minute at the earliest.
+
+  A restart is recognized only on the machine itself. A lock from before a
+  restart stays held on macOS, in every container and WSL2 distribution, in a
+  systemd service with `ProtectKernelTunables=yes`, and for a Linux user who
+  cannot read the system journal. On any Linux machine it also stays held while
+  another process uses the owner's old PID, which is most likely for services
+  started at boot. This check protects a live owner in a container that shares the
+  host's PID namespace but has a `boot_id` of its own, as LXC can set up.
+
+  Not supported, because a live owner can then be taken for one from an earlier
+  start: sharing the folder between a machine and a copy of it made while it ran
+  (a clone, a snapshot or a restored backup).
+
+  Recovery after a real restart was tested on one Linux system, a Debian 12
+  virtual machine. Not tested: a real Windows restart, hibernation, Fast Startup,
+  LXC and macOS.
+
+  A `session_locked` error from this store says what is known of the owner in
+  `lock_owner`, which is `None` when no owner was established:
+
+  - `running`: a process with the owner's PID runs on this machine. Usually it is
+    the owner; retry later. After a crash it can be an unrelated process that got
+    the same PID.
+  - `unproven`: the owner may be alive where this process cannot see it, or its
+    record is unreadable.
+
+  If either does not go away, stop every process that uses the store's folder, on
+  every machine and in every container, then move the one `.json.lock` directory
+  out of the folder. The data files beside it are not part of the lock.
 
   State readers close their handles before decoding the document. On Windows,
   replacement of a state file can fail while another process holds it open,
@@ -509,3 +661,9 @@ plain WSGI application write `asyncio.run` around a dictionary lookup.
 Implement `SessionStore` for anything else, and declare your own `durability()`:
 only you know whether your Redis is persistent or a disposable cache, and that
 declaration is an assertion about your infrastructure, not a preference.
+
+Its `with_lock()` must keep out every other process that opens the same store for
+as long as the callback runs. `ttl_seconds` is only for a holder that has died:
+the lock must not end while the callback runs, however long that takes.
+
+Give each key its own lock: the harness takes a second lock inside the first.

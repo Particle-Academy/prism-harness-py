@@ -1,10 +1,10 @@
-"""An approved call whose result could not be recorded never runs again (G-392).
+"""An approved call whose result could not be recorded never runs again.
 
 The store fails once, while the resume records the results of the approved
 calls it ran. The resume fails loudly. No later resume runs the call again:
 before it runs, the harness records that the call was started, and a call
-recorded as started that has no result is answered "Tool call was
-interrupted, it may have run" in the history sent to the model, and that
+recorded as started that has no result is answered "Tool call has no
+stored result, it may have run" in the history sent to the model, and that
 answer is never stored. Entered at the public seam; the model is
 scripted.
 """
@@ -16,10 +16,15 @@ from typing import Any
 import pytest
 from test_runtime import a_session, guarded_runtime, once
 
-from prism_harness import LlmRequest, LlmToolCall, Session, record_approval
-from prism_harness.thread import Thread
+from prism_harness import (
+    FileSessionStore,
+    LlmRequest,
+    LlmToolCall,
+    Session,
+    record_approval,
+)
 
-STARTED = "Tool call was interrupted, it may have run"
+STARTED = "Tool call has no stored result, it may have run"
 
 
 def results(session: Session, value: str) -> list[str]:
@@ -56,20 +61,20 @@ def test_a_call_whose_result_write_failed_is_never_run_again(
     approval = runtime.send(session, "go").pending_approvals[0].id
     record_approval(session, approval, True)
 
-    native = Thread.record
+    native = FileSessionStore.put
     failed: list[bool] = []
 
-    def record(self: Thread, messages: Any, *args: Any, **kwargs: Any) -> Any:
+    def put(self: FileSessionStore, key: str, payload: dict[str, Any], *args: Any) -> None:
         if not failed and any(
-            m.get("type") == "tool_result"
-            and any(e.get("result") == "echo:P" for e in m.get("tool_results", []))
-            for m in messages
+            e.get("result") == "echo:P"
+            for entry in payload.get("messages", [])
+            for e in entry["message"].get("tool_results", [])
         ):
             failed.append(True)
             raise OSError("the store refused the write")
-        return native(self, messages, *args, **kwargs)
+        native(self, key, payload, *args)
 
-    monkeypatch.setattr(Thread, "record", record)
+    monkeypatch.setattr(FileSessionStore, "put", put)
     with pytest.raises(OSError):
         runtime.send(session, "")
     for _ in range(resumes):
@@ -91,18 +96,20 @@ def test_a_started_call_in_a_replaced_step_reads_interrupted_not_replaced(
     runtime = guarded_runtime(once([LlmToolCall("p", "echo", {"value": "P"})], requests), counts)
     approval = runtime.send(session, "go").pending_approvals[0].id
     record_approval(session, approval, True)
-    native = Thread.record
+    native = FileSessionStore.put
     failed: list[bool] = []
 
-    def record(self: Thread, messages: Any, *args: Any, **kwargs: Any) -> Any:
+    def put(self: FileSessionStore, key: str, payload: dict[str, Any], *args: Any) -> None:
         if not failed and any(
-            any(e.get("result") == "echo:P" for e in m.get("tool_results", [])) for m in messages
+            e.get("result") == "echo:P"
+            for entry in payload.get("messages", [])
+            for e in entry["message"].get("tool_results", [])
         ):
             failed.append(True)
             raise OSError("the store refused the write")
-        return native(self, messages, *args, **kwargs)
+        native(self, key, payload, *args)
 
-    monkeypatch.setattr(Thread, "record", record)
+    monkeypatch.setattr(FileSessionStore, "put", put)
     with pytest.raises(OSError):
         runtime.send(session, "")
     session.thread().record([{"type": "user", "content": "Hurry."}])

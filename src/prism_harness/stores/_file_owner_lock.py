@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, TypedDict, cast
 
 from prism_harness.errors import HarnessError
+from prism_harness.stores._file_lock_boot_history import owner_boot
 from prism_harness.stores._file_lock_identity import (
     LockIdentity,
     native_identity,
@@ -214,11 +215,24 @@ def _inspect(lock: Path, local: LockIdentity | None) -> str:
             if not stat.S_ISREG(details.st_mode) or details.st_size > 4096:
                 return "held"
         owner = parse_owner(read_owner_bytes(path), path.name)
-        # Do not consult a foreign or unknown PID realm, even if released.
-        if owner is None or local is None or not same_identity(owner["identity"], local):
+        if owner is None or local is None:
             return "held"
-        if not owner["released"] and not pid_is_dead(owner["pid"]):
+        # Anything the machine's records do not show may be alive elsewhere.
+        identity = owner["identity"]
+        boot = "current" if same_identity(identity, local) else owner_boot(identity, local)
+        if boot == "unknown":
             return "held"
+        # The PID realm must match BEFORE the first liveness probe.
+        if boot == "current" and identity["pid_namespace"] != local["pid_namespace"]:
+            return "held"
+        # On Linux an "earlier" owner can still live: a container in this PID
+        # namespace with a boot_id of its own. A reused PID holds the lock too.
+        if (
+            (boot == "current" or local["platform"] == "linux")
+            and not owner["released"]
+            and not pid_is_dead(owner["pid"])
+        ):
+            return "running"
         # Windows may still hold the proven stale owner's temporary file open.
         # Cleanup must share inspection's held classification and wait budget.
         clean_owner(lock, owner, temporary)
@@ -332,7 +346,7 @@ def with_file_owner_lock(
         raise RuntimeError("Lock publication must stay inside its parent")
     deadline = time.monotonic() + wait
     candidate.mkdir()
-    published = False
+    published = last = False
     try:
         with (candidate / _name(owner)).open("xb") as stream:
             stream.write(_payload(owner))
@@ -371,10 +385,16 @@ def with_file_owner_lock(
                     + str(lock)
                     + "; stop_old_workers_then_inspect_and_archive",
                 )
-            if state == "retry" and time.monotonic() < deadline:
+            # A dead owner removed at the deadline leaves a free lock: try it once more.
+            if state == "retry" and (time.monotonic() < deadline or not last):
+                last = time.monotonic() >= deadline
                 continue
             if time.monotonic() >= deadline:
-                raise HarnessError.session_locked(key, wait)
+                if state == "retry":
+                    raise HarnessError.session_locked(key, wait)
+                raise HarnessError.session_lock_owned(
+                    wait, "running" if state == "running" else "unproven"
+                )
             time.sleep(0.025)
     finally:
         if not published:

@@ -1,4 +1,4 @@
-"""A running call's outcome, and copies of a paused step (G-392, G-404, G-408).
+"""A running call's outcome, and copies of a paused step.
 
 1. An approved call that runs past the resolution lock's ttl keeps the lock:
    a second resume from inside the call is refused, and a step with tool
@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import tempfile
 import time
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -103,13 +104,19 @@ def test_a_call_running_past_the_lock_ttl_keeps_the_lock_and_its_one_outcome(
     refused: list[str] = []
     runtime_box: list[AgentRuntime] = []
     real_time, real_monotonic = time.time, time.monotonic
+    clock_read: list[str] = []
+    read_while_it_ran: list[int] = []
+
+    def later(which: str, real: Callable[[], float]) -> float:
+        clock_read.append(which)
+        return real() + 10_000
 
     class LongTool(CountingTool):
         def handle(self, args: dict[str, Any]) -> Any:
             if args.get("value") == "a":
                 # The call outlives the lock's ttl (300 s by default).
-                monkeypatch.setattr(time, "time", lambda: real_time() + 10_000)
-                monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + 10_000)
+                monkeypatch.setattr(time, "time", lambda: later("time", real_time))
+                monkeypatch.setattr(time, "monotonic", lambda: later("monotonic", real_monotonic))
                 session.thread().record(
                     [
                         {
@@ -133,6 +140,7 @@ def test_a_call_running_past_the_lock_ttl_keeps_the_lock_and_its_one_outcome(
                     runtime_box[0].send(session, "")
                 except HarnessError as error:
                     refused.append(error.code)
+                read_while_it_ran.append(len(clock_read))
             return super().handle(args)
 
     runtime = AgentRuntime(
@@ -152,6 +160,10 @@ def test_a_call_running_past_the_lock_ttl_keeps_the_lock_and_its_one_outcome(
         runtime.send(session, "")
 
     assert refused == ["session_locked"]
+    # The file store of the conversation read the moved clock while the call ran. No
+    # session lock here ends by the clock, so this one cannot run out.
+    [reads] = read_while_it_ran
+    assert reads > 0
     found = outcomes(session)
     assert set(found["a"]) == {"echo:a"}
     assert REPLACED not in found["a"]

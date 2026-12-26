@@ -1,4 +1,4 @@
-"""The step budget holds across any number of empty resumes (G-392).
+"""The step budget holds across any number of empty resumes.
 
 A resume continues the paused run's step count. A run that ends
 ``budget_exhausted`` after resolving its approvals stays spent: further empty

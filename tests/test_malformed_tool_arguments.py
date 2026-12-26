@@ -304,8 +304,9 @@ def _resume_stored(stored: Any) -> dict[str, Any]:
 def test_refuses_an_approved_stored_call(stored: Any, no_network: None) -> None:
     outcome = _resume_stored(stored)
 
+    # The application recorded the step, so it may have run the call itself.
     assert outcome["received"] == []
-    assert "Not run: the arguments for lookup are not a JSON object." in json.dumps(
+    assert "Tool call has no stored result, it may have run" in json.dumps(
         outcome["requests"][0].messages
     )
 

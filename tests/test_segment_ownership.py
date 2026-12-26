@@ -1,11 +1,10 @@
-"""A result counts only for the calls of the step whose segment it sits in
-(G-392).
+"""A result counts only for the calls of the step whose segment it sits in.
 
 A step's segment is the tool result rows after it, up to the next step with
 tool calls. Inside a segment a result ends the first unanswered call with the
 same parsed arguments, then the same id and tool name, then the same id. It
 never ends another step's call, so an earlier step's unanswered gated calls
-get the replaced-step denial, and a call whose own result was recorded with
+read that they may have run, and a call whose own result was recorded with
 different arguments never runs again. Entered at the public seam over stored
 rows; the model is scripted.
 """
@@ -14,11 +13,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from test_runtime import a_session, guarded_runtime, once
+from test_runtime import a_session, guarded_runtime, once, refuses_approval
 
 from prism_harness import Session, record_approval
 
-REPLACED = "Tool call was not run because a later step replaced it"
+MAY_HAVE_RUN = "Tool call has no stored result, it may have run"
 
 
 def step(call_id: str, value: str, approval: str) -> dict[str, Any]:
@@ -74,14 +73,14 @@ def test_a_newest_calls_result_stored_with_other_arguments_still_ends_it() -> No
             result("a", "redacted", "echo:X"),
         ]
     )
-    record_approval(session, "apr_2", True)
+    refuses_approval(session, "apr_2")
     runtime = guarded_runtime(once([]), counts)
 
     for _ in range(3):
         runtime.send(session, "")
 
     assert counts == {}
-    assert texts(session).count(REPLACED) == 1
+    assert texts(session).count(MAY_HAVE_RUN) == 1
 
 
 def test_a_result_in_a_later_segment_never_ends_an_earlier_steps_call() -> None:
@@ -102,6 +101,6 @@ def test_a_result_in_a_later_segment_never_ends_an_earlier_steps_call() -> None:
         runtime.send(session, "")
 
     found = texts(session)
-    assert found.count(REPLACED) == 1
+    assert found.count(MAY_HAVE_RUN) == 1
     assert "No approval response provided" in found
     assert counts == {}

@@ -1,10 +1,10 @@
-"""Two pins on the 0.5 line (G-405, G-406).
+"""Two pins on the 0.5 line.
 
-G-405: a structured turn that parks for an approval hands back no document.
+A structured turn that parks for an approval hands back no document.
 The model's text on a tool-calling step is not an answer, so it is never
 checked against the schema or returned as ``structured``.
 
-G-406: a host's user row recorded while the runtime is writing the parked step,
+A host's user row recorded while the runtime is writing the parked step,
 under the run's own id, still supersedes the step. This runtime consults no run
 id for that. Entered at the public seam; the model is scripted.
 """

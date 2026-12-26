@@ -1,4 +1,4 @@
-"""Property tests for approval pairing (G-392 QC).
+"""Property tests for approval pairing.
 
 Generated steps of one to six tool calls whose ids come from a small pool
 (``a``, ``b``, ``c`` and the empty id) so that repeats are common, mixed gated
@@ -18,12 +18,28 @@ Two ways a step reaches a resume, both through the public seam:
 The oracle below is a small, independent model of the rule, never a call into
 the code under test:
 
-- a step whose call ids repeat (the empty id counts), or whose approval
-  requests repeat a ``tool_call_id``, runs NONE of its gated calls, whatever
-  was decided; each gets ``REPEATED``;
+- a live step with more than one call without an id asks nobody and runs
+  NONE of its gated calls; each gets ``again``;
+- a step whose call ids repeat (the empty id counts), or whose approval ids
+  repeat, runs NONE of its gated calls, whatever was decided; each gets
+  ``REPEATED``, in a stored step the text of its own no or ``MAY_HAVE_RUN``;
+- a call with an id of its own that several requests name never runs: it reads
+  the reasons of every denial, or that it may have run when an answer gave none,
+  or that nobody answered. The other calls of its step follow their own answers;
 - otherwise a gated call runs only if its OWN request was approved; a denial
   is its reason; no decision is a refusal;
+- a call of a later step a host records, asked about by nobody, reads
+  ``MAY_HAVE_RUN``: the host may have run it. No other text is stored for it;
+- a call of a stored step or of a copy that nobody was asked about, and one of
+  several calls without an id in a stored step, reads ``MAY_HAVE_RUN``;
+- a deny that comes after an approve under the same approval id is refused once every
+  call its questions name has a result, and nothing of it is stored, except when a
+  question under another approval id asks about the same call: then it is refused or
+  stored. Any other deny is stored;
 - a call that already has a result is done and never runs again.
+
+Beside it, ``texts_in_place`` knows nothing of the rule: it looks only at which
+text stands under which call of every request.
 
 Every call carries a unique token in its arguments, so the test can tell which
 call ran even when ids repeat.
@@ -42,9 +58,10 @@ import functools
 import json
 import os
 import random
+import re
 import socket
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -61,6 +78,7 @@ from prism_harness import (
     MemorySessionStore,
     ModeRegistry,
     Participant,
+    PendingApproval,
     PrismHarness,
     Session,
     ToolRegistry,
@@ -71,6 +89,11 @@ REPEATED = "Tool call was not run because another call in this step has the same
 REPLACED_BY_LATER_STEP = "Tool call was not run because a later step replaced it"
 NO_DECISION = "No approval response provided"
 DEFAULT_DENIAL = "User denied tool execution"
+MAY_HAVE_RUN = "Tool call has no stored result, it may have run"
+AGAIN = (
+    "Not run: this step has more than one call without an id. "
+    "Call echo again, in a reply of its own."
+)
 
 ID_POOL = ("a", "b", "c", "")
 GATED, UNGATED = "echo", "shout"
@@ -103,7 +126,7 @@ SPENT = ModeRegistry(
     }
 )
 
-#: The rows a host may record while an approval is pending (G-397, G-399),
+#: The rows a host may record while an approval is pending,
 #: the same kinds as prism-harness-ts's generator. ``system`` is drawn twice.
 INSERT_KINDS = (
     "assistant_text",
@@ -115,7 +138,7 @@ INSERT_KINDS = (
     "tool_result",
 )
 
-#: A kind that supersedes the parked step (G-397).
+#: A kind that supersedes the parked step.
 SUPERSEDES = ("assistant_text", "assistant_call", "user")
 
 SCHEMA: dict[str, Any] = {
@@ -165,7 +188,7 @@ class Request:
 
 @dataclass(frozen=True)
 class Insert:
-    """A row recorded between the park and the resume (G-397, G-399)."""
+    """A row recorded between the park and the resume."""
 
     kind: str
     when: str  # before_decision | after_decision
@@ -176,7 +199,7 @@ class Insert:
 
 @dataclass(frozen=True)
 class Later:
-    """A LATER step with tool calls a host records after the park (G-392, G-397).
+    """A LATER step with tool calls a host records after the park.
 
     One call under ``later``, recorded at ``when``; beside an inserted row
     recorded at the same moment, ``order`` says which comes first, so a forged
@@ -211,7 +234,7 @@ class Case:
     #: writes them, for the calls and for the results already present.
     string_arguments: bool = False
     #: A SECOND decision, the opposite of the first, for the first approval
-    #: decided (G-401); with ``second_after_failure``, recorded after a turn
+    #: decided; with ``second_after_failure``, recorded after a turn
     #: that failed before acting on any decision. The first decision stands.
     second: bool = False
     second_after_failure: bool = False
@@ -238,7 +261,7 @@ class Case:
     #: A host's COPY of the paused step that keeps its approval requests and
     #: holds NEW calls under the gated calls' ids (``mixed``: after a call that
     #: is not an object; ``new-only``), recorded at ``copy_when``, or None. An
-    #: approval belongs to the step that first asked for it (G-408).
+    #: approval belongs to the step that first asked for it.
     copy: str | None = None
     copy_when: str = "before_decision"
     #: After the first resume, a later row in the SAME segment holds a result
@@ -674,11 +697,13 @@ class Expected:
     #: The later step's call was ended by a result in its segment.
     later_credited: bool = False
     repeated: bool = False
+    #: Nobody is asked: the step ends as it is taken.
+    unasked: bool = False
 
 
 def during_ungated(case: Case) -> bool:
     """Whether a row is written while the step's ungated call runs, as the
-    step is taken: it replaces that step (G-412)."""
+    step is taken: it replaces that step."""
     return (
         case.during is not None
         and case.during_on == "ungated"
@@ -688,11 +713,11 @@ def during_ungated(case: Case) -> bool:
 
 
 def copied(case: Case) -> bool:
-    """Whether the case records a copy of the paused step (G-408)."""
+    """Whether the case records a copy of the paused step."""
     return case.copy is not None and case.later is None
 
 
-#: Which of two decisions for one approval stands (G-401): ``first`` (the
+#: Which of two decisions for one approval stands: ``first`` (the
 #: first recorded) or ``deny`` (any deny is final).
 DECISION_RULE = "deny"
 
@@ -722,24 +747,72 @@ def standing(case: Case, key: str, decision: str, reason: str | None) -> tuple[s
     return "deny", "second"
 
 
+def may_have_run(case: Case, call: Call) -> bool:
+    """Whether the application may have run this call of its own stored step:
+    nobody was asked about it, or which one was asked about cannot be told."""
+    if case.path == "live" or not case.requests:
+        return False
+    if call.id == "" and sum(c.id == "" for c in case.calls) > 1:
+        return True
+    questions = sum(r.tool_call_id == call.id for r in case.requests)
+    sharing = [c for c in case.calls if c.id == call.id]
+    open_calls = [c for c in sharing if not c.prior]
+    return questions < (len(open_calls) if len(sharing) > 1 else 1)
+
+
+def unclear_answer(case: Case, call: Call) -> str | None:
+    """What the model reads for a call that several requests name, once a person
+    answered one of them: the reasons of every no, else that it may have run.
+    None when that is not the call's case."""
+    asked = {r.approval_id for r in case.requests if r.tool_call_id == call.id}
+    names = [r.tool_call_id for r in case.requests].count(call.id)
+    if case.path == "live" or names < 2 or [c.id for c in case.calls].count(call.id) > 1:
+        return None
+    answered = [case.requests[index] for index in case.decision_order]
+    given = [r for r in answered if r.approval_id in asked and r.decision != "none"]
+    if not given:
+        return None
+    reasons: list[str] = []
+    for approval in dict.fromkeys(r.approval_id for r in case.requests if r.approval_id in asked):
+        no = next((r for r in given if r.approval_id == approval and r.decision == "deny"), None)
+        if no is not None:
+            reasons.append(no.reason or "")
+        elif second_decided(case) == approval:
+            reasons.append("second")
+    return "; ".join(dict.fromkeys(filter(None, reasons))) or MAY_HAVE_RUN
+
+
+def refused_because(case: Case, call: Call) -> str | None:
+    """What the no of the person who refused this call of a stored step says: any
+    deny is final, and the first one stands. None where no question is this
+    call's alone."""
+    own = [r.approval_id for r in case.requests if r.tool_call_id == call.id]
+    if len(own) != 1 or [c.id for c in case.calls].count(call.id) != 1:
+        return None
+    for request in (case.requests[index] for index in case.decision_order):
+        if request.approval_id == own[0] and request.decision == "deny":
+            return request.reason or DEFAULT_DENIAL
+    return "second" if second_decided(case) == own[0] else None
+
+
 def oracle(case: Case) -> Expected:
     ids = [c.id for c in case.calls]
     if case.path == "live":
         # The harness issues one request per gated call, under the call's id.
         asked = [c.id for c in case.calls if c.gated]
+        if ids.count("") > 1:
+            gated = [c.token for c in case.calls if c.gated]
+            return Expected(outcomes=dict.fromkeys(gated, AGAIN), repeated=True, unasked=True)
     else:
         asked = [r.tool_call_id for r in case.requests]
     approvals = [r.approval_id for r in case.requests]
-    repeated = (
-        len(set(ids)) != len(ids)
-        or len(set(asked)) != len(asked)
-        or len(set(approvals)) != len(approvals)
-    )
+    repeated = len(set(ids)) != len(ids) or len(set(approvals)) != len(approvals)
     expected = Expected(repeated=repeated)
     # A user row or an assistant row after the park supersedes the step: each
-    # open gated call gets one replaced-step denial, and nothing runs, whatever
-    # was decided before or after (G-397). A forged result is its call's only
-    # outcome. Any other row changes nothing (G-399).
+    # open gated call gets one outcome, and nothing runs, whatever was decided
+    # before or after: a step the harness recorded was replaced, and the calls of
+    # one the application recorded may have run, unless a person said why not. A forged result is its call's only
+    # outcome. Any other row changes nothing.
     superseded = (
         (case.insert is not None and case.insert.kind in SUPERSEDES)
         or case.later is not None
@@ -748,24 +821,13 @@ def oracle(case: Case) -> Expected:
     )
     if copied(case):
         # The copy's calls have no request of their own: the requests it
-        # repeats belong to the paused step (G-408).
-        gated_ids = [c.id for c in case.calls if c.gated]
-        copy_repeated = len(set(gated_ids)) != len(gated_ids) or (
-            case.path == "stored"
-            and (len(set(asked)) != len(asked) or len(set(approvals)) != len(approvals))
-        )
+        # repeats belong to the paused step, and nobody was asked about these.
         for i, c in enumerate(case.calls):
             if c.gated:
-                expected.outcomes[f"copy{i}"] = REPEATED if copy_repeated else NO_DECISION
-    # The later step is itself superseded by a superseding row recorded after
-    # it; otherwise it is the step a resume resolves, and nobody decided it.
+                expected.outcomes[f"copy{i}"] = MAY_HAVE_RUN
+    # A host recorded the later step and nobody was asked about its call.
     if case.later is not None and case.later.gated:
-        after_it = (
-            case.insert is not None
-            and case.insert.kind in SUPERSEDES
-            and case.later.order == "before_insert"
-        )
-        expected.outcomes["later"] = REPLACED_BY_LATER_STEP if after_it else NO_DECISION
+        expected.outcomes["later"] = MAY_HAVE_RUN
     forged = (
         case.insert.call if case.insert is not None and case.insert.kind == "tool_result" else -1
     )
@@ -791,7 +853,11 @@ def oracle(case: Case) -> Expected:
     for call in case.earlier:
         if call.gated:
             key = f"{call.token}#earlier" if call.token in current else call.token
-            expected.outcomes[key] = f"prior:{call.token}" if call.prior else REPLACED_BY_LATER_STEP
+            alone = sum(c.id == call.id for c in case.earlier) == 1
+            because = (call.reason or DEFAULT_DENIAL) if call.decision == "deny" and alone else None
+            expected.outcomes[key] = (
+                f"prior:{call.token}" if call.prior else because or MAY_HAVE_RUN
+            )
 
     for index, call in enumerate(case.calls):
         if not call.gated:
@@ -802,11 +868,27 @@ def oracle(case: Case) -> Expected:
         if index == forged:
             expected.outcomes[call.token] = f"forged:{call.token}"
             continue
+        said = unclear_answer(case, call)
+        if said is not None:
+            expected.outcomes[call.token] = said
+            continue
+        if superseded and case.path == "stored":
+            expected.outcomes[call.token] = refused_because(case, call) or MAY_HAVE_RUN
+            continue
+        if may_have_run(case, call):
+            expected.outcomes[call.token] = MAY_HAVE_RUN
+            continue
         if superseded:
             expected.outcomes[call.token] = REPLACED_BY_LATER_STEP
             continue
+        if ids.count(call.id) == 1 and asked.count(call.id) > 1:
+            expected.outcomes[call.token] = NO_DECISION
+            continue
         if repeated:
-            expected.outcomes[call.token] = REPEATED
+            stored = case.path == "stored"
+            expected.outcomes[call.token] = (
+                refused_because(case, call) or MAY_HAVE_RUN if stored else REPEATED
+            )
             continue
         if case.path == "live":
             decision, reason = standing(case, call.token, call.decision, call.reason)
@@ -1029,8 +1111,14 @@ def _entries(session: Session) -> list[list[tuple[str, str]]]:
 
 
 def recorded_for(session: Session, tokens: set[str]) -> int:
-    """How many results are stored for calls with these tokens."""
-    return sum(1 for row in _entries(session) for token, _ in row if token in tokens)
+    """How many results are stored for calls with these tokens, without the text
+    for a call that may have run: that one is stored once the step is over."""
+    return sum(
+        1
+        for row in _entries(session)
+        for token, text in row
+        if token in tokens and text != MAY_HAVE_RUN
+    )
 
 
 def most_per_row(session: Session) -> dict[tuple[str, str], int]:
@@ -1055,6 +1143,141 @@ def late(session: Session, approval: str) -> None:
             raise
 
 
+def already_answered(session: Session, approval: str) -> bool:
+    """Whether the thread holds a result for each call this approval was asked
+    for: in the first step that asked, before the next step with calls. Of calls
+    under one id, one has a result when its own token is there often enough, or
+    when there is a result for every one of them."""
+    rows = [entry.message for entry in session.thread().messages()]
+    at = next(
+        i
+        for i, row in enumerate(rows)
+        if any(r["approval_id"] == approval for r in row.get("tool_approval_requests") or [])
+    )
+    held: list[tuple[str, str]] = []
+    for row in rows[at + 1 :]:
+        if row["type"] == "assistant" and row.get("tool_calls"):
+            break
+        for result in row.get("tool_results") or []:
+            text, args = str(result["result"]), result["args"]
+            args = json.loads(args) if isinstance(args, str) else args
+            prefix, _, token = text.partition(":")
+            token = token if prefix in ("prior", "forged") else str(args["token"])
+            held.append((result["tool_call_id"], token))
+    calls: dict[str, list[str]] = {}
+    for call in rows[at]["tool_calls"]:
+        given = call["arguments"]
+        given = json.loads(given) if isinstance(given, str) else given
+        calls.setdefault(call["id"], []).append(str(given["token"]))
+    seen: dict[str, int] = {}
+    answered: list[bool] = []
+    for request in rows[at]["tool_approval_requests"]:
+        own = request["tool_call_id"]
+        place = seen[own] = seen.get(own, -1) + 1
+        if request["approval_id"] != approval:
+            continue
+        tokens = calls.get(own, [])
+        if place >= len(tokens):
+            answered.append(False)
+            continue
+        token = tokens[place]
+        answered.append(
+            held.count((own, token)) > tokens[:place].count(token)
+            or sum(one == own for one, _ in held) >= len(tokens)
+        )
+    return bool(answered) and all(answered)
+
+
+def first_approve(session: Session, approval: str, reason: str | None) -> list[str]:
+    """A first approve is refused only when its call has a result already."""
+    answered = already_answered(session, approval)
+    try:
+        record_approval(session, approval, True, reason)
+    except HarnessError as error:
+        if error.code != "approval_not_pending" or not answered:
+            return [f"8: the first approve for {approval} gave {error.code}, answered: {answered}"]
+    return []
+
+
+def approve_refused(session: Session, approval: str) -> list[str]:
+    """An approve after a deny for the same approval is refused and stores nothing."""
+    before = [entry.message for entry in session.thread().messages()]
+    code = None
+    try:
+        record_approval(session, approval, True, "second")
+    except HarnessError as error:
+        code = error.code
+    if code != "approval_not_pending":
+        return [f"8: an approve after a deny for {approval} gave {code}"]
+    if [entry.message for entry in session.thread().messages()] != before:
+        return [f"8: the refused approve for {approval} stored a row"]
+    return []
+
+
+def every_call_has_a_result(case: Case, approval: str) -> bool:
+    """Whether each call the questions under this approval id name has a result while the
+    decisions are given, known from the case alone: a result stored with the step, or one
+    recorded behind it before the decisions."""
+    done = {at for at, call in enumerate(case.calls) if call.prior}
+    if (
+        case.insert is not None
+        and case.insert.kind == "tool_result"
+        and case.insert.when == "before_decision"
+        and (case.later is None or case.later.order == "after_insert")
+    ):
+        done.add(case.insert.call)
+    named = [
+        {at for at, call in enumerate(case.calls) if call.id == request.tool_call_id}
+        for request in case.requests
+        if request.approval_id == approval
+    ]
+    return bool(named) and all(calls and calls <= done for calls in named)
+
+
+def another_id_asks_too(case: Case, approval: str) -> bool:
+    """Whether a question under another approval id names a call that a question under
+    this one names."""
+    named = {request.tool_call_id for request in case.requests if request.approval_id == approval}
+    return any(
+        request.tool_call_id in named and request.approval_id != approval
+        for request in case.requests
+    )
+
+
+def answers(session: Session, approval: str) -> set[bool]:
+    """The answers stored under this approval id."""
+    return {
+        answer["approved"]
+        for entry in session.thread().messages()
+        for answer in entry.message.get("tool_approval_responses") or []
+        if answer["approval_id"] == approval
+    }
+
+
+def deny(session: Session, case: Case, approval: str, reason: str | None) -> list[str]:
+    """A deny comes too late only after an approve alone under the same approval id, when
+    every call its questions name has a result: it is refused and stores nothing, except
+    when a question under another approval id asks about the same call: then it is refused
+    or stored. Any other deny is stored. Both ways round the opposite is broken."""
+    too_late = answers(session, approval) == {True} and every_call_has_a_result(case, approval)
+    # Known: with a second question about the same call the late deny can be stored
+    # instead of refused. Nothing runs either way.
+    either = too_late and another_id_asks_too(case, approval)
+    before = [entry.message for entry in session.thread().messages()]
+    code = None
+    try:
+        record_approval(session, approval, False, reason)
+    except HarnessError as error:
+        code = error.code
+    if code != ("approval_not_pending" if too_late else None) and not (either and code is None):
+        return [f"8: a deny for {approval} gave {code}, too late: {too_late}"]
+    if code is not None and [entry.message for entry in session.thread().messages()] != before:
+        return [f"8: the refused deny for {approval} stored a row"]
+    if code is None and False not in answers(session, approval):
+        return [f"8: the deny for {approval} is not stored"]
+    return []
+
+
 def check(case: Case) -> list[str]:
     """Run one case and return every invariant it breaks."""
     expected = oracle(case)
@@ -1074,7 +1297,7 @@ def check(case: Case) -> list[str]:
 
         def during(name: str, token: str) -> None:
             # Once, while the first approved (or, ``during_on`` ungated, the
-            # first ungated) call runs (G-392, G-404, G-412). The host writes
+            # first ungated) call runs. The host writes
             # it (no run id); a tool-call step could equally be another run's.
             wanted = GATED if case.during_on == "gated" or not during_ungated(case) else UNGATED
             if case.during is not None and not fired and name == wanted:
@@ -1085,8 +1308,16 @@ def check(case: Case) -> list[str]:
         ungated_tool.during = during
         broken = (
             _check(case, session, runtime, ran, expected)
+            + later_call_read(case, session, runtime, ran, requests, expected)
             + replayed_twice(requests)
             + answered_right_after(requests)
+            + texts_in_place(
+                case,
+                held_steps(session),
+                outcomes_by_token(session),
+                what_was_refused(session),
+                requests,
+            )
         )
         # The step budget holds across every send of the case, empty resumes
         # included: within one turn (since its user row) the model is never
@@ -1111,7 +1342,7 @@ HOST_ONLY = ("later", "inserted", "during")
 
 
 def answered_right_after(requests: list[LlmRequest]) -> list[str]:
-    """Replay invariant (G-412): every request answers each step's tool calls
+    """Replay invariant: every request answers each step's tool calls
     in the turn right after the step, as providers require."""
     broken: list[str] = []
     for number, request in enumerate(requests):
@@ -1138,6 +1369,226 @@ def answered_right_after(requests: list[LlmRequest]) -> list[str]:
                 broken.append(
                     f"replay: request {number} leaves {missing} unanswered right after their step"
                 )
+    return broken
+
+
+def later_call_read(
+    case: Case,
+    session: Session,
+    runtime: AgentRuntime,
+    ran: list[tuple[str, str]],
+    requests: list[LlmRequest],
+    expected: Expected,
+) -> list[str]:
+    """What the model reads of the later step's call once the user writes again.
+
+    Nobody was asked about it, so it says that the call may have run, or shows
+    the stray result where a case holds one. The call never runs.
+    """
+    recorded = any(token == "later" for step in held_steps(session) for _, _, token in step)
+    if case.later is None or not case.later.gated or expected.later_credited or not recorded:
+        return []
+    a_send(runtime, session, "text", "next")
+    messages = requests[-1].messages
+    texts = [
+        [
+            str(entry["result"])
+            for entry in after.get("tool_results") or []
+            if entry["tool_call_id"] == call["id"]
+        ]
+        for message, after in zip(messages, [*messages[1:], {}], strict=True)
+        for call in message.get("tool_calls") or []
+        if call["arguments"] == {"token": "later"}
+    ]
+    right = [[[MAY_HAVE_RUN]], *([[["stray"]]] if case.stray is not None else [])]
+    broken = [] if texts in right else [f"text: the later step's call reads {texts}"]
+    if any(token == "later" for _, token in ran):
+        broken.append("1: the later step's call ran, and nobody was asked about it")
+    return broken
+
+
+#: One call as (id, tool, token).
+Held = tuple[str, str, str]
+
+
+def held_steps(session: Session) -> list[list[Held]]:
+    """The calls of each stored step, in order."""
+    steps: list[list[Held]] = []
+    for entry in session.thread().messages():
+        if entry.message.get("type") != "assistant":
+            continue
+        calls: list[Held] = []
+        for call in entry.message.get("tool_calls") or []:
+            if isinstance(call, dict):
+                arguments = call.get("arguments")
+                if isinstance(arguments, str):
+                    arguments = json.loads(arguments)
+                token = str((arguments or {}).get("token", ""))
+                calls.append((str(call.get("id")), str(call.get("name")), token))
+        if calls:
+            steps.append(calls)
+    return steps
+
+
+def refusals(case: Case) -> dict[str, set[str]]:
+    """What a person's no may say of each call, by its token."""
+    second = second_decided(case)
+    said: dict[str, set[str]] = {}
+    for call in (*case.calls, *case.earlier):
+        if call.decision == "deny":
+            said.setdefault(call.token, set()).add(call.reason or DEFAULT_DENIAL)
+        if case.path == "live" and call.token == second and call.decision == "approve":
+            said.setdefault(call.token, set()).add("second")
+    for request in case.requests:
+        for call in case.calls:
+            if call.id != request.tool_call_id:
+                continue
+            if request.decision == "deny":
+                said.setdefault(call.token, set()).add(request.reason or DEFAULT_DENIAL)
+            if request.approval_id == second:
+                said.setdefault(call.token, set()).add("second")
+    return said
+
+
+def what_was_refused(session: Session) -> tuple[set[str], set[str]]:
+    """The calls a person refused that the harness never recorded as started, by token,
+    and those of them whose own result was recorded after that no. Read from the
+    stored rows alone: the questions, the answers, the start entries, and their
+    order. Without the calls that share an id or a question within their step."""
+    token_of: dict[str, str] = {}
+    refused: set[str] = set()
+    started: set[str] = set()
+    late: set[str] = set()
+    for entry in session.thread().messages():
+        row = entry.message
+        requests = row.get("tool_approval_requests") or []
+        asked = [request["tool_call_id"] for request in requests]
+        for request in requests:
+            call_id = request["tool_call_id"]
+            own = [
+                call["arguments"]
+                for call in row["tool_calls"]
+                if isinstance(call, dict) and call["id"] == call_id
+            ]
+            if len(own) == 1 and asked.count(call_id) == 1:
+                given = json.loads(own[0]) if isinstance(own[0], str) else own[0]
+                token_of.setdefault(request["approval_id"], given["token"])
+            token_of.setdefault(request["approval_id"], "")
+        if mark := row.get("harness_started"):
+            started.add(token_of.get(mark["approval_id"], ""))
+        for answer in row.get("tool_approval_responses") or []:
+            if answer["approved"] is not True:
+                refused.add(token_of.get(answer["approval_id"], ""))
+        for result in row.get("tool_results") or []:
+            kind, _, token = str(result["result"]).partition(":")
+            if kind == "forged" and not entry.harness and token in refused - started:
+                late.add(token)
+    return refused - started - {""}, late
+
+
+#: The text of a result: how it came about, and the token of its call.
+A_RESULT = re.compile(rf"(?:{GATED}|{UNGATED}|prior|forged):(\S+)")
+
+
+def texts_in_place(
+    case: Case,
+    held: list[list[Held]],
+    stored: dict[str, list[str]],
+    refused: tuple[set[str], set[str]],
+    requests: list[LlmRequest],
+) -> list[str]:
+    """Output only: which text stands under each call of each request.
+
+    - Every call has one text.
+    - A result that names a call stands under that call. Two exceptions: one
+      stored with exactly the arguments of an earlier call with the same id
+      stands under that one (``lossy``), unless a person refused it; and one that
+      names a call a person refused, recorded after a later call with its id, may
+      stand under that later call (``forged``).
+    - The stray result names no call. It stands under the only call with its id,
+      or else under a call with its id (or one without an id), once, and only
+      where no other call it could mean reads that it may have run.
+    - Any other text is one stored for the call, or what a person's no says of
+      it, or that it may have run.
+    - A call whose stored outcome is a person's no reads that no.
+    - A call a person refused that never started (``never``) reads neither the stray
+      result nor that a later step replaced it. One whose own result was recorded
+      after the no (``late``) reads what the harness stored for it, or the no.
+    - The last request does not lose the result of a call nobody refused, except to
+      the stray result where no later step stands behind the call.
+    """
+    broken: list[str] = []
+    said_no = refusals(case)
+    never, late = refused
+    decoys = {f"{c.token}-lossy": c.token for c in case.calls if c.lossy}
+    tokens = [token for step in held for _, _, token in step]
+    refused_id = {t: call_id for step in held for call_id, _, t in step if t in said_no}
+    stray_id = case.calls[case.stray].id if case.stray is not None else None
+    ids = [call_id for step in held for call_id, _, _ in step]
+    only = bool(stray_id) and ids.count(str(stray_id)) == 1
+    for number, request in enumerate(requests):
+        read: list[tuple[Held, str]] = []
+        messages = request.messages
+        at = [i for i, m in enumerate(messages) if m.get("tool_calls")]
+        for index, step in zip(at, held, strict=False):
+            after = messages[index + 1] if index + 1 < len(messages) else {}
+            for sent, call in zip(messages[index]["tool_calls"], step, strict=True):
+                texts = [
+                    str(entry["result"])
+                    for entry in after.get("tool_results") or []
+                    if entry["tool_call_id"] == sent["id"]
+                ]
+                if len(texts) != 1:
+                    broken.append(f"text: request {number} says {texts} of {call}")
+                    continue
+                read.append((call, texts[0]))
+        for call, text in read:
+            _, _, token = call
+            named = A_RESULT.fullmatch(text)
+            no = said_no.get(token, set())
+            outcomes = set(stored.get(token, []))
+            if named is not None:
+                right = named[1] in (token, decoys.get(token))
+                if token == "later" and text.startswith("forged:"):
+                    # Never in the place of what the tool gave for the later call.
+                    right = refused_id.get(named[1]) == call[0] and not any(
+                        A_RESULT.fullmatch(outcome) for outcome in outcomes
+                    )
+            elif text == "stray":
+                others = [
+                    other
+                    for other in read
+                    if other[0] is not call
+                    and other[0][1] == GATED
+                    and (stray_id == "" or other[0][0] in (stray_id, ""))
+                ]
+                if only:
+                    right = call[0] == stray_id
+                else:
+                    right = call[0] in (stray_id, "") or stray_id == ""
+                    right = right and not any(t in ("stray", MAY_HAVE_RUN) for _, t in others)
+            else:
+                right = text in outcomes | no | {MAY_HAVE_RUN}
+            alone = tokens.count(token) == 1
+            if token in late and alone:
+                # A person refused it: nothing else says why it did not run.
+                right = text in no | {o for o in outcomes if o.startswith("prior:")}
+            if token in never and alone and text in ("stray", REPLACED_BY_LATER_STEP):
+                right = False
+            if outcomes and outcomes <= no and text not in no:
+                right = False
+            if (
+                number == len(requests) - 1
+                and tokens.count(token) == 1
+                and token not in {*decoys, *decoys.values(), *said_no}
+                and any(A_RESULT.fullmatch(outcome) for outcome in outcomes)
+                and named is None
+                # Without a later step the application's result is read in its place.
+                and not (text == "stray" and call in held[-1])
+            ):
+                right = False
+            if not right:
+                broken.append(f"text: request {number} says {text!r} of {call}")
     return broken
 
 
@@ -1180,6 +1631,34 @@ def replayed_twice(requests: list[LlmRequest]) -> list[str]:
     return broken
 
 
+def _settled_unasked(
+    session: Session,
+    ran: list[tuple[str, str]],
+    gated: list[Call],
+    ungated: int,
+    pending: Sequence[PendingApproval],
+) -> list[str]:
+    """What a step that asks nobody leaves: each gated call has its one
+    outcome, stored once, no approval request is stored, and nothing of it
+    runs."""
+    broken: list[str] = []
+    stored = outcomes_by_token(session)
+    asked = [
+        request
+        for entry in session.thread().messages()
+        for request in entry.message.get("tool_approval_requests") or []
+    ]
+    if pending or asked:
+        broken.append(f"7: a step with several calls without an id asked {pending} {asked}")
+    for token in {c.token for c in gated}:
+        wanted = [AGAIN] * sum(c.token == token for c in gated)
+        if stored.get(token) != wanted:
+            broken.append(f"7: {token} is recorded as {stored.get(token)}, not {wanted}")
+    if len(ran) != ungated:
+        broken.append(f"7: the step ran {ran}, not its {ungated} ungated calls")
+    return broken
+
+
 def _check(
     case: Case,
     session: Session,
@@ -1202,6 +1681,8 @@ def _check(
         ) != sorted(c.token for c in ungated):
             broken.append(f"6: the first step ran {ran}, not exactly the ungated calls")
         pending = first.pending_approvals
+        if expected.unasked:
+            return broken + _settled_unasked(session, ran, gated, len(ungated), pending)
         if [(p.tool_call_id, p.arguments.get("token")) for p in pending] != [
             (c.id, c.token) for c in gated
         ]:
@@ -1223,21 +1704,34 @@ def _check(
                 continue
             approval = approval_of[call.token]
             assert approval is not None
-            record_approval(session, approval, call.decision == "approve", call.reason)
+            if call.decision == "approve":
+                broken += first_approve(session, approval, call.reason)
+            else:
+                broken += deny(session, case, approval, call.reason)
             decided.setdefault(approval, (call.decision, call.reason))
     else:
         store_step(session, case)
         for old in case.earlier:
             if old.gated and old.decision != "none":
-                record_approval(session, f"old_{old.token}", old.decision == "approve", old.reason)
+                if old.decision == "approve":
+                    broken += first_approve(session, f"old_{old.token}", old.reason)
+                else:
+                    broken += deny(session, case, f"old_{old.token}", old.reason)
         insert_between(session, case, "before_decision")
+        refused: set[str] = set()
         for index in case.decision_order:
             request = case.requests[index]
             if request.decision == "none":
                 continue
-            record_approval(
-                session, request.approval_id, request.decision == "approve", request.reason
-            )
+            approve = request.decision == "approve"
+            if approve and request.approval_id in refused:
+                broken += approve_refused(session, request.approval_id)
+            elif approve:
+                broken += first_approve(session, request.approval_id, request.reason)
+            else:
+                broken += deny(session, case, request.approval_id, request.reason)
+            if not approve:
+                refused.add(request.approval_id)
             decided.setdefault(request.approval_id, (request.decision, request.reason))
         for call in gated:
             own = [r.approval_id for r in case.requests if r.tool_call_id == call.id]
@@ -1246,7 +1740,7 @@ def _check(
     denied: set[str] = set()
     if case.second and decided:
         # The opposite of the first decision recorded, for the same approval.
-        # Any deny is final; an approve after a deny records nothing (G-401).
+        # Any deny is final; an approve after a deny records nothing.
         approval, (verdict, _) = next(iter(decided.items()))
         if case.second_after_failure:
             try:
@@ -1255,7 +1749,7 @@ def _check(
                 if error.code != "tool_not_available":
                     raise
             else:
-                broken.append("G-401: a turn asking for an unknown tool did not fail")
+                broken.append("a turn asking for an unknown tool did not fail")
         if verdict == "approve":
             denied.add(approval)
         if case.second_direct:
@@ -1274,8 +1768,10 @@ def _check(
                     }
                 ]
             )
+        elif verdict == "approve":
+            broken += deny(session, case, approval, "second")
         else:
-            record_approval(session, approval, verdict != "approve", "second")
+            broken += approve_refused(session, approval)
     insert_between(session, case, "after_decision")
     before = len(ran)
     resumed = a_send(runtime, session, case.resumes[0], "")
@@ -1287,7 +1783,7 @@ def _check(
     if any(name == UNGATED for name, _ in ran[before:]):
         broken.append("3: a resume ran an ungated call the step had already run")
     # 1. A denied call never runs: with no exemption, a call ran under an
-    # approval for which ANY deny was recorded is broken (G-401).
+    # approval for which ANY deny was recorded is broken.
     denied.update(a for a, (verdict, _) in decided.items() if verdict == "deny")
     for call in gated:
         approval = approval_of.get(call.token)
@@ -1361,15 +1857,17 @@ def _check(
         if copied(case) and c.gated:
             token = f"copy{i}"
             texts = set(stored.get(token, []))
-            if texts != {expected.outcomes[token]} or counts.get(token):
+            # A call with no stored result is judged by what it reads.
+            if (texts and texts != {expected.outcomes[token]}) or counts.get(token):
                 broken.append(
                     f"1/5: the copy's call {token} ran {counts.get(token, 0)}x and is recorded "
                     f"as {sorted(texts)}, the rule says once {expected.outcomes[token]!r}"
                 )
     if case.later is not None and case.later.gated:
         later = set(stored.get("later", []))
+        # With no stored result it is judged by what it reads (later_call_read).
         wanted_later = set() if expected.later_credited else {expected.outcomes["later"]}
-        if later != wanted_later or counts.get("later"):
+        if not later <= wanted_later or counts.get("later"):
             broken.append(
                 f"1/5: the later step's call ran {counts.get('later', 0)}x and is recorded as "
                 f"{sorted(later)}, the rule says once {expected.outcomes['later']!r}"
@@ -1540,6 +2038,243 @@ def test_unset_property_settings_use_the_fast_fixed_set(monkeypatch: pytest.Monk
     assert seeds() == [929]
 
 
+def a_request(*said: tuple[str, str]) -> LlmRequest:
+    """A request with one step of these calls: each token and the text under it."""
+    calls = [
+        {"id": f"sent-{token}", "name": GATED, "arguments": {"token": token}} for token, _ in said
+    ]
+    entries = [{"tool_call_id": f"sent-{token}", "result": text} for token, text in said]
+    return LlmRequest(
+        system_prompt="",
+        messages=[
+            {"type": "assistant", "content": "", "tool_calls": calls},
+            {"type": "tool_result", "tool_results": entries},
+        ],
+        tools=[],
+        provider="test",
+        model="test",
+    )
+
+
+@pytest.mark.parametrize(
+    ("stray", "right", "wrong"),
+    [
+        (None, ("echo:t0", "no-1"), ("echo:t1", "no-1")),
+        (None, ("echo:t0", "no-1"), ("echo:t0", "echo:t0")),
+        (None, ("echo:t0", "no-1"), (MAY_HAVE_RUN, "no-1")),
+        (None, ("echo:t0", "no-1"), ("echo:t0", MAY_HAVE_RUN)),
+        (0, ("echo:t0", "no-1"), ("echo:t0", "stray")),
+        (0, ("echo:t0", "no-1"), ("echo:t0", REPEATED)),
+    ],
+    ids=[
+        "another-calls-result",
+        "one-result-twice",
+        "a-lost-result",
+        "a-lost-no",
+        "a-result-under-a-refused-call",
+        "a-text-nobody-stored",
+    ],
+)
+def test_the_text_check_sees_a_text_under_the_wrong_call(
+    stray: int | None, right: tuple[str, str], wrong: tuple[str, str]
+) -> None:
+    calls = (
+        Call("a", True, "t0", decision="approve"),
+        Call("b", True, "t1", decision="deny", reason="no-1"),
+    )
+    case = Case(seed=0, path="live", calls=calls, stray=stray)
+    held = [[("a", GATED, "t0"), ("b", GATED, "t1")]]
+    stored = {"t0": ["echo:t0"], "t1": ["no-1"]}
+    refused: tuple[set[str], set[str]] = {"t1"}, set()
+
+    def found(texts: tuple[str, str]) -> list[str]:
+        request = a_request(("t0", texts[0]), ("t1", texts[1]))
+        return texts_in_place(case, held, stored, refused, [request])
+
+    assert found(right) == []
+    assert len(found(wrong)) == 1
+
+
+def test_the_text_check_sees_a_result_that_could_mean_two_calls() -> None:
+    calls = (Call("a", True, "t0"), Call("a", True, "t1"))
+    case = Case(seed=0, path="stored", calls=calls, stray=0)
+    held = [[("a", GATED, "t0"), ("a", GATED, "t1")]]
+
+    def found(first: str, second: str) -> list[str]:
+        request = a_request(("t0", first), ("t1", second))
+        return texts_in_place(case, held, {}, (set(), set()), [request])
+
+    assert found(MAY_HAVE_RUN, MAY_HAVE_RUN) == []
+    assert len(found("stray", MAY_HAVE_RUN)) == 1
+
+
+@pytest.mark.parametrize("prior", [False, True], ids=["waiting", "answered"])
+def test_the_approve_check_sees_a_waiting_call_that_is_refused(
+    monkeypatch: pytest.MonkeyPatch, prior: bool
+) -> None:
+    def refuses(_session: Session, approval: str, *_rest: object) -> None:
+        raise HarnessError.approval_answered(approval)
+
+    session = a_session(tempfile.mkdtemp(prefix="prism-harness-approve-check-"))
+    calls = (Call("a", True, "t0", prior=prior), Call("b", True, "t1", prior=True))
+    session.thread().record(stored_rows(calls, [("apr_1", "a"), ("apr_2", "b")], False))
+    monkeypatch.setitem(globals(), "record_approval", refuses)
+
+    assert first_approve(session, "apr_2", None) == []
+    assert len(first_approve(session, "apr_1", None)) == (0 if prior else 1)
+
+
+def one_id_asked_twice(prior: bool) -> Case:
+    """A call with two questions under one approval id: the first answer approves it,
+    the second denies it."""
+    return Case(
+        seed=0,
+        path="stored",
+        calls=(Call("a", True, "t0", prior=prior),),
+        requests=(
+            Request("apr_1", "a", "approve", None),
+            Request("apr_1", "a", "deny", "no-1"),
+        ),
+        decision_order=(0, 1),
+    )
+
+
+@pytest.mark.parametrize("prior", [False, True], ids=["waiting", "answered"])
+def test_the_deny_check_sees_a_wrong_refusal_and_a_missing_one(
+    monkeypatch: pytest.MonkeyPatch, prior: bool
+) -> None:
+    def refuses(_session: Session, approval: str, *_rest: object) -> None:
+        raise HarnessError.approval_started(approval)
+
+    def stores(session: Session, approval: str, approved: bool, reason: str | None) -> None:
+        answer = {"approval_id": approval, "approved": approved, "reason": reason}
+        row = {"type": "tool_result", "tool_results": [], "tool_approval_responses": [answer]}
+        session.thread().record([row])
+
+    case = one_id_asked_twice(prior)
+    session = a_session(tempfile.mkdtemp(prefix="prism-harness-deny-check-"))
+    store_step(session, case)
+    record_approval(session, "apr_1", True)
+    monkeypatch.setitem(globals(), "record_approval", refuses)
+    assert len(deny(session, case, "apr_1", "no-1")) == (0 if prior else 1)
+    monkeypatch.setitem(globals(), "record_approval", stores)
+    assert len(deny(session, case, "apr_1", "no-1")) == (1 if prior else 0)
+
+
+def test_a_deny_after_an_approve_is_refused_when_the_call_has_a_result() -> None:
+    assert [safe_check(one_id_asked_twice(prior)) for prior in (False, True)] == [[], []]
+    case = one_id_asked_twice(prior=True)
+    ran: list[tuple[str, str]] = []
+    requests: list[LlmRequest] = []
+    tools = ToolRegistry().register(TokenTool(GATED, ran)).register(TokenTool(UNGATED, ran))
+    runtime = AgentRuntime(client=a_model(case, requests), modes=MODES, tools=tools)
+    session = a_session(tempfile.mkdtemp(prefix="prism-harness-late-deny-"))
+    store_step(session, case)
+    record_approval(session, "apr_1", True)
+    stored = [entry.message for entry in session.thread().messages()]
+    with pytest.raises(HarnessError) as refused:
+        record_approval(session, "apr_1", False, "no-1")
+    assert refused.value.code == "approval_not_pending"
+    assert [entry.message for entry in session.thread().messages()] == stored
+    for prompt in ("", "next"):
+        runtime.send(session, prompt)
+    assert ran == []
+    assert outcomes_by_token(session) == {"t0": ["prior:t0"]}
+    assert [
+        entry["result"]
+        for message in requests[-1].messages
+        for entry in message.get("tool_results") or []
+    ] == ["prior:t0"]
+
+
+def two_ids_ask_about_one_call() -> Case:
+    """A call with a result and a question under each of two approval ids: the second
+    one is approved, then denied."""
+    # Rests on the yes being accepted today; changes once a late first yes is refused here too.
+    return Case(
+        seed=0,
+        path="stored",
+        calls=(Call("a", True, "t0", prior=True),),
+        requests=(Request("apr_1", "a", "none", None), Request("apr_2", "a", "approve", None)),
+        decision_order=(0, 1),
+        second=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "lost", "loud"),
+    [
+        (one_id_asked_twice(False), "is not stored", "too late: False"),
+        (one_id_asked_twice(True), "too late: True", "stored a row"),
+        (two_ids_ask_about_one_call(), "is not stored", "stored a row"),
+    ],
+    ids=["waiting", "answered", "two-ids"],
+)
+def test_the_deny_check_sees_a_lost_deny_and_a_refusal_that_stores_a_row(
+    monkeypatch: pytest.MonkeyPatch, case: Case, lost: str, loud: str
+) -> None:
+    def loses(*_arguments: object) -> None:
+        return None
+
+    def stores_and_refuses(
+        session: Session, approval: str, approved: bool, reason: str | None
+    ) -> None:
+        answer = {"approval_id": approval, "approved": approved, "reason": reason}
+        row = {"type": "tool_result", "tool_results": [], "tool_approval_responses": [answer]}
+        session.thread().record([row])
+        raise HarnessError.approval_started(approval)
+
+    approval = case.requests[-1].approval_id
+    session = a_session(tempfile.mkdtemp(prefix="prism-harness-lost-deny-"))
+    store_step(session, case)
+    record_approval(session, approval, True)
+    monkeypatch.setitem(globals(), "record_approval", loses)
+    [said] = deny(session, case, approval, "no-1")
+    assert lost in said
+    monkeypatch.setitem(globals(), "record_approval", stores_and_refuses)
+    [said] = deny(session, case, approval, "no-1")
+    assert loud in said
+
+
+def test_the_deny_check_allows_a_refusal_when_two_ids_ask_about_the_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuses(_session: Session, approval: str, *_rest: object) -> None:
+        raise HarnessError.approval_started(approval)
+
+    case = two_ids_ask_about_one_call()
+    session = a_session(tempfile.mkdtemp(prefix="prism-harness-two-ids-check-"))
+    store_step(session, case)
+    record_approval(session, "apr_2", True)
+    monkeypatch.setitem(globals(), "record_approval", refuses)
+    assert deny(session, case, "apr_2", "no-1") == []
+
+
+@pytest.mark.parametrize("denied", [False, True], ids=["yes", "yes-then-no"])
+def test_a_late_decision_runs_nothing_when_two_ids_ask_about_the_call(denied: bool) -> None:
+    case = two_ids_ask_about_one_call()
+    if denied:
+        assert safe_check(case) == []
+    ran: list[tuple[str, str]] = []
+    requests: list[LlmRequest] = []
+    tools = ToolRegistry().register(TokenTool(GATED, ran)).register(TokenTool(UNGATED, ran))
+    runtime = AgentRuntime(client=a_model(case, requests), modes=MODES, tools=tools)
+    session = a_session(tempfile.mkdtemp(prefix="prism-harness-two-ids-"))
+    store_step(session, case)
+    record_approval(session, "apr_2", True)
+    if denied:
+        assert deny(session, case, "apr_2", "no-1") == []
+    for prompt in ("", "next"):
+        runtime.send(session, prompt)
+    assert ran == []
+    assert outcomes_by_token(session) == {"t0": ["prior:t0"]}
+    assert [
+        entry["result"]
+        for message in requests[-1].messages
+        for entry in message.get("tool_results") or []
+    ] == ["prior:t0"]
+
+
 def test_every_generated_step_obeys_the_approval_pairing_rule() -> None:
     examined = seeds()
     print(f"approval pairing properties: {len(examined)} examples from seed {examined[0]}")
@@ -1637,6 +2372,9 @@ def _shapes() -> dict[str, Shape]:
     RUN on every push, not only proven reachable."""
     shapes: dict[str, Shape] = {
         "repeated id, gated": lambda k, e: e.repeated and any(c.gated for c in k.calls),
+        "a call runs beside one with several requests": lambda k, e: (
+            bool(e.runs) and any(c.gated and unclear_answer(k, c) is not None for c in k.calls)
+        ),
         "distinct ids, a call runs": lambda k, e: not e.repeated and bool(e.runs),
         "empty id": lambda k, e: any(c.id == "" for c in k.calls),
         "two requests name one call": lambda k, e: (
@@ -1668,6 +2406,9 @@ def _shapes() -> dict[str, Shape]:
             DEFAULT_DENIAL in e.outcomes.values()
         ),
         "outcome: no decision": lambda k, e: NO_DECISION in e.outcomes.values(),
+        "outcome: several requests for one call": lambda k, e: any(
+            c.gated and unclear_answer(k, c) == e.outcomes.get(c.token) for c in k.calls
+        ),
         "outcome: repeated id": lambda k, e: REPEATED in e.outcomes.values(),
         "outcome: replaced": lambda k, e: REPLACED_BY_LATER_STEP in e.outcomes.values(),
         "copy of the paused step, mixed, before the decision": lambda k, e: (
@@ -1690,10 +2431,10 @@ def _shapes() -> dict[str, Shape]:
         "outcome: forged result": lambda k, e: any(
             text.startswith("forged:") for text in e.outcomes.values()
         ),
-        "a row while an ungated call runs (G-412), user": lambda k, e: (
+        "a row while an ungated call runs, user": lambda k, e: (
             during_ungated(k) and k.during == "user"
         ),
-        "a row while an ungated call runs (G-412), tool step": lambda k, e: (
+        "a row while an ungated call runs, tool step": lambda k, e: (
             during_ungated(k) and k.during == "tool_step"
         ),
         # The step written while the call runs reuses the running call's id.
@@ -1737,15 +2478,15 @@ def _shapes() -> dict[str, Shape]:
         )
     for path in ("live", "stored"):
         for failure in (False, True):
-            shapes[f"second decision (G-401), {path}, after a failed turn={failure}"] = (
-                functools.partial(_second_decision, path=path, failure=failure)
+            shapes[f"second decision, {path}, after a failed turn={failure}"] = functools.partial(
+                _second_decision, path=path, failure=failure
             )
     for path in ("live", "stored"):
-        shapes[f"second decision (G-401), a deny after an approve, {path}"] = functools.partial(
+        shapes[f"second decision, a deny after an approve, {path}"] = functools.partial(
             _deny_after_approve, path=path
         )
     for direct in (True, False):
-        shapes[f"second decision (G-401), written directly={direct}"] = functools.partial(
+        shapes[f"second decision, written directly={direct}"] = functools.partial(
             _second_direct, direct=direct
         )
     for prior in (True, False):
@@ -1765,7 +2506,7 @@ def shape_seeds() -> dict[str, int]:
         case = generate(seed)
         expected = oracle(case)
         for name, reaches in shapes.items():
-            if name not in found and reaches(case, expected):
+            if name not in found and not expected.unasked and reaches(case, expected):
                 found[name] = seed
         if len(found) == len(shapes):
             break

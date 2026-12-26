@@ -1,5 +1,5 @@
 """Every request sent to the model answers each step's tool calls right after
-the step (G-392).
+the step.
 
 Providers require each tool call to be answered by the turn right after the
 step that made it. A host may record a user row or an assistant text row while

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -14,12 +16,14 @@ from prism_harness import (
     HarnessError,
     LlmRequest,
     LlmResponse,
+    LlmToolCall,
     MemorySessionStore,
     ModeRegistry,
     Participant,
     PrismHarness,
     RunBudget,
     RunContext,
+    RunLedger,
     Session,
     SkillRegistry,
     SubagentRunner,
@@ -106,6 +110,13 @@ MODES = ModeRegistry(
                 "subagents": {"researcher": {"mode": "child", "max_steps": 2}},
             },
             "child": {"system_prompt": "You research.", "tools": [], "max_steps": 2},
+            "working": {
+                "system_prompt": "You look and delegate.",
+                "tools": ["look", "researcher"],
+                "max_steps": 8,
+                "subagents": {"researcher": {"mode": "looking", "max_steps": 2}},
+            },
+            "looking": {"system_prompt": "You look.", "tools": ["look"], "max_steps": 2},
         },
     }
 )
@@ -214,7 +225,7 @@ def test_frames_a_child_failure_rather_than_tearing_down_the_parent_run() -> Non
     )
 
     assert result.outcome == "failed"
-    assert "provider is down" in result.to_tool_result()
+    assert result.to_tool_result() == "The [researcher] subagent failed before it made a call."
 
 
 def test_draws_the_child_budget_from_what_the_tree_has_left() -> None:
@@ -236,3 +247,103 @@ def test_draws_the_child_budget_from_what_the_tree_has_left() -> None:
     # declaration asks for.
     assert steps["n"] == 1
     assert context.ledger.steps == 8
+
+
+class Look:
+    name = "look"
+
+    def __init__(self) -> None:
+        self.ran = 0
+
+    def handle(self, args: dict[str, Any]) -> str:
+        self.ran += 1
+        return "seen"
+
+
+STOPPED = (
+    "Not run: this run was stopped before this call was started. "
+    "Call the tool again if it is still needed."
+)
+
+
+def nobody_stops_it(ledger: RunLedger) -> None:
+    """The run goes on."""
+
+
+def its_time_runs_out(ledger: RunLedger) -> None:
+    ledger._started_at -= 3600
+
+
+@pytest.mark.parametrize(
+    ("stop", "ran", "started", "asked", "read"),
+    [
+        (nobody_stops_it, 2, 1, 2, ["seen", "Found.", "seen"]),
+        (RunLedger.cancel, 0, 0, 1, [STOPPED] * 3),
+        (its_time_runs_out, 0, 0, 1, [STOPPED] * 3),
+    ],
+    ids=["control-goes-on", "cancelled", "out-of-time"],
+)
+def test_a_run_stopped_while_the_model_answers_starts_neither_its_free_calls_nor_a_subagent(
+    stop: Callable[[RunLedger], None], ran: int, started: int, asked: int, read: list[str]
+) -> None:
+    harness, parent = harnessed()
+    parent.using_mode("working")
+    context = RunContext.root("root", RunBudget(8, max_seconds=600))
+    look, parents, children = Look(), list[LlmRequest](), list[LlmRequest]()
+
+    def child(request: LlmRequest) -> LlmResponse:
+        children.append(request)
+        return LlmResponse(text="Found.", finish_reason="stop")
+
+    def model(request: LlmRequest) -> LlmResponse:
+        parents.append(request)
+        if len(parents) > 1:
+            return LlmResponse(text="Done.", finish_reason="stop")
+        stop(context.ledger)
+        calls = [
+            LlmToolCall("c1", "look", {}),
+            LlmToolCall("c2", "researcher", {"task": "Look at A"}),
+            LlmToolCall("c3", "look", {"again": True}),
+        ]
+        return LlmResponse(text="", finish_reason="tool_calls", tool_calls=calls)
+
+    inner = AgentRuntime(client=child, modes=MODES, tools=ToolRegistry().register(Look()))
+    tool = SubagentRunner(harness, inner).tool(
+        MODES.resolve("working").subagents["researcher"], parent, context, "root"
+    )
+    tools = ToolRegistry().register(look).register(tool)
+    AgentRuntime(client=model, modes=MODES, tools=tools).send(parent, "go", context=context)
+
+    rows = [entry.message for entry in parent.thread().messages()]
+    results = [entry["result"] for row in rows for entry in row.get("tool_results") or []]
+    assert (look.ran, len(children), len(parents)) == (ran, started, asked)
+    assert results == read
+
+
+@pytest.mark.parametrize(
+    ("steps", "taken"), [(8, [2, 2]), (3, [2, 1])], ids=["two-each", "control-the-tree-has-three"]
+)
+def test_each_call_of_a_subagent_gets_its_declared_steps_anew(steps: int, taken: list[int]) -> None:
+    harness, parent = harnessed()
+    parent.using_mode("working")
+    requests: list[LlmRequest] = []
+
+    def never_done(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        call = LlmToolCall(f"c{len(requests)}", "look", {})
+        return LlmResponse(text="", finish_reason="tool_calls", tool_calls=[call])
+
+    runtime = AgentRuntime(client=never_done, modes=MODES, tools=ToolRegistry().register(Look()))
+    context = RunContext.root("root", RunBudget(steps))
+    tool = SubagentRunner(harness, runtime).tool(
+        MODES.resolve("working").subagents["researcher"], parent, context, "root"
+    )
+    counts = []
+    for task in ("Look at A", "Look at B"):
+        before = len(requests)
+        assert "stopped early" in str(tool.handle({"task": task}))
+        counts.append(len(requests) - before)
+
+    # One conversation: the second call goes on where the first one stopped.
+    told = [row["content"] for row in requests[-1].messages if row["type"] == "user"]
+    assert (counts, told) == (taken, ["Look at A", "Look at B"])

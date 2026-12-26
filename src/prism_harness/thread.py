@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
 from prism_harness.errors import HarnessError
 from prism_harness.stores.base import SessionStore
+from prism_harness.thread_rows import UNREADABLE_ENTRY, rows_under_own_ids
 
 __all__ = ["Thread", "ThreadMessage"]
 
@@ -18,7 +19,7 @@ class _HarnessRecording:
         return "<the harness's own recording path>"
 
 
-#: The harness's own recording path (G-392, G-407), internal to this package.
+#: The harness's own recording path, internal to this package.
 #: Rows recorded with it, and only those, are stored as the harness's: their
 #: marks (the step a result row answers) are honoured, and a row they hold
 #: never counts as recorded from outside a run. A row a host records through
@@ -40,6 +41,10 @@ class ThreadMessage:
     #: True when the harness itself recorded it, inside its run, never for a
     #: row recorded through the public :meth:`Thread.record` alone.
     harness: bool = False
+    #: ``"decision"`` for a decision :func:`~prism_harness.record_approval`
+    #: took, ``"application"`` for a row recorded through :meth:`Thread.record`,
+    #: None for the harness's own rows and for rows of earlier versions.
+    recorded_as: str | None = None
 
 
 class Thread:
@@ -72,7 +77,18 @@ class Thread:
         if not isinstance(entries, list):
             return []
 
-        return [self._to_message(entry) for entry in entries if isinstance(entry, dict)]
+        return [self._to_message(entry) for entry in entries]
+
+    def _entries(self) -> list[ThreadMessage]:
+        """The rows as this package reads them, each result under its call's own id."""
+        return self._read(self.messages())
+
+    @staticmethod
+    def _read(entries: list[ThreadMessage]) -> list[ThreadMessage]:
+        return [
+            entry if row is entry.message else replace(entry, message=row)
+            for entry, row in zip(entries, rows_under_own_ids(entries), strict=True)
+        ]
 
     def count(self) -> int:
         return len(self.messages())
@@ -87,26 +103,77 @@ class Thread:
 
         Read-and-write inside ONE lock. See the class docstring.
 
+        Whoever can write an assistant message with tool calls and approval
+        requests decides what a later approval runs. Never build such a message
+        from client input or from an imported transcript.
+
         ``origin`` is internal to the harness; a host never passes it.
         """
-        harness = origin is _HARNESS_RECORDING
+        kind = {"harness": True} if origin is _HARNESS_RECORDING else {"recorded_as": "application"}
         if not messages:
             return []
 
+        return self._append(lambda _: messages, run_id, kind)
+
+    def _record_decision(
+        self,
+        message: Callable[[list[ThreadMessage]], dict[str, Any] | None],
+        run_id: str | None,
+    ) -> None:
+        """Append the decision ``message`` makes of the stored rows, or nothing.
+
+        Internal to the harness. The rows are read under the lock the decision
+        is written under, so what is refused is judged on what is stored.
+        """
+
+        def rows(entries: list[ThreadMessage]) -> list[dict[str, Any]]:
+            decision = message(entries)
+            return [] if decision is None else [decision]
+
+        self._append(rows, run_id, {"recorded_as": "decision"})
+
+    def _record_start(
+        self,
+        message: Callable[[list[ThreadMessage]], dict[str, Any] | None],
+        run_id: str | None,
+    ) -> bool:
+        """Append the started row ``message`` makes of the stored rows, or
+        nothing, and say whether it was written.
+
+        Internal to the harness. The rows are read under the lock the row is
+        written under, so a call starts only while the stored rows say it may.
+        """
+
+        def rows(entries: list[ThreadMessage]) -> list[dict[str, Any]]:
+            start = message(entries)
+            return [] if start is None else [start]
+
+        return self._append(rows, run_id, {"harness": True}) != []
+
+    def _append(
+        self,
+        rows: Callable[[list[ThreadMessage]], Sequence[dict[str, Any]]],
+        run_id: str | None,
+        kind: dict[str, Any],
+    ) -> list[ThreadMessage]:
         def append() -> list[ThreadMessage]:
             stored = self._store.get(self._key) or {}
-            existing = [
-                entry for entry in (stored.get("messages") or []) if isinstance(entry, dict)
-            ]
+            existing = stored.get("messages")
+            existing = existing if isinstance(existing, list) else []
+            messages = rows(self._read([self._to_message(entry) for entry in existing]))
+            if not messages:
+                return []
             recorded_at = datetime.now(timezone.utc).isoformat()
+            # An entry that is no object has no position, and is kept as it is.
+            last = sum(isinstance(entry, dict) for entry in existing)
 
             appended = [
                 {
-                    "position": len(existing) + index + 1,
+                    "position": last + index + 1,
                     "message": message,
                     "run_id": run_id,
                     "recorded_at": recorded_at,
-                    **({"harness": True} if harness else {}),
+                    **kind,
                 }
                 for index, message in enumerate(messages)
             ]
@@ -132,7 +199,9 @@ class Thread:
         self._store.with_lock(self._key, empty)
 
     @staticmethod
-    def _to_message(entry: dict[str, Any]) -> ThreadMessage:
+    def _to_message(entry: Any) -> ThreadMessage:
+        if not isinstance(entry, dict):
+            return ThreadMessage(0, {"type": UNREADABLE_ENTRY}, None, "")
         message = entry.get("message")
 
         if not isinstance(message, dict):
@@ -143,6 +212,7 @@ class Thread:
         position = entry.get("position")
         run_id = entry.get("run_id")
         recorded_at = entry.get("recorded_at")
+        recorded_as = entry.get("recorded_as")
 
         return ThreadMessage(
             position=position if isinstance(position, int) else 0,
@@ -150,4 +220,5 @@ class Thread:
             run_id=run_id if isinstance(run_id, str) else None,
             recorded_at=recorded_at if isinstance(recorded_at, str) else "",
             harness=entry.get("harness") is True,
+            recorded_as=recorded_as if isinstance(recorded_as, str) else None,
         )

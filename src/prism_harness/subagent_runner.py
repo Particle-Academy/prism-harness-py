@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import secrets
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
+from prism_harness.blank_text import is_empty
 from prism_harness.errors import HarnessError
+from prism_harness.events import RunFailed
 from prism_harness.harness import PrismHarness
 from prism_harness.runtime import AgentRuntime
 from prism_harness.session import Session
@@ -57,13 +60,15 @@ class SubagentTool:
                 "Named subagent input may contain only task. Identity changes require an explicit host-owned delegation binding."
             )
         task = args.get("task")
+        if not isinstance(task, str) or is_empty(task):
+            return f"The [{self._subagent.name}] subagent did not start: its task has to be text."
 
         return self._runner.run(
             self._subagent,
             self._parent,
             self._context,
             self._parent_run_id,
-            task if isinstance(task, str) else "",
+            task,
         ).to_tool_result()
 
 
@@ -109,7 +114,7 @@ class SubagentRunner:
                 run_id,
                 parent_run_id,
                 "cancelled" if context.ledger.cancelled else "exhausted",
-                stop,
+                context.ledger._told(stop),
             )
 
         child_context = context.for_child(subagent, parent_run_id)
@@ -132,21 +137,44 @@ class SubagentRunner:
             subagent.scope_under(parent.scope)
         )
 
-        # The child's authority comes from ITS mode, not the parent's.
-        child.using_mode(subagent.mode)
-        provider, model = parent.provider(), parent.model()
-        if parent.agent is None or provider is not None:
-            child.using_provider(provider or "unknown")
-        if parent.agent is None or model is not None:
-            child.using_model(model or "unknown")
-
+        calls = context.ledger.calls
+        run_before: Any = _NOT_READ
         try:
+            # The child's authority comes from ITS mode, not the parent's.
+            child.using_mode(subagent.mode)
+            provider, model = parent.provider(), parent.model()
+            if parent.agent is None or provider is not None:
+                child.using_provider(provider or "unknown")
+            if parent.agent is None or model is not None:
+                child.using_model(model or "unknown")
+
+            run_before = child.run()
             response = self._runtime.send(child, task, context=child_context)
         except Exception as error:  # noqa: BLE001 - framed, not propagated
             # Tearing down the parent run would discard work it has already
             # done, and "that subagent failed" is something the parent can act
-            # on.
-            return _refused(subagent.name, run_id, parent_run_id, "failed", str(error))
+            # on. The error itself is on the child's run and its RunFailed event,
+            # and on an event of that kind when the run did not begin.
+            if _did_not_begin(child, run_before):
+                self._runtime._emit(
+                    RunFailed(
+                        run_id=run_id,
+                        session_key=child.key(),
+                        failure=str(error),
+                        steps=context.ledger.steps,
+                        at=datetime.now(timezone.utc).isoformat(),
+                    )
+                )
+            made_a_call = context.ledger.calls > calls
+            return SubagentResult(
+                subagent=subagent.name,
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                outcome="failed",
+                text=f"The [{subagent.name}] subagent failed. Calls it made may have run."
+                if made_a_call
+                else f"The [{subagent.name}] subagent failed before it made a call.",
+            )
 
         if response.stopped_because is None:
             return SubagentResult(
@@ -163,10 +191,22 @@ class SubagentRunner:
             parent_run_id=parent_run_id,
             outcome="exhausted",
             text=(
-                f"The [{subagent.name}] subagent stopped early: {response.stopped_because}. "
+                f"The [{subagent.name}] subagent stopped early: "
+                f"{context.ledger._told(response.stopped_because)}. "
                 f"Partial answer: {response.text}"
             ),
         )
+
+
+_NOT_READ = object()
+
+
+def _did_not_begin(child: Session, run_before: Any) -> bool:
+    """Whether the child has no run of this call. So it is, too, when that cannot be read."""
+    try:
+        return run_before is _NOT_READ or child.run() == run_before
+    except Exception:  # noqa: BLE001 - the error that ended the child is the one told
+        return True
 
 
 def _refused(

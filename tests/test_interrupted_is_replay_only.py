@@ -1,7 +1,7 @@
-""" "Interrupted" is an answer in the replay only, never a stored outcome (G-410).
+""" "Interrupted" is an answer in the replay only, never a stored outcome.
 
 A call the harness recorded as started, with no result, is shown to the model
-as "Tool call was interrupted, it may have run". That answer is built for the
+as "Tool call has no stored result, it may have run". That answer is built for the
 request and never stored: the call's real result, when it lands, is its one
 stored outcome. Two workers share one session through a host lock driver that
 honours ``ttl_seconds`` (a lease that lapses); the approved call outlives the
@@ -25,16 +25,16 @@ from prism_harness import (
     LlmRequest,
     LlmToolCall,
     MemorySessionStore,
+    ModeRegistry,
     Participant,
     PrismHarness,
     Session,
     ToolRegistry,
     record_approval,
 )
-from prism_harness.thread import Thread
 
 T = TypeVar("T")
-INTERRUPTED = "Tool call was interrupted, it may have run"
+INTERRUPTED = "Tool call has no stored result, it may have run"
 
 
 class LeaseLocks(MemorySessionStore):
@@ -145,6 +145,53 @@ def test_a_second_worker_never_stores_interrupted_for_a_call_still_running() -> 
     assert outcomes(worker_session(), "p") == ["echo:P"]
 
 
+@pytest.mark.parametrize("prompt", ["", "Go on."], ids=["resumed", "new-message"])
+@pytest.mark.parametrize("mode", ["free", "asking"])
+def test_a_free_call_cut_off_while_it_ran_is_not_asked_about_in_a_mode_that_asks(
+    mode: str, prompt: str
+) -> None:
+    memory, files = MemorySessionStore(), FileSessionStore(tempfile.mkdtemp(prefix="cut-off-"))
+
+    def worker_session() -> Session:
+        harness = PrismHarness(
+            drivers={"memory": lambda: memory, "files": lambda: files},
+            stores={"ephemeral": "memory", "durable": "files"},
+        )
+        return harness.for_(Participant("User", 1)).session("support")
+
+    def stop_the_worker() -> None:
+        raise SystemExit
+
+    echo, requests = Echo(stop_the_worker), list[LlmRequest]()
+    asks: dict[str, list[str]] = {"free": [], "asking": ["echo"]}
+    runtime = AgentRuntime(
+        client=once([LlmToolCall("p", "echo", {"value": "P"})], requests),
+        modes=ModeRegistry(
+            {
+                "default": "free",
+                "modes": {m: {"tools": ["echo"], "requires_approval": a} for m, a in asks.items()},
+            }
+        ),
+        tools=ToolRegistry().register(echo),
+    )
+    first = worker_session().using_mode("free").using_provider("anthropic").using_model("m")
+    with pytest.raises(SystemExit):
+        runtime.send(first, "go")
+    assert echo.runs == 1
+
+    worker_session().using_mode(mode)
+    response = runtime.send(worker_session(), prompt)
+    runtime.send(worker_session(), "And now?")
+
+    assert response.pending_approvals == []
+    assert echo.runs == 1
+    read = [
+        [e["result"] for m in r.messages if m["type"] == "tool_result" for e in m["tool_results"]]
+        for r in requests[1:]
+    ]
+    assert read == [[INTERRUPTED], [INTERRUPTED]]
+
+
 def test_a_call_whose_result_write_failed_stores_no_outcome_and_replays_interrupted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -155,20 +202,20 @@ def test_a_call_whose_result_write_failed_stores_no_outcome_and_replays_interrup
     approval = runtime.send(session, "go").pending_approvals[0].id
     record_approval(session, approval, True)
 
-    native = Thread.record
+    native = FileSessionStore.put
     failed: list[bool] = []
 
-    def record(self: Thread, messages: Any, *args: Any, **kwargs: Any) -> Any:
+    def put(self: FileSessionStore, key: str, payload: dict[str, Any], *args: Any) -> None:
         if not failed and any(
-            m.get("type") == "tool_result"
-            and any(e.get("result") == "echo:P" for e in m.get("tool_results", []))
-            for m in messages
+            e.get("result") == "echo:P"
+            for entry in payload.get("messages", [])
+            for e in entry["message"].get("tool_results", [])
         ):
             failed.append(True)
             raise OSError("the store refused the write")
-        return native(self, messages, *args, **kwargs)
+        native(self, key, payload, *args)
 
-    monkeypatch.setattr(Thread, "record", record)
+    monkeypatch.setattr(FileSessionStore, "put", put)
     with pytest.raises(OSError):
         runtime.send(session, "")
     runtime.send(session, "")
