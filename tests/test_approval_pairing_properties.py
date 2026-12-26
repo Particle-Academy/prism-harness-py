@@ -266,8 +266,8 @@ class Case:
     copy_when: str = "before_decision"
     #: After the first resume, a later row in the SAME segment holds a result
     #: under this call's id and tool with OTHER arguments (index of the call,
-    #: or None). Every call already has its own result by then, so the stray
-    #: one ends nothing and replaces nothing.
+    #: or None). It ends nothing and replaces nothing. Every call has its own result
+    #: by then, except one that may have run (``left_open_by_the_stray``).
     stray: int | None = None
 
     def describe(self) -> str:
@@ -750,7 +750,7 @@ def standing(case: Case, key: str, decision: str, reason: str | None) -> tuple[s
 def may_have_run(case: Case, call: Call) -> bool:
     """Whether the application may have run this call of its own stored step:
     nobody was asked about it, or which one was asked about cannot be told."""
-    if case.path == "live" or not case.requests:
+    if case.path == "live":
         return False
     if call.id == "" and sum(c.id == "" for c in case.calls) > 1:
         return True
@@ -1307,7 +1307,7 @@ def check(case: Case) -> list[str]:
         gated_tool.during = during
         ungated_tool.during = during
         broken = (
-            _check(case, session, runtime, ran, expected)
+            _check(case, session, runtime, ran, expected, requests)
             + later_call_read(case, session, runtime, ran, requests, expected)
             + replayed_twice(requests)
             + answered_right_after(requests)
@@ -1659,12 +1659,126 @@ def _settled_unasked(
     return broken
 
 
+def left_open_by_the_stray(
+    case: Case,
+    session: Session,
+    ran: list[tuple[str, str]],
+    requests: list[LlmRequest],
+    expected: Expected,
+) -> str | None:
+    """The token of the one call that needs no stored outcome, or None.
+
+    ``MAY_HAVE_RUN`` is stored for a call of a step the application recorded only
+    once the step is over. The stray result is taken for the call's own by then, so
+    nothing is stored beside it. Only when all of this holds: the harness recorded
+    no step with calls, the stray result has the call's id, that id is empty or
+    stands more than once over all stored steps, the call did not run, and every
+    request reads exactly ``MAY_HAVE_RUN`` under it, once, as the rule says. One
+    stray result stands for one call.
+    """
+    entries = session.thread().messages()
+    if any(entry.harness and entry.message.get("tool_calls") for entry in entries):
+        return None
+    strays = [
+        result["tool_call_id"]
+        for entry in entries
+        if not entry.harness
+        for result in entry.message.get("tool_results") or []
+        if result["result"] == "stray"
+    ]
+    read: dict[str, list[list[str]]] = {}
+    for request in requests:
+        messages = request.messages
+        at = [i for i, m in enumerate(messages) if m.get("tool_calls")]
+        for index, step in zip(at, held_steps(session), strict=False):
+            after = messages[index + 1] if index + 1 < len(messages) else {}
+            for sent, (_, _, token) in zip(messages[index]["tool_calls"], step, strict=True):
+                texts = [
+                    str(entry["result"])
+                    for entry in after.get("tool_results") or []
+                    if entry["tool_call_id"] == sent["id"]
+                ]
+                read.setdefault(token, []).append(texts)
+    per_row = most_per_row(session)
+    ids = [call_id for step in held_steps(session) for call_id, _, _ in step]
+    left_open: list[str] = []
+    for token in {c.token for c in case.calls if c.gated and strays == [c.id]}:
+        calls_with = sum(c.token == token for c in case.calls)
+        stored = {text: n for (t, text), n in per_row.items() if t == token}
+        if (
+            expected.outcomes[token] == MAY_HAVE_RUN
+            and (strays == [""] or ids.count(strays[0]) > 1)
+            and not any(t == token for _, t in ran)
+            and not any(c.token == token for c in case.earlier)
+            and set(stored) <= {MAY_HAVE_RUN}
+            and sum(stored.values()) == calls_with - 1
+            and read.get(token) == [[MAY_HAVE_RUN]] * (calls_with * len(requests))
+        ):
+            left_open.append(token)
+    return left_open[0] if len(left_open) == 1 else None
+
+
+def left_open_and_reads_the_stray(
+    case: Case,
+    session: Session,
+    ran: list[tuple[str, str]],
+    requests: list[LlmRequest],
+    expected: Expected,
+    before: int,
+) -> str | None:
+    """The token of the one call that needs no stored outcome because the model reads
+    the stray result for it, or None.
+
+    The second case beside ``left_open_by_the_stray``: the call's id stands once in the
+    whole conversation, so the stray result can mean no other call. ``before`` is the
+    number of requests there were when that result was recorded. Only when all of this
+    holds: the harness recorded no step with calls, the call did not run, nothing is
+    stored for it, the rule says ``MAY_HAVE_RUN``, each request before the result reads
+    exactly that, once, and each request after it reads exactly the result, once.
+    """
+    if case.stray is None:
+        return None
+    entries = session.thread().messages()
+    if any(entry.harness and entry.message.get("tool_calls") for entry in entries):
+        return None
+    call = case.calls[case.stray]
+    held = held_steps(session)
+    if [call_id for step in held for call_id, _, _ in step].count(call.id) != 1:
+        return None
+    read: list[list[str]] = []
+    for request in requests:
+        messages = request.messages
+        at = [i for i, m in enumerate(messages) if m.get("tool_calls")]
+        for index, step in zip(at, held, strict=False):
+            after = messages[index + 1] if index + 1 < len(messages) else {}
+            for sent, (_, _, token) in zip(messages[index]["tool_calls"], step, strict=True):
+                if token != call.token:
+                    continue
+                texts = [
+                    str(entry["result"])
+                    for entry in after.get("tool_results") or []
+                    if entry["tool_call_id"] == sent["id"]
+                ]
+                read.append(texts)
+    behind = len(requests) - before
+    if (
+        expected.outcomes[call.token] == MAY_HAVE_RUN
+        and call.token not in outcomes_by_token(session)
+        and not any(token == call.token for _, token in ran)
+        and behind > 0
+        and read == [[MAY_HAVE_RUN]] * before + [["stray"]] * behind
+    ):
+        return call.token
+    return None
+
+
 def _check(
     case: Case,
     session: Session,
     runtime: AgentRuntime,
     ran: list[tuple[str, str]],
     expected: Expected,
+    requests: list[LlmRequest],
 ) -> list[str]:
     gated = [c for c in case.calls if c.gated]
     ungated = [c for c in case.calls if not c.gated]
@@ -1809,6 +1923,7 @@ def _check(
 
     # 3. Nothing runs twice: resume again, decide everything late, resume again.
     settled = recorded_for(session, {c.token for c in gated})
+    before_stray = len(requests)
     if case.stray is not None:
         session.thread().record([stray_row(case)])
     after = len(ran)
@@ -1835,6 +1950,11 @@ def _check(
     final = recorded_for(session, {c.token for c in gated})
     if final != settled:
         broken.append(f"5: results written after the step settled: {final - settled} more")
+    left_open = left_open_by_the_stray(case, session, ran, requests, expected)
+    if left_open is None:
+        left_open = left_open_and_reads_the_stray(
+            case, session, ran, requests, expected, before_stray
+        )
     # COUNTED per call: the most results one row holds for a token and an
     # outcome is the number of calls with that token (a restating row repeats
     # them, never adds to them).
@@ -1847,7 +1967,7 @@ def _check(
             for (t, text), n in per_row.items()
             if t == token and text not in expected.extras.get(token, set())
         }
-        if not twin and sum(counted.values()) != calls_with:
+        if not twin and token != left_open and sum(counted.values()) != calls_with:
             broken.append(
                 f"5: {token} ({calls_with} call(s)) is recorded as {counted}, one outcome each"
             )
@@ -1881,6 +2001,9 @@ def _check(
                 f"recorded as {recorded}, the rule says once {expected.outcomes[call.token]!r}"
             )
     for call in gated:
+        if call.token == left_open:
+            # It is judged by what it reads, and it did not run.
+            continue
         texts = set(stored.get(call.token, []))
         texts -= expected.extras.get(call.token, set())
         if call.token in twins:

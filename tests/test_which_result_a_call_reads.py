@@ -679,12 +679,28 @@ def test_a_result_behind_a_later_call_that_ran_and_an_earlier_one_that_may_have_
     first: int, recorded: int | None, read: list[str], call_id: str
 ) -> None:
     talk = Talk(LlmToolCall(call_id, "echo", {"value": 10}))
-    talk.session.thread().record([GO, step((call_id, first))])
+    talk.session.thread().record([GO, step((call_id, first)), WORDS])
     talk.send("again")
     record_approval(talk.session, asked_last(talk), True)
     talk.send("")
     assert read_after(talk, result(call_id, recorded, "paid")) == read
     assert talk.ran == {"echo": 1}
+
+
+def test_a_call_of_a_tool_the_turn_did_not_offer_is_stored_and_its_yes_runs_nothing() -> None:
+    talk = Talk(LlmToolCall("b", "echo", {"value": 10}))
+    talk.session.thread().record([GO, step(("a", 10))])
+    talk.send("again")
+    assert talk.requests[0].tools == []
+    [asked] = [row for row in talk.rows() if row.get("tool_approval_requests")]
+    assert [call["id"] for call in asked["tool_calls"]] == ["b"]
+    assert asked["harness_tool_names"] == []
+
+    record_approval(talk.session, asked_last(talk), True)
+    talk.send("")
+    unavailable = "Not run: echo is not available to this run."
+    assert read_after(talk) == [MAY_HAVE_RUN, unavailable]
+    assert talk.ran == {}
 
 
 @REASONS

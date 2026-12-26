@@ -518,7 +518,7 @@ def test_takes_a_first_denial_after_two_messages_and_runs_nothing(app: _App) -> 
     app.send("last")
 
     assert app.ran == []
-    assert list(app.requests[-1].values()) == [_UNANSWERED]
+    assert list(app.requests[-1].values()) == ["no"]
 
 
 def test_an_approval_sent_again_after_its_call_ran_records_nothing(app: _App) -> None:
