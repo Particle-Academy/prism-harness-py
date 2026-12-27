@@ -1573,8 +1573,43 @@ def _of_two_calls(entries: Sequence[StoredRow]) -> list[tuple[int, bool, object]
     return found
 
 
+def _told_by_order(
+    calls: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[str, Any]]
+) -> set[tuple[str, str]]:
+    """The ids and tools that several calls of a step have, where a stored result has the
+    arguments of no call left: 0.5.4 stored them as the tool had left them. No result with
+    that id and tool is told by its arguments then: they belong to the calls with both, in
+    the order they were first stored. Not where there are more results than calls."""
+    found: set[tuple[str, str]] = set()
+    for told, uses in Counter((call["id"], call["name"]) for call in calls).items():
+        if uses == 1:
+            continue
+        free = [call["arguments"] for call in calls if (call["id"], call["name"]) == told]
+        left = [one["args"] for one in entries if (one["tool_call_id"], one["tool_name"]) == told]
+        if len(left) > uses:
+            continue
+        for exact in (True, False):
+            rest: list[Any] = []
+            for args in left:
+                fits = [
+                    i
+                    for i, own in enumerate(free)
+                    if _canonical(own) == _canonical(args)
+                    or (not exact and _same_numbers(own, args))
+                ]
+                if fits:
+                    del free[fits[0]]
+                else:
+                    rest.append(args)
+            left = rest
+        if left:
+            found.add(told)
+    return found
+
+
 def _paired(
     steps: Sequence[tuple[int, dict[str, Any], list[dict[str, Any]]]],
+    by_order: Container[tuple[str, str]] = (),
 ) -> list[dict[int, dict[str, Any]]]:
     """Each stored result paired with the ONE call it answers, by step and
     call index.
@@ -1592,6 +1627,9 @@ def _paired(
     occurrence among identical entries of its row, is the same result restated
     by a later row, and pairs with nothing. Two identical calls' results are
     the first and the second occurrence, and each pairs with its own call.
+
+    The arguments of a result whose id and tool are in ``by_order`` are not looked at
+    (:func:`_told_by_order`).
     """
 
     def same(call: Mapping[str, Any], entry: Mapping[str, Any], exact: int) -> bool:
@@ -1606,6 +1644,9 @@ def _paired(
     paired: list[dict[int, dict[str, Any]]] = [{} for _ in steps]
 
     def first(step: int, entry: Mapping[str, Any], exact: int) -> int | None:
+        told = _text(entry.get("tool_call_id")), _text(entry.get("tool_name"))
+        if exact > 1 and told in by_order:
+            return None
         return next(
             (
                 i
@@ -2393,8 +2434,11 @@ def replay_view(entries: Sequence[StoredRow]) -> list[dict[str, Any]]:
             answered.append(
                 (order, {**entry, "tool_call_id": call["id"], "tool_call_result_id": result_id})
             )
-        # In the order the results were stored, those of no stored result last.
-        answered.sort(key=lambda one: one[0])
+        # In the order the results were stored, those of no stored result last. A step
+        # whose calls share an id, or where one has none, keeps the order of its calls.
+        ids = [call["id"] for call in stored["tool_calls"]]
+        if len(set(ids)) == len(ids) and not any(is_empty(one) for one in ids):
+            answered.sort(key=lambda one: one[0])
         after = sent[at + 1]
         after["tool_results"] = [*(entry for _, entry in answered), *after["tool_results"]]
     reasons = [no["reason"] or "" for no in _standing_decisions(entries).values()]
@@ -3034,24 +3078,33 @@ def _stored_results(
                     began.add(number)
                     break
         left_over = dict(repeated.get(of, {}))
-        seen: dict[tuple[str, str, str], int] = {}
+        used: set[tuple[str, str, str, int]] = set()
         for place, entry in enumerate(results):
             same = (entry["tool_call_id"], entry["tool_name"], _canonical(entry["args"]))
+            # A result keeps the number it was first stored under: a later row can hold
+            # those with the same id, tool and arguments in another order.
+            free = (*same, 1)
+            while free in used:
+                free = (*same, free[3] + 1)
+            nth, before = free, said.get(of, {})
+            while nth in before and (nth in used or before[nth][2] != entry):
+                nth = (*same, nth[3] + 1)
+            if nth not in before:
+                nth = free
             if left_over.get(_canonical(entry), 0) > 0:
                 left_over[_canonical(entry)] -= 1
                 # A later run only copies it. The run of the call gives the tool's own words,
                 # also where the application stored the same ones meanwhile.
-                stands = said.get(of, {}).get((*same, seen.get(same, 0) + 1))
+                stands = before.get(nth)
                 if not (
                     ran_in & {(of, stored.run_id), (of, *same[:2], stored.run_id)}
                     and (not stands or _says_no_result(stands[2]))
                     and any(r.by_second_id and (r.step, r.entry) == (of, entry) for r in recorded)
                 ):
                     continue
-            seen[same] = seen.get(same, 0) + 1
+            used.add(nth)
             answers = said.setdefault(of, {})
             now = (at, place)
-            nth = (*same, seen[same])
             first, since_then, earlier = answers.get(nth, (now, now, entry))
             # A later row says the same call's outcome anew, but a text for a
             # call that has none never takes the place of a tool's output.
@@ -3070,7 +3123,8 @@ def _stored_results(
     for of, answers in said.items():
         position, assistant, _ = steps[of]
         placed = [{**entry, _PLACE: (first, then)} for first, then, entry in answers.values()]
-        for index, entry in _paired([(position, assistant, placed)])[0].items():
+        by_order = _told_by_order(assistant["tool_calls"], placed)
+        for index, entry in _paired([(position, assistant, placed)], by_order)[0].items():
             number = first_of[of] + index
             first, since[number] = entry.pop(_PLACE)
             order[number] = min(order.get(number, first), first)

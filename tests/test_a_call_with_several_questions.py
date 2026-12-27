@@ -203,6 +203,54 @@ def test_the_same_reason_given_twice_is_read_once() -> None:
     assert (outcome.runs, outcome.read) == (0, {1: "not this week"})
 
 
+@pytest.mark.parametrize(
+    ("reason", "said"),
+    [(None, DENIED), ("not this week", "not this week")],
+    ids=["without-a-reason", "with-a-reason"],
+)
+def test_a_no_to_the_first_of_two_questions_is_read_and_not_a_later_result(
+    reason: str | None, said: str
+) -> None:
+    session = a_session("guarded")
+    ran: dict[str, int] = {}
+    requests: list[LlmRequest] = []
+    step = {
+        "type": "assistant",
+        "content": "",
+        "tool_calls": [{"id": "a", "name": "echo", "arguments": {"value": 1}}],
+        "tool_approval_requests": [
+            {"approval_id": each, "tool_call_id": "a", "arguments_format": 1}
+            for each in ("apr_1", "apr_2")
+        ],
+        "harness_tool_names": ["echo", "shout"],
+    }
+    session.thread().record([{"type": "user", "content": "go"}, step])
+    record_approval(session, "apr_1", False, reason)
+    record_approval(session, "apr_2", True)
+    result = {"tool_call_id": "a", "tool_name": "echo", "args": {"value": 1}, "result": "paid"}
+    session.thread().record([{"type": "tool_result", "tool_results": [result]}])
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        return LlmResponse(text="Done.", finish_reason="stop")
+
+    tools = ToolRegistry().register(CountingTool("echo", ran)).register(CountingTool("shout", ran))
+    runtime = AgentRuntime(client=client, modes=GUARDED, tools=tools)
+    replies = [runtime.send(session, prompt).text for prompt in ("", "next")]
+
+    assert ran == {}
+    read = [
+        [
+            (entry["tool_call_id"], entry["result"])
+            for message in request.messages
+            for entry in message.get("tool_results") or []
+        ]
+        for request in requests
+    ]
+    assert read == [[("a", said)], [("a", said)]]
+    assert replies == ["Done.", "Done."]
+
+
 @pytest.mark.parametrize("marked", [True, False], ids=["marked-step", "step-without-a-mark"])
 @pytest.mark.parametrize("call_id", ["call_1", "123"], ids=["text", "digits"])
 @pytest.mark.parametrize("behind", ["", SPACE], ids=["the-same-id", "a-space-behind"])
