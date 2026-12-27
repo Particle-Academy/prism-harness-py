@@ -3083,14 +3083,14 @@ def _stored_results(
             same = (entry["tool_call_id"], entry["tool_name"], _canonical(entry["args"]))
             # A result keeps the number it was first stored under: a later row can hold
             # those with the same id, tool and arguments in another order.
-            free = (*same, 1)
-            while free in used:
-                free = (*same, free[3] + 1)
-            nth, before = free, said.get(of, {})
+            unused = (*same, 1)
+            while unused in used:
+                unused = (*same, unused[3] + 1)
+            nth, before = unused, said.get(of, {})
             while nth in before and (nth in used or before[nth][2] != entry):
                 nth = (*same, nth[3] + 1)
             if nth not in before:
-                nth = free
+                nth = unused
             if left_over.get(_canonical(entry), 0) > 0:
                 left_over[_canonical(entry)] -= 1
                 # A later run only copies it. The run of the call gives the tool's own words,
