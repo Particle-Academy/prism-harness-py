@@ -1,0 +1,73 @@
+name: Generated cases
+
+# The tests that make their own cases, with new seeds, for about twenty minutes.
+# For a branch of its own. It checks the commit named below, whatever else the
+# branch holds.
+on:
+  push:
+    branches: ["checks/generated-0.5.5"]
+
+permissions:
+  contents: read
+
+env:
+  RELEASE: "c87a4b7914ed9c21e0e9615e9df68f9a2e9c40b3"
+  CORE_COMMIT: "3021ce481ecf73cf846fc39ee295316717d50052"
+
+jobs:
+  generated-cases:
+    name: Generated cases
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.RELEASE }}
+          persist-credentials: false
+
+      - name: The tree is the commit to be released
+        run: |
+          echo "commit: $(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "$RELEASE"
+          test -z "$(git status --porcelain --ignored)"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      # The core comes from its commit, by full id.
+      - run: python -c "import re, sys; sys.exit(0 if re.fullmatch('[0-9a-f]{40}', sys.argv[1]) else 'CORE_COMMIT is no full commit id')" "$CORE_COMMIT"
+      - run: python -m pip install "pytest>=8.0" "prism-ai-core @ git+https://github.com/Particle-Academy/prism-py.git@$CORE_COMMIT"
+      - run: python -m pip freeze
+
+      # The end of the output of a round that does not pass is shown. The seed is
+      # enough to see the same case again.
+      - name: Generated cases
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          base=$(( (RUN_ID * 10 + RUN_ATTEMPT) % 2000000000 + 1 ))
+          round=0
+          SECONDS=0
+          while [ "$SECONDS" -lt 1200 ]; do
+            seed=$(( base + round * 250 ))
+            if ! PRISM_PROPERTY_BASE_SEED="$seed" PRISM_PROPERTY_EXAMPLES=250 \
+              timeout 400 python -m pytest -q -p no:cacheprovider tests/test_approval_pairing_properties.py \
+              > "$RUNNER_TEMP/round.txt" 2>&1; then
+              tail -n 200 "$RUNNER_TEMP/round.txt"
+              echo "::error::FAIL: the round with the base seed ${seed} did not pass, after ${round} rounds that did."
+              exit 1
+            fi
+            round=$(( round + 1 ))
+            echo "base seed ${seed}, 250 examples: pass"
+          done
+          test "$round" -ge 3
+          echo "PASS: ${round} rounds of 250 examples, $(( round * 250 )) in all, from the base seed ${base}."
+
+      - name: The tree is unchanged
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE"
+          test -z "$(git status --porcelain --ignored)"
