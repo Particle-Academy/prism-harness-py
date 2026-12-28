@@ -1554,6 +1554,80 @@ LET_THROUGH = (
 )
 ALLOWED: Counter[str] = Counter()
 
+#: Gated calls of the cases' own steps (``calls``), those whose ids do not say without doubt
+#: what is theirs (``unclear``), and how often the exact rule gave way to ``may_read`` (``used``).
+LOOSE: Counter[str] = Counter()
+
+
+def unclear_ids(case: Case, where: str) -> set[str]:
+    """The call ids that do not say without doubt which answer or result belongs to a call,
+    told from the case alone. ``where``: ``earlier``, ``step`` for the case's own step, or
+    ``behind`` for a step the application stored after it.
+
+    An id is one of them when it is empty, when calls of the step share it, when the step
+    asks twice about it, or when a question about it has the approval id of another one."""
+    earlier = [c.id for c in case.earlier]
+    found = {one for one in earlier if one == "" or earlier.count(one) > 1}
+    if where == "earlier":
+        return found
+    ids = [c.id for c in case.calls]
+    asked = [r.tool_call_id for r in case.requests]
+    approvals = [r.approval_id for r in case.requests]
+    here = {one for one in ids if one == "" or ids.count(one) > 1 or asked.count(one) > 1}
+    here |= {r.tool_call_id for r in case.requests if approvals.count(r.approval_id) > 1}
+    return here if where == "step" else here | found
+
+
+def may_read(case: Case, own: str, where: str, text: str) -> bool:
+    """Whether a call with an unclear id that did not run may read this text: that it may have
+    run, that nobody answered, a no given in its step under its id or its question, or a
+    result the application stored under its id. Never what a tool gave, never the no of
+    another step, and never a text about another id."""
+    if own not in unclear_ids(case, where):
+        return False
+    noes: set[str] = set()
+    calls: tuple[Call, ...] = ()
+    if where == "earlier":
+        calls = case.earlier
+    elif where == "step":
+        calls = case.calls
+        for approval in {r.approval_id for r in case.requests if r.tool_call_id == own}:
+            noes |= noes_under(case, approval)
+        if case.path == "live" and any(
+            c.id == own and c.token == second_decided(case) and c.decision == "approve"
+            for c in calls
+        ):
+            noes.add("second")
+    noes |= {c.reason or DEFAULT_DENIAL for c in calls if c.id == own and c.decision == "deny"}
+    if set(text.split("; ")) <= noes:
+        return True
+    texts = {MAY_HAVE_RUN}
+    if where == "step":
+        texts.add(NO_DECISION)
+        if case.path == "live":
+            texts |= {REPEATED, REPLACED_BY_LATER_STEP}
+    texts |= {f"prior:{c.token}" for c in calls if c.prior and c.gated and c.id == own}
+    if case.insert is not None and case.insert.kind == "tool_result" and where != "earlier":
+        forged = case.calls[case.insert.call]
+        if forged.gated and forged.id == own:
+            texts.add(f"forged:{forged.token}")
+    # Which call the stray result means is open only where a person refused one with its id:
+    # else a call that could be meant beside another one never reads it. The harness then
+    # takes it for a call without an id too.
+    if case.stray is not None and own in (stray_id := case.calls[case.stray].id, ""):
+        refused = any(c.id == stray_id and c.decision == "deny" for c in case.calls + case.earlier)
+        if refused or any(
+            r.tool_call_id == stray_id and noes_under(case, r.approval_id) for r in case.requests
+        ):
+            texts.add("stray")
+    return text in texts
+
+
+def step_of(case: Case, number: int) -> str:
+    """Which step of the case the stored step with this number is."""
+    first = 1 if case.earlier else 0
+    return "earlier" if number < first else "step" if number == first else "behind"
+
 
 def every_call_refused(case: Case, own: str) -> bool:
     """Whether a person said no to as many questions under this id as the case's step has
@@ -1761,10 +1835,17 @@ def changed_texts(
                     shown=shown,
                     last=step == len(held) - 1,
                 )
-            if kind is None:
-                broken.append(f"change: {call} reads {was}, then {then} in request {number}")
-            else:
+            if kind is not None:
                 named.add(kind)
+            elif (
+                call[1] == GATED
+                and len(then) == 1
+                and not ran_here(set(stored.get(call[2], [])))
+                and may_read(case, call[0], step_of(case, step), then[0])
+            ):
+                LOOSE["used"] += 1
+            else:
+                broken.append(f"change: {call} reads {was}, then {then} in request {number}")
         before.update(now)
         shown = shown or ["stray"] in now.values()
     ALLOWED.update(named)
@@ -1967,8 +2048,18 @@ def texts_in_place(
                     right = False
                 else:
                     let_through.add(known)
+            if not right and call[1] == GATED and not ran_here(outcomes):
+                step_number = next(
+                    n for n, step in enumerate(held) if any(one is call for one in step)
+                )
+                if may_read(case, call[0], step_of(case, step_number), text):
+                    LOOSE["used"] += 1
+                    right = True
             if not right:
                 broken.append(f"text: request {number} says {text!r} of {call}")
+        strays = sum(text == "stray" for _, text in read)
+        if strays > 1:
+            broken.append(f"text: request {number} shows the one stray result {strays} times")
     ALLOWED.update(let_through)
     return broken
 
@@ -2459,6 +2550,11 @@ def _check(
     # outcome is the number of calls with that token (a restating row repeats
     # them, never adds to them).
     per_row = most_per_row(session)
+    # The calls that did not run, by the rule, and whose ids are unclear.
+    unclear = unclear_ids(case, "step")
+    loose = {c.token for c in gated if c.id in unclear and c.token not in expected.runs}
+    LOOSE["calls"] += len(gated)
+    LOOSE["unclear"] += sum(c.token in loose for c in gated)
     for token in {c.token for c in gated}:
         calls_with = sum(1 for c in gated if c.token == token)
         twin = any(c.token == token and c.gated for c in case.earlier)
@@ -2467,7 +2563,10 @@ def _check(
             for (t, text), n in per_row.items()
             if t == token and text not in expected.extras.get(token, set())
         }
-        if not twin and token != left_open and sum(counted.values()) != calls_with:
+        if token in loose and sum(counted.values()) < calls_with:
+            # Nothing is stored beside a result that can be its own: what it reads counts.
+            LOOSE["used"] += not twin and token != left_open
+        elif not twin and token != left_open and sum(counted.values()) != calls_with:
             broken.append(
                 f"5: {token} ({calls_with} call(s)) is recorded as {counted}, one outcome each"
             )
@@ -2506,6 +2605,17 @@ def _check(
             continue
         texts = set(stored.get(call.token, []))
         texts -= expected.extras.get(call.token, set())
+        exact = {expected.outcomes[call.token]}
+        if call.token in twins:
+            exact.add(expected.outcomes[f"{call.token}#earlier"])
+        if call.token in loose and texts != exact:
+            LOOSE["used"] += 1
+            wrong = sorted(t for t in texts - exact if not may_read(case, call.id, "step", t))
+            if wrong:
+                broken.append(f"5: {call.token} did not run and is recorded as {wrong}")
+            if counts.get(call.token, 0):
+                broken.append(f"6: {call.token} ran, and the rule does not run it")
+            continue
         if call.token in twins:
             # Two calls share this token, one per step: each has its own outcome.
             wanted = {expected.outcomes[call.token], expected.outcomes[f"{call.token}#earlier"]}
@@ -2582,6 +2692,13 @@ def without_earlier(case: Case, index: int) -> Case:
     return replace(case, earlier=case.earlier[:index] + case.earlier[index + 1 :])
 
 
+def names_no_call(case: Case) -> bool:
+    """Whether a request is about no call of the step. No case is generated like that, and the
+    harness treats it in another way, so a smaller case must not become one."""
+    ids = {c.id for c in case.calls}
+    return any(r.tool_call_id not in ids for r in case.requests)
+
+
 def shrink(case: Case) -> tuple[Case, list[str]]:
     broken = safe_check(case)
     progress = True
@@ -2593,7 +2710,7 @@ def shrink(case: Case) -> tuple[Case, list[str]]:
             + [without_earlier(case, i) for i in range(len(case.earlier))]
         )
         for candidate in candidates:
-            if not candidate.calls:
+            if not candidate.calls or names_no_call(candidate):
                 continue
             found = safe_check(candidate)
             if found:
@@ -3125,6 +3242,32 @@ def test_a_known_case_is_named_by_its_kind(name: str) -> None:
     assert ALLOWED[kind] == 1, dict(ALLOWED)
 
 
+def test_a_call_with_an_unclear_id_reads_no_text_that_is_not_its_own() -> None:
+    case = Case(
+        seed=0,
+        path="stored",
+        calls=(
+            Call("a", True, "t0"),
+            Call("a", True, "t1", prior=True),
+            Call("b", True, "t2", prior=True),
+        ),
+        requests=(
+            Request("apr_1", "a", "deny", "no-1"),
+            Request("apr_2", "b", "deny", "no-2"),
+        ),
+        decision_order=(0, 1),
+        earlier=(Call("a", True, "e0", decision="deny", reason="no-3"),),
+        stray=0,
+    )
+    for text in ("no-1", MAY_HAVE_RUN, NO_DECISION, "prior:t1", "stray"):
+        assert may_read(case, "a", "step", text), text
+    for text in ("no-2", "no-3", "no-1; no-2", "prior:t2", f"{GATED}:t0", f"{GATED}:t1", ""):
+        assert not may_read(case, "a", "step", text), text
+    # An id of its own with one question: the exact rule alone.
+    assert not may_read(case, "b", "step", MAY_HAVE_RUN)
+    assert not may_read(case, "a", "earlier", MAY_HAVE_RUN)
+
+
 def test_the_check_sees_a_text_that_changes_between_two_requests() -> None:
     calls = (
         Call("a", True, "t0", decision="approve"),
@@ -3152,6 +3295,7 @@ def test_every_generated_step_obeys_the_approval_pairing_rule() -> None:
     examined = seeds()
     print(f"approval pairing properties: {len(examined)} examples from seed {examined[0]}")
     ALLOWED.clear()
+    LOOSE.clear()
     for name, fixed in FIXED_CASES.items():
         assert safe_check(fixed) == [], name
     for seed in examined:
@@ -3163,11 +3307,19 @@ def test_every_generated_step_obeys_the_approval_pairing_rule() -> None:
                 f"seed {seed} breaks the approval pairing rule "
                 f"(replay with PRISM_PROPERTY_SEED={seed}).\n"
                 f"generated case: {case.describe()}\n"
+                f"broken there: {'; '.join(broken)}\n"
                 f"smallest failing case: {smallest.describe()}\n"
                 "broken: " + "; ".join(why),
                 pytrace=False,
             )
     print("let through:", {kind: ALLOWED[kind] for kind in LET_THROUGH})
+    share = 100 * LOOSE["unclear"] / max(LOOSE["calls"], 1)
+    print(
+        f"calls with unclear ids that did not run: {LOOSE['unclear']} of {LOOSE['calls']} "
+        f"({share:.1f}%), the exact rule gave way {LOOSE['used']} times"
+    )
+    if examined == seeds_for(DEFAULT_BASE_SEED, DEFAULT_EXAMPLES):
+        assert LOOSE["used"] == 0, "the fixed set needs the exact rule alone"
 
 
 Shape = Callable[[Case, Expected], bool]
