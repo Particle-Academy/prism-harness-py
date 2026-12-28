@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  RELEASE: "c87a4b7914ed9c21e0e9615e9df68f9a2e9c40b3"
+  RELEASE: "3e6809a5eab0e030dfd93ef0087d56a89b1732c7"
   CORE_COMMIT: "3021ce481ecf73cf846fc39ee295316717d50052"
 
 jobs:
