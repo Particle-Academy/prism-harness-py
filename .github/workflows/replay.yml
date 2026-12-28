@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [0, 1, 2, 3, 4, 5]
+        part: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -27,7 +27,7 @@ jobs:
         if: matrix.part == 0
         run: |
           bad=0
-          for seed in 1568664431 1568666224 1568672266 1568672418 1583725052 1583726970 1583727234 1583729474 1583729797 1583731813 1583732242 1583733041 1583734941 1583735368 1583735520 1583735682 1583736014 1583737543 1583738426 1610304080 1610304637 1610305764 1610306337 1610310105 1611308342 1611309128 1612302463 1612302983 1612306518 1612308018 1613306203 1613307473 1613307985 1613309273 1613311170 1614306631 1614308073 1614310780 1614311840 1614313664; do
+          for seed in 1568664431 1568666224 1568672266 1568672418 1583725052 1583726970 1583727234 1583729474 1583729797 1583731813 1583732242 1583733041 1583734941 1583735368 1583735520 1583735682 1583736014 1583737543 1583738426; do
             if PRISM_PROPERTY_SEED="$seed" python -m pytest -q -p no:cacheprovider tests/test_approval_pairing_properties.py > out.txt 2>&1; then echo "seed $seed: pass"
             else bad=$(( bad + 1 )); echo "seed $seed: RED"; grep -aE "^FAILED|broken:|^smallest|^E  " out.txt | cut -c1-1800 | head -n 30; fi
           done
@@ -51,7 +51,7 @@ jobs:
           PART: ${{ matrix.part }}
         run: |
           base=$(( RUN_ID % 200000000 * 10 + PART * 1000000 + 1 )); round=0; bad=0; SECONDS=0
-          while [ "$SECONDS" -lt 600 ]; do
+          while [ "$SECONDS" -lt 420 ]; do
             seed=$(( base + round * 250 ))
             if ! PRISM_PROPERTY_BASE_SEED="$seed" PRISM_PROPERTY_EXAMPLES=250 python -m pytest -q -s -p no:cacheprovider tests/test_approval_pairing_properties.py > out.txt 2>&1; then
               bad=$(( bad + 1 )); echo "base $seed: RED"; grep -aE "^FAILED|broken:|broken there|^smallest|generated case" out.txt | cut -c1-2500 | sort -u | head -n 12

@@ -1558,6 +1558,11 @@ ALLOWED: Counter[str] = Counter()
 #: what is theirs (``unclear``), and how often the exact rule gave way to ``may_read`` (``used``).
 LOOSE: Counter[str] = Counter()
 
+#: In how many of 1000 generated cases the exact rule gives way to ``may_read``: about 23 of
+#: 65500, estimated from the 22 of 262 rounds of 250 cases in which it did. A higher rate means
+#: that the exact rule holds for less than it did: find out why before this number changes.
+GAVE_WAY_PER_1000 = 0.35
+
 
 def unclear_ids(case: Case, where: str) -> set[str]:
     """The call ids that do not say without doubt which answer or result belongs to a call,
@@ -1718,8 +1723,10 @@ def why_it_moves(
     call, insert = case.calls[at], case.insert
     approvals = [r.approval_id for r in case.requests]
     asked = [r.approval_id for r in case.requests if r.tool_call_id == call.id]
-    said = refusals(case).get(call.token, set()).union(
-        *(noes_under(case, each) for each in asked if approvals.count(each) > 1)
+    said = (
+        refusals(case)
+        .get(call.token, set())
+        .union(*(noes_under(case, each) for each in asked if approvals.count(each) > 1))
     )
     shared = sum(one.id == call.id for one in case.calls) > 1
     if (
@@ -3298,9 +3305,12 @@ def test_every_generated_step_obeys_the_approval_pairing_rule() -> None:
     LOOSE.clear()
     for name, fixed in FIXED_CASES.items():
         assert safe_check(fixed) == [], name
+    gave_way = 0
     for seed in examined:
         case = generate(seed)
+        used = LOOSE["used"]
         broken = safe_check(case)
+        gave_way += LOOSE["used"] > used
         if broken:
             smallest, why = shrink(case)
             pytest.fail(
@@ -3316,10 +3326,15 @@ def test_every_generated_step_obeys_the_approval_pairing_rule() -> None:
     share = 100 * LOOSE["unclear"] / max(LOOSE["calls"], 1)
     print(
         f"calls with unclear ids that did not run: {LOOSE['unclear']} of {LOOSE['calls']} "
-        f"({share:.1f}%), the exact rule gave way {LOOSE['used']} times"
+        f"({share:.1f}%), the exact rule gave way {LOOSE['used']} times in {gave_way} cases"
     )
     if examined == seeds_for(DEFAULT_BASE_SEED, DEFAULT_EXAMPLES):
         assert LOOSE["used"] == 0, "the fixed set needs the exact rule alone"
+    # Counted in cases, since one case can give way at several texts. The fixed set gives none.
+    drawn = len(set(examined) - set(seeds_for(DEFAULT_BASE_SEED, DEFAULT_EXAMPLES)))
+    mean = GAVE_WAY_PER_1000 * drawn / 1000
+    most = mean + 5 * mean**0.5 + 2
+    assert gave_way <= most, f"gave way in {gave_way} of {drawn} cases, at most {most:.1f}"
 
 
 Shape = Callable[[Case, Expected], bool]
