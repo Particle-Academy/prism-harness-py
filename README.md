@@ -1,5 +1,7 @@
 # Prism Harness for Python
 
+Install a released version. This branch is unreleased development.
+
 Durable agent sessions — threads, session state and store drivers. The Python
 port of [`particle-academy/prism-harness`](https://github.com/Particle-Academy/prism-harness).
 
