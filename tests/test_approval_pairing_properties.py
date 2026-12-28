@@ -1588,7 +1588,7 @@ def reads_a_no(case: Case, at: int, text: str, outcomes: set[str]) -> str | None
     harness ran.
 
     - Its approval id is used for two questions and got a no, and the result came after the
-      no or holds the arguments of another call.
+      no, or holds the arguments of another call, or is the stray one under its id.
     - The result came after the no, and the call shares its id, or has two questions and the
       first one got a no.
     - The result stands behind a later call with the same id and tool.
@@ -1598,7 +1598,8 @@ def reads_a_no(case: Case, at: int, text: str, outcomes: set[str]) -> str | None
     after = forged and insert is not None and insert.when == "after_decision"
     approvals = [r.approval_id for r in case.requests]
     asked = [r.approval_id for r in case.requests if r.tool_call_id == call.id]
-    if (call.lossy or after) and any(
+    strayed = case.stray is not None and case.calls[case.stray].id == call.id
+    if (call.lossy or after or strayed) and any(
         approvals.count(each) > 1 and text in noes_under(case, each) for each in asked
     ):
         return SAME_QUESTION
@@ -1635,12 +1636,17 @@ def why_it_moves(
     on behind the step, and a no was given under an id that does not say whose it is: calls
     share it, or the call has two questions. Not asked about a call the harness ran.
 
-    - A result of its own, stored after the no, gives way to the no.
+    - A result of its own, stored after the no or with the step, gives way to the no.
     - Without one: from "may have run" to the no, and from the no or the stray result to "may
-      have run" where the first send stored the outcome of another call.
+      have run" where the first send stored the outcome of another call. There also from the
+      stray result to the no, where calls share the id and one approval id asks twice about it.
     """
     call, insert = case.calls[at], case.insert
-    said = refusals(case).get(call.token, set())
+    approvals = [r.approval_id for r in case.requests]
+    asked = [r.approval_id for r in case.requests if r.tool_call_id == call.id]
+    said = refusals(case).get(call.token, set()).union(
+        *(noes_under(case, each) for each in asked if approvals.count(each) > 1)
+    )
     shared = sum(one.id == call.id for one in case.calls) > 1
     if (
         case.stray is None
@@ -1648,7 +1654,6 @@ def why_it_moves(
         or case.later is not None
         or copied(case)
         or (insert is not None and insert.kind in SUPERSEDES)
-        or call.prior
         or not said
         or not (shared or sum(r.tool_call_id == call.id for r in case.requests) > 1)
         or call.id not in (case.calls[case.stray].id, "")
@@ -1658,6 +1663,9 @@ def why_it_moves(
         or len(then) != 1
     ):
         return None
+    if call.prior:
+        gives_way = shared and was[0] == f"prior:{call.token}" and then[0] in said
+        return GIVES_WAY if gives_way else None
     if insert is not None and insert.kind == "tool_result" and insert.call == at:
         gives_way = (
             insert.when == "after_decision"
@@ -1675,6 +1683,9 @@ def why_it_moves(
         for one in case.calls
     )
     if settled and then[0] == MAY_HAVE_RUN and was[0] in said | {"stray"}:
+        return MOVES
+    asked_twice = shared and len(set(asked)) < len(asked)
+    if settled and asked_twice and was[0] == "stray" and then[0] in said:
         return MOVES
     return None
 
@@ -1707,6 +1718,17 @@ def why_it_changes(
         if was in (REPEATED, REPLACED_BY_LATER_STEP, NO_DECISION):
             return IN_DOUBT
         if at is not None and case.calls[at].lossy and was == f"prior:{call[2]}":
+            return TWO_RESULTS
+        # The later step's call had the result stored behind it, with another call's arguments.
+        insert, later = case.insert, case.later
+        if (
+            call[2] == "later"
+            and later is not None
+            and later.order == "before_insert"
+            and insert is not None
+            and insert.kind == "tool_result"
+            and was == f"forged:{case.calls[insert.call].token}"
+        ):
             return TWO_RESULTS
     return why_it_moves(case, at, [was], [then]) if at is not None else None
 
@@ -1800,18 +1822,20 @@ def texts_in_place(
         and old.id in (stray_id, "")
         and sum(other.id == old.id for other in case.earlier) > 1
     ]
-    # The same for the case's own step, where the call of a later one is the reader.
+    # The same for the case's own step, where the call of a later one, or of a copy, is the
+    # reader. A call with an id of its own is among them when two questions name it.
     passed_here = [
         held[1 if case.earlier else 0][at]
         for at, c in enumerate(case.calls)
         if stray_id
-        and not case.second
+        and c.gated
         and not c.prior
         and c.id in (stray_id, "")
-        and sum(other.id == c.id for other in case.calls) > 1
-        and all(other.gated for other in case.calls if other.id == c.id)
+        and (
+            sum(other.id == c.id for other in case.calls) > 1
+            or sum(r.tool_call_id == c.id for r in case.requests) > 1
+        )
         and every_call_refused(case, c.id)
-        and all(r.decision == "deny" for r in case.requests if r.tool_call_id == c.id)
     ]
     first = 1 if case.earlier else 0
     the_step = held[first] if len(held) > first else []
@@ -1862,7 +1886,8 @@ def texts_in_place(
                 else:
                     right = call[0] in (stray_id, "") or stray_id == ""
                     doubt = [(o, t) for o, t in others if t in ("stray", MAY_HAVE_RUN)]
-                    later = token == "later" and call[1] == GATED
+                    behind_it = token == "later" or (copied(case) and token.startswith("copy"))
+                    later = behind_it and call[1] == GATED
                     behind = passed + passed_here if later else passed
                     over = [o for o, t in doubt if t != "stray" and any(o is p for p in behind)]
                     if over and len(over) == len(doubt) and call[0] == stray_id:
@@ -2057,7 +2082,10 @@ def without_an_outcome(case: Case, session: Session, expected: Expected, own: st
             calls_with = sum(c.token == token for c in case.calls)
             lacks = set(stored) <= {MAY_HAVE_RUN} and sum(stored.values()) == calls_with - 1
         else:
-            lacks = set(stored) == {earlier} and earlier != MAY_HAVE_RUN
+            lacks = set(stored) == {earlier} and earlier not in (
+                MAY_HAVE_RUN,
+                expected.outcomes[token],
+            )
         if lacks:
             found.append(token)
     return found[0] if len(found) == 1 else None
@@ -2096,9 +2124,10 @@ def _left_open_at(
     call of the tool.
 
     Where a person said no to a question under an id that does not tell which call it is
-    about, the calls under that id are judged together: one at most reads such a no, one
-    at most reads the stray result, and only when every other call it can mean was
-    refused; all others read ``MAY_HAVE_RUN``. A call with an id of its own and two
+    about, the calls under that id are judged together: one at most reads such a no, or as
+    many as one approval id has questions about them, one at most reads the stray result,
+    and only when every other call it can mean was refused; all others read
+    ``MAY_HAVE_RUN``. A call with an id of its own and two
     questions can read a no that gives no reason instead of the stray result.
     """
     entries = session.thread().messages()
@@ -2179,14 +2208,24 @@ def _left_open_at(
         kind = TOGETHER
         judged = [place for place in under_it if last.get(place) == [MAY_HAVE_RUN]]
         allowed = [[MAY_HAVE_RUN], ["stray"], *([no] for no in own_noes)]
+        most = max([1, *Counter(asked).values()])
         right = (
             all(now.get(place) in allowed for place in judged)
-            and sum(bool(own_noes & set(now.get(place, []))) for place in under_it) <= 1
+            and sum(bool(own_noes & set(now.get(place, []))) for place in under_it) <= most
             and all(can_mean_only(place) for place in judged if now.get(place) == ["stray"])
         )
+        # Once every call under the id reads a no, the stray result can mean a call without one.
+        judged += [
+            place
+            for place in could
+            if held[place[0]][place[1]][0] == ""
+            and last.get(place) == [MAY_HAVE_RUN]
+            and now.get(place) == ["stray"]
+            and can_mean_only(place)
+        ]
     elif (
         alone
-        and len(set(asked)) > 1
+        and len(asked) > 1
         and asked[0] in standing
         and not any(
             (e.message.get("harness_started") or {}).get("approval_id") in asked for e in entries
@@ -3034,6 +3073,45 @@ KNOWN_CASES: dict[str, tuple[str, Case]] = {
             ),
             decision_order=(0, 1),
             stray=0,
+        ),
+    ),
+    "one-approval-id-for-two-questions-about-one-call": (
+        UNEXPLAINED,
+        Case(
+            seed=1568664431,
+            path="stored",
+            first="structured",
+            calls=(Call("b", True, "t2"),),
+            requests=(
+                Request("apr_3", "b", "deny", "no-205"),
+                Request("apr_3", "b", "deny", None),
+            ),
+            decision_order=(1, 0),
+            resumes=("text", "structured"),
+            stray=0,
+        ),
+    ),
+    "a-call-with-a-result-and-an-earlier-one-like-it": (
+        "a shared id, may have run",
+        Case(
+            seed=1568666224,
+            path="stored",
+            first="structured",
+            calls=(Call("b", True, "t0"), Call("b", True, "t1", prior=True)),
+            requests=(
+                Request("apr_2", "b", "approve", None),
+                Request("apr_2", "b", "none", None),
+            ),
+            decision_order=(1, 0),
+            resumes=("text", "structured"),
+            earlier=(
+                Call("b", True, "e0", decision="approve"),
+                Call("c", True, "e1", prior=True, decision="approve"),
+                Call("a", True, "e2", decision="deny"),
+                Call("b", True, "t1", prior=True, decision="approve"),
+            ),
+            string_arguments=True,
+            stray=1,
         ),
     ),
 }
