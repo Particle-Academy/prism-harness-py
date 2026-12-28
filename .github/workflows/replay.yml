@@ -53,7 +53,7 @@ jobs:
           base=$(( RUN_ID % 200000000 * 10 + PART * 1000000 + 1 )); round=0; bad=0; SECONDS=0
           while [ "$SECONDS" -lt 600 ]; do
             seed=$(( base + round * 250 ))
-            if ! PRISM_PROPERTY_BASE_SEED="$seed" PRISM_PROPERTY_EXAMPLES=250 python -m pytest -q -p no:cacheprovider tests/test_approval_pairing_properties.py > out.txt 2>&1; then
+            if ! PRISM_PROPERTY_BASE_SEED="$seed" PRISM_PROPERTY_EXAMPLES=250 python -m pytest -q -s -p no:cacheprovider tests/test_approval_pairing_properties.py > out.txt 2>&1; then
               bad=$(( bad + 1 )); echo "base $seed: RED"; grep -aE "^FAILED|broken:|broken there|^smallest|generated case" out.txt | cut -c1-2500 | sort -u | head -n 12
             fi
             grep -aiE "unclear|gave way" out.txt | cut -c1-300 | tail -n 1 || true
