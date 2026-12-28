@@ -1,0 +1,127 @@
+{
+ "two calls under one id": {
+  "made_by": "prism-ai-harness 0.5.4, through its public paths",
+  "rows": [
+   {
+    "harness": true,
+    "message": {
+     "content": "go",
+     "type": "user"
+    },
+    "position": 1,
+    "recorded_at": "2026-12-24T18:32:55.387876+00:00",
+    "run_id": "f71538ea-fbf0-40b1-b94c-73074b069470"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "",
+     "harness_tool_names": [
+      "echo"
+     ],
+     "tool_approval_requests": [
+      {
+       "approval_id": "apr_21746cecf5b1451ba073a3eb7f7d24fb",
+       "arguments_format": 1,
+       "tool_call_id": "c"
+      },
+      {
+       "approval_id": "apr_3c8b411f7166426a987cda5b60be33b9",
+       "arguments_format": 1,
+       "tool_call_id": "c"
+      }
+     ],
+     "tool_calls": [
+      {
+       "arguments": {
+        "value": 10
+       },
+       "id": "c",
+       "name": "echo",
+       "reasoning_id": null,
+       "reasoning_summary": null,
+       "result_id": null
+      },
+      {
+       "arguments": {
+        "value": 25
+       },
+       "id": "c",
+       "name": "echo",
+       "reasoning_id": null,
+       "reasoning_summary": null,
+       "result_id": null
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 2,
+    "recorded_at": "2026-12-24T18:32:55.388147+00:00",
+    "run_id": "f71538ea-fbf0-40b1-b94c-73074b069470"
+   },
+   {
+    "message": {
+     "tool_results": [
+      {
+       "args": {},
+       "result": "paid",
+       "tool_call_id": "c",
+       "tool_name": "echo"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 3,
+    "recorded_at": "2026-12-24T18:32:55.388369+00:00",
+    "run_id": null
+   },
+   {
+    "harness": true,
+    "message": {
+     "harness_answers_step": {
+      "position": 2
+     },
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {},
+       "artifacts": [],
+       "result": "paid",
+       "tool_call_id": "c",
+       "tool_call_result_id": null,
+       "tool_name": "echo"
+      },
+      {
+       "args": {
+        "value": 25
+       },
+       "artifacts": [],
+       "result": "Tool call was not run because another call in this step has the same id",
+       "tool_call_id": "c",
+       "tool_call_result_id": null,
+       "tool_name": "echo"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 4,
+    "recorded_at": "2026-12-24T18:32:55.390480+00:00",
+    "run_id": "d0d55302-1d97-4e07-a7a0-3f3826f691b8"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "Done.",
+     "tool_approval_requests": [],
+     "tool_calls": [],
+     "type": "assistant"
+    },
+    "position": 5,
+    "recorded_at": "2026-12-24T18:32:55.391183+00:00",
+    "run_id": "d0d55302-1d97-4e07-a7a0-3f3826f691b8"
+   }
+  ]
+ }
+}

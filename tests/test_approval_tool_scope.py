@@ -23,7 +23,6 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
-from prism_harness.thread import _record_in_run
 from prism_harness.thread_rows import ToolCallInput, approval_tool_scope, assistant_row
 
 R = TypeVar("R")
@@ -44,12 +43,9 @@ def exercise(
     directory = tempfile.mkdtemp(prefix="prism-approval-scope-")
 
     def open_session() -> Session:
-        # The runtime serving the session, as it stands when opened, is
-        # registered (a step written parked records what it supplies, G-493).
         harness = PrismHarness(
             drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
             stores={"ephemeral": "memory", "durable": "files"},
-            runtime=runtime(),
         )
         return (
             harness.for_(Participant("User", 1))
@@ -134,9 +130,7 @@ def exercise(
             )
             if "scope" in seed:
                 row["harness_tool_names"] = seed["scope"]
-            # As the runtime stores its own paused row (G-387 round 16: a
-            # host-recorded row's harness_tool_names reads as absent).
-            _record_in_run(session.thread(), [row], "seeded-run")
+            session.thread().record([row])
             pending_id = "approval-1"
         else:
             first = runtime().send(session, "A test turn.", requested)
@@ -185,8 +179,7 @@ def exercise(
                             ],
                         )
                         row["harness_tool_names"] = ["scope_safe"]
-                        _record_in_run(
-                            fresh.thread(),
+                        fresh.thread().record(
                             [
                                 {"type": "user", "content": "A concurrent narrowed turn."},
                                 row,
@@ -201,8 +194,7 @@ def exercise(
                                         }
                                     ],
                                 },
-                            ],
-                            "concurrent-run",
+                            ]
                         )
                     return native_lock(callback, ttl_seconds, wait_seconds)
 
@@ -228,7 +220,7 @@ def exercise(
             else:
                 runtime().send(fresh, "")
     except HarnessError as failure:
-        if failure.code not in ("tool_not_available", "offer_probe_required"):
+        if failure.code != "tool_not_available":
             raise
         refusal = failure.code
     assert offers
@@ -271,12 +263,9 @@ def test_legacy_decisions_fail_closed_with_a_constant_diagnostic(
     row = exercise(seed={}, decision=decision)
     assert row["counts"]["scope_safe"] == (1 if decision else 0)
     assert row["counts"]["scope_ceiling"] == 0
-    # The requested tools, approved or not (G-387 round 17, the reference's
-    # rule): the resolution can answer a denied call as it answers a step the
-    # runtime wrote; a denied call still never runs.
-    assert row["offers"][0] == ["scope_safe"]
+    assert row["offers"][0] == (["scope_safe"] if decision else [])
     assert [record.message for record in caplog.records] == [
-        "Pending approval has no valid stored tool scope; offering the requested tools only."
+        "Pending approval has no valid stored tool scope; offering approved requests only."
     ]
 
 
@@ -289,10 +278,7 @@ def test_an_empty_stored_list_stays_empty() -> None:
 def test_a_malformed_stored_wildcard_does_not_grant_authority() -> None:
     row = exercise(seed={"scope": ["*"]}, decision=False)
     assert row["counts"]["scope_ceiling"] == 0
-    # Read as no stored offer: the requested tool only (G-387 round 17),
-    # never the wildcard's whole mode; the denied call runs nothing.
-    assert row["offers"][0] == ["scope_safe"]
-    assert row["counts"]["scope_safe"] == 0
+    assert row["offers"][0] == []
 
 
 def test_a_wildcard_mode_freezes_actual_names() -> None:
@@ -313,11 +299,7 @@ def test_completed_turn_does_not_reuse_a_scope() -> None:
     assert approval_tool_scope([assistant_row("", []), {"type": "user", "content": "new"}]) is None
 
 
-def test_a_step_parked_while_the_resume_waited_for_the_lock_is_not_answered_by_it() -> None:
-    # The resume judged the step it read; a concurrent run parked another
-    # before the lock was held. The resume answers only the step it judged,
-    # so it is refused, with nothing written and nothing run.
+def test_refreshed_approval_keeps_its_own_scope_after_waiting_for_the_real_lock() -> None:
     row = exercise(decision=True, refresh_before_lock=True)
-    assert row["refusal"] == "offer_probe_required"
-    assert row["counts"] == {"scope_safe": 0, "scope_ceiling": 0, "scope_late": 0}
-    assert len(row["offers"]) == 1
+    assert row["counts"]["scope_ceiling"] == 0
+    assert row["offers"][-1] == ["scope_safe"]

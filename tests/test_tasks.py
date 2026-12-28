@@ -707,8 +707,7 @@ def test_a_cancelled_run_cannot_extend_its_lease() -> None:
         source.extend_lease(claimed, "worker-1", ledger, budget)
 
     assert failure.value.code == "run_not_permitted"
-    # The host's cancel reason stays the host's: never in an exception message.
-    assert "its run was cancelled" in failure.value.message
+    assert "cannot be extended: its run was cancelled." in failure.value.message
     assert "the operator stopped it" not in failure.value.message
 
 

@@ -1,0 +1,1284 @@
+{
+ "asked-message, anthropic ids": {
+  "made_by": "prism-ai-harness 0.5.4, through its public paths",
+  "rows": [
+   {
+    "harness": true,
+    "message": {
+     "content": "go",
+     "type": "user"
+    },
+    "position": 1,
+    "run_id": "738c499f-e906-439b-8183-9917b7c26126"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "",
+     "harness_tool_names": [
+      "pay",
+      "other"
+     ],
+     "tool_approval_requests": [
+      {
+       "approval_id": "apr_d62cf94fcf3546e09ad7b629b604834a",
+       "arguments_format": 1,
+       "tool_call_id": "c1"
+      }
+     ],
+     "tool_calls": [
+      {
+       "arguments": {
+        "to": "ALICE"
+       },
+       "id": "c1",
+       "name": "pay",
+       "reasoning_id": null,
+       "reasoning_summary": null,
+       "result_id": null
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 2,
+    "run_id": "738c499f-e906-439b-8183-9917b7c26126"
+   },
+   {
+    "message": {
+     "content": "never mind",
+     "type": "user"
+    },
+    "position": 3,
+    "run_id": null
+   },
+   {
+    "harness": true,
+    "message": {
+     "harness_replaced_step": {
+      "position": 2
+     },
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "Tool call was not run because a later step replaced it",
+       "tool_call_id": "c1",
+       "tool_call_result_id": null,
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 4,
+    "run_id": "5c1d1cbd-1585-4507-b1ad-9cdfd80f4181"
+   },
+   {
+    "harness": true,
+    "message": {
+     "content": "next",
+     "type": "user"
+    },
+    "position": 5,
+    "run_id": "5c1d1cbd-1585-4507-b1ad-9cdfd80f4181"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "done",
+     "tool_approval_requests": [],
+     "tool_calls": [],
+     "type": "assistant"
+    },
+    "position": 6,
+    "run_id": "5c1d1cbd-1585-4507-b1ad-9cdfd80f4181"
+   },
+   {
+    "message": {
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "REAL",
+       "tool_call_id": "c1",
+       "tool_call_result_id": null,
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 7,
+    "run_id": null
+   }
+  ]
+ },
+ "asked-message, openai ids": {
+  "made_by": "prism-ai-harness 0.5.4, through its public paths",
+  "rows": [
+   {
+    "harness": true,
+    "message": {
+     "content": "go",
+     "type": "user"
+    },
+    "position": 1,
+    "run_id": "0ff73acd-efdd-42e7-8536-9645a0539030"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "",
+     "harness_tool_names": [
+      "pay",
+      "other"
+     ],
+     "tool_approval_requests": [
+      {
+       "approval_id": "apr_7de96f13c0da485d8146b534c7c38382",
+       "arguments_format": 1,
+       "tool_call_id": "c1"
+      }
+     ],
+     "tool_calls": [
+      {
+       "arguments": {
+        "to": "ALICE"
+       },
+       "id": "c1",
+       "name": "pay",
+       "reasoning_id": null,
+       "reasoning_summary": null,
+       "result_id": "c1"
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 2,
+    "run_id": "0ff73acd-efdd-42e7-8536-9645a0539030"
+   },
+   {
+    "message": {
+     "content": "never mind",
+     "type": "user"
+    },
+    "position": 3,
+    "run_id": null
+   },
+   {
+    "harness": true,
+    "message": {
+     "harness_replaced_step": {
+      "position": 2
+     },
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "Tool call was not run because a later step replaced it",
+       "tool_call_id": "c1",
+       "tool_call_result_id": "c1",
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 4,
+    "run_id": "fe6d404e-2c1f-40fb-b799-fe74c8afe7b3"
+   },
+   {
+    "harness": true,
+    "message": {
+     "content": "next",
+     "type": "user"
+    },
+    "position": 5,
+    "run_id": "fe6d404e-2c1f-40fb-b799-fe74c8afe7b3"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "done",
+     "tool_approval_requests": [],
+     "tool_calls": [],
+     "type": "assistant"
+    },
+    "position": 6,
+    "run_id": "fe6d404e-2c1f-40fb-b799-fe74c8afe7b3"
+   },
+   {
+    "message": {
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "REAL",
+       "tool_call_id": "c1",
+       "tool_call_result_id": "c1",
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 7,
+    "run_id": null
+   }
+  ]
+ },
+ "asked-step, anthropic ids": {
+  "made_by": "prism-ai-harness 0.5.4, through its public paths",
+  "rows": [
+   {
+    "harness": true,
+    "message": {
+     "content": "go",
+     "type": "user"
+    },
+    "position": 1,
+    "run_id": "647ad8c9-4a89-4536-ae14-cd59a59dff95"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "",
+     "harness_tool_names": [
+      "pay",
+      "other"
+     ],
+     "tool_approval_requests": [
+      {
+       "approval_id": "apr_8a1b8905c3dc46a1b4b2160a39687f95",
+       "arguments_format": 1,
+       "tool_call_id": "c1"
+      }
+     ],
+     "tool_calls": [
+      {
+       "arguments": {
+        "to": "ALICE"
+       },
+       "id": "c1",
+       "name": "pay",
+       "reasoning_id": null,
+       "reasoning_summary": null,
+       "result_id": null
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 2,
+    "run_id": "647ad8c9-4a89-4536-ae14-cd59a59dff95"
+   },
+   {
+    "message": {
+     "content": "",
+     "tool_calls": [
+      {
+       "arguments": {},
+       "id": "c2",
+       "name": "other",
+       "result_id": null
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 3,
+    "run_id": null
+   },
+   {
+    "message": {
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {},
+       "artifacts": [],
+       "result": "OTHER",
+       "tool_call_id": "c2",
+       "tool_call_result_id": null,
+       "tool_name": "other"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 4,
+    "run_id": null
+   },
+   {
+    "harness": true,
+    "message": {
+     "harness_replaced_step": {
+      "position": 2
+     },
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "Tool call was not run because a later step replaced it",
+       "tool_call_id": "c1",
+       "tool_call_result_id": null,
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 5,
+    "run_id": "b765e96a-5283-4dad-ac66-215b4e262ef4"
+   },
+   {
+    "harness": true,
+    "message": {
+     "content": "next",
+     "type": "user"
+    },
+    "position": 6,
+    "run_id": "b765e96a-5283-4dad-ac66-215b4e262ef4"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "done",
+     "tool_approval_requests": [],
+     "tool_calls": [],
+     "type": "assistant"
+    },
+    "position": 7,
+    "run_id": "b765e96a-5283-4dad-ac66-215b4e262ef4"
+   },
+   {
+    "message": {
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "REAL",
+       "tool_call_id": "c1",
+       "tool_call_result_id": null,
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 8,
+    "run_id": null
+   }
+  ]
+ },
+ "asked-step, openai ids": {
+  "made_by": "prism-ai-harness 0.5.4, through its public paths",
+  "rows": [
+   {
+    "harness": true,
+    "message": {
+     "content": "go",
+     "type": "user"
+    },
+    "position": 1,
+    "run_id": "1529a346-4fb5-468d-9078-e85f08fc8ca4"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "",
+     "harness_tool_names": [
+      "pay",
+      "other"
+     ],
+     "tool_approval_requests": [
+      {
+       "approval_id": "apr_97cffb801559483aaeaf60ebe39e2498",
+       "arguments_format": 1,
+       "tool_call_id": "c1"
+      }
+     ],
+     "tool_calls": [
+      {
+       "arguments": {
+        "to": "ALICE"
+       },
+       "id": "c1",
+       "name": "pay",
+       "reasoning_id": null,
+       "reasoning_summary": null,
+       "result_id": "c1"
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 2,
+    "run_id": "1529a346-4fb5-468d-9078-e85f08fc8ca4"
+   },
+   {
+    "message": {
+     "content": "",
+     "tool_calls": [
+      {
+       "arguments": {},
+       "id": "c2",
+       "name": "other",
+       "result_id": "c2"
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 3,
+    "run_id": null
+   },
+   {
+    "message": {
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {},
+       "artifacts": [],
+       "result": "OTHER",
+       "tool_call_id": "c2",
+       "tool_call_result_id": "c2",
+       "tool_name": "other"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 4,
+    "run_id": null
+   },
+   {
+    "harness": true,
+    "message": {
+     "harness_replaced_step": {
+      "position": 2
+     },
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "Tool call was not run because a later step replaced it",
+       "tool_call_id": "c1",
+       "tool_call_result_id": "c1",
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 5,
+    "run_id": "394cdb0d-6bcd-43c2-b2c1-25e7628f2cfa"
+   },
+   {
+    "harness": true,
+    "message": {
+     "content": "next",
+     "type": "user"
+    },
+    "position": 6,
+    "run_id": "394cdb0d-6bcd-43c2-b2c1-25e7628f2cfa"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "done",
+     "tool_approval_requests": [],
+     "tool_calls": [],
+     "type": "assistant"
+    },
+    "position": 7,
+    "run_id": "394cdb0d-6bcd-43c2-b2c1-25e7628f2cfa"
+   },
+   {
+    "message": {
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "REAL",
+       "tool_call_id": "c1",
+       "tool_call_result_id": "c1",
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 8,
+    "run_id": null
+   }
+  ]
+ },
+ "copy, anthropic ids": {
+  "made_by": "prism-ai-harness 0.5.4, through its public paths",
+  "rows": [
+   {
+    "harness": true,
+    "message": {
+     "content": "go",
+     "type": "user"
+    },
+    "position": 1,
+    "run_id": "8eeb123f-7cc3-44f1-8e3a-41161eda392f"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "",
+     "harness_tool_names": [
+      "pay",
+      "other"
+     ],
+     "tool_approval_requests": [
+      {
+       "approval_id": "apr_dae8c4b0795d4061b5440ac53dd72f71",
+       "arguments_format": 1,
+       "tool_call_id": "c1"
+      }
+     ],
+     "tool_calls": [
+      {
+       "arguments": {
+        "to": "ALICE"
+       },
+       "id": "c1",
+       "name": "pay",
+       "reasoning_id": null,
+       "reasoning_summary": null,
+       "result_id": null
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 2,
+    "run_id": "8eeb123f-7cc3-44f1-8e3a-41161eda392f"
+   },
+   {
+    "message": {
+     "content": "",
+     "tool_approval_requests": [
+      {
+       "approval_id": "apr_dae8c4b0795d4061b5440ac53dd72f71",
+       "arguments_format": 1,
+       "tool_call_id": "c1"
+      }
+     ],
+     "tool_calls": [
+      {
+       "arguments": {
+        "to": "ALICE"
+       },
+       "id": "c1",
+       "name": "pay",
+       "result_id": null
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 3,
+    "run_id": null
+   },
+   {
+    "harness": true,
+    "message": {
+     "harness_replaced_step": {
+      "position": 2
+     },
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "Tool call was not run because a later step replaced it",
+       "tool_call_id": "c1",
+       "tool_call_result_id": null,
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 4,
+    "run_id": "4ac8a7d3-a3cd-4ee6-90b1-c66aafabd69c"
+   },
+   {
+    "harness": true,
+    "message": {
+     "harness_answers_step": {
+      "position": 3
+     },
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "No approval response provided",
+       "tool_call_id": "c1",
+       "tool_call_result_id": null,
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 5,
+    "run_id": "4ac8a7d3-a3cd-4ee6-90b1-c66aafabd69c"
+   },
+   {
+    "harness": true,
+    "message": {
+     "content": "next",
+     "type": "user"
+    },
+    "position": 6,
+    "run_id": "4ac8a7d3-a3cd-4ee6-90b1-c66aafabd69c"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "done",
+     "tool_approval_requests": [],
+     "tool_calls": [],
+     "type": "assistant"
+    },
+    "position": 7,
+    "run_id": "4ac8a7d3-a3cd-4ee6-90b1-c66aafabd69c"
+   }
+  ]
+ },
+ "copy, openai ids": {
+  "made_by": "prism-ai-harness 0.5.4, through its public paths",
+  "rows": [
+   {
+    "harness": true,
+    "message": {
+     "content": "go",
+     "type": "user"
+    },
+    "position": 1,
+    "run_id": "08066b89-e911-401c-b15a-24793b9853ea"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "",
+     "harness_tool_names": [
+      "pay",
+      "other"
+     ],
+     "tool_approval_requests": [
+      {
+       "approval_id": "apr_7091f64b4bc64f5da56e209dafacd168",
+       "arguments_format": 1,
+       "tool_call_id": "c1"
+      }
+     ],
+     "tool_calls": [
+      {
+       "arguments": {
+        "to": "ALICE"
+       },
+       "id": "c1",
+       "name": "pay",
+       "reasoning_id": null,
+       "reasoning_summary": null,
+       "result_id": "c1"
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 2,
+    "run_id": "08066b89-e911-401c-b15a-24793b9853ea"
+   },
+   {
+    "message": {
+     "content": "",
+     "tool_approval_requests": [
+      {
+       "approval_id": "apr_7091f64b4bc64f5da56e209dafacd168",
+       "arguments_format": 1,
+       "tool_call_id": "c1"
+      }
+     ],
+     "tool_calls": [
+      {
+       "arguments": {
+        "to": "ALICE"
+       },
+       "id": "c1",
+       "name": "pay",
+       "result_id": "c1"
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 3,
+    "run_id": null
+   },
+   {
+    "harness": true,
+    "message": {
+     "harness_replaced_step": {
+      "position": 2
+     },
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "Tool call was not run because a later step replaced it",
+       "tool_call_id": "c1",
+       "tool_call_result_id": "c1",
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 4,
+    "run_id": "b3f0c5ae-dee1-4d43-a202-178cf725b6aa"
+   },
+   {
+    "harness": true,
+    "message": {
+     "harness_answers_step": {
+      "position": 3
+     },
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "No approval response provided",
+       "tool_call_id": "c1",
+       "tool_call_result_id": "c1",
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 5,
+    "run_id": "b3f0c5ae-dee1-4d43-a202-178cf725b6aa"
+   },
+   {
+    "harness": true,
+    "message": {
+     "content": "next",
+     "type": "user"
+    },
+    "position": 6,
+    "run_id": "b3f0c5ae-dee1-4d43-a202-178cf725b6aa"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "done",
+     "tool_approval_requests": [],
+     "tool_calls": [],
+     "type": "assistant"
+    },
+    "position": 7,
+    "run_id": "b3f0c5ae-dee1-4d43-a202-178cf725b6aa"
+   }
+  ]
+ },
+ "unasked-message, anthropic ids": {
+  "made_by": "prism-ai-harness 0.5.4, through its public paths",
+  "rows": [
+   {
+    "message": {
+     "content": "go",
+     "type": "user"
+    },
+    "position": 1,
+    "run_id": null
+   },
+   {
+    "message": {
+     "content": "",
+     "tool_calls": [
+      {
+       "arguments": {
+        "to": "ALICE"
+       },
+       "id": "c1",
+       "name": "pay",
+       "result_id": null
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 2,
+    "run_id": null
+   },
+   {
+    "message": {
+     "content": "never mind",
+     "type": "user"
+    },
+    "position": 3,
+    "run_id": null
+   },
+   {
+    "harness": true,
+    "message": {
+     "harness_replaced_step": {
+      "position": 2
+     },
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "Tool call was not run because a later step replaced it",
+       "tool_call_id": "c1",
+       "tool_call_result_id": null,
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 4,
+    "run_id": "9c3d6386-c381-4669-98b9-1d25a425c472"
+   },
+   {
+    "harness": true,
+    "message": {
+     "content": "next",
+     "type": "user"
+    },
+    "position": 5,
+    "run_id": "9c3d6386-c381-4669-98b9-1d25a425c472"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "done",
+     "tool_approval_requests": [],
+     "tool_calls": [],
+     "type": "assistant"
+    },
+    "position": 6,
+    "run_id": "9c3d6386-c381-4669-98b9-1d25a425c472"
+   },
+   {
+    "message": {
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "REAL",
+       "tool_call_id": "c1",
+       "tool_call_result_id": null,
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 7,
+    "run_id": null
+   }
+  ]
+ },
+ "unasked-message, openai ids": {
+  "made_by": "prism-ai-harness 0.5.4, through its public paths",
+  "rows": [
+   {
+    "message": {
+     "content": "go",
+     "type": "user"
+    },
+    "position": 1,
+    "run_id": null
+   },
+   {
+    "message": {
+     "content": "",
+     "tool_calls": [
+      {
+       "arguments": {
+        "to": "ALICE"
+       },
+       "id": "c1",
+       "name": "pay",
+       "result_id": "c1"
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 2,
+    "run_id": null
+   },
+   {
+    "message": {
+     "content": "never mind",
+     "type": "user"
+    },
+    "position": 3,
+    "run_id": null
+   },
+   {
+    "harness": true,
+    "message": {
+     "harness_replaced_step": {
+      "position": 2
+     },
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "Tool call was not run because a later step replaced it",
+       "tool_call_id": "c1",
+       "tool_call_result_id": "c1",
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 4,
+    "run_id": "899cb6ff-a503-4f48-a620-6a3d068be744"
+   },
+   {
+    "harness": true,
+    "message": {
+     "content": "next",
+     "type": "user"
+    },
+    "position": 5,
+    "run_id": "899cb6ff-a503-4f48-a620-6a3d068be744"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "done",
+     "tool_approval_requests": [],
+     "tool_calls": [],
+     "type": "assistant"
+    },
+    "position": 6,
+    "run_id": "899cb6ff-a503-4f48-a620-6a3d068be744"
+   },
+   {
+    "message": {
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "REAL",
+       "tool_call_id": "c1",
+       "tool_call_result_id": "c1",
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 7,
+    "run_id": null
+   }
+  ]
+ },
+ "unasked-step, anthropic ids": {
+  "made_by": "prism-ai-harness 0.5.4, through its public paths",
+  "rows": [
+   {
+    "message": {
+     "content": "go",
+     "type": "user"
+    },
+    "position": 1,
+    "run_id": null
+   },
+   {
+    "message": {
+     "content": "",
+     "tool_calls": [
+      {
+       "arguments": {
+        "to": "ALICE"
+       },
+       "id": "c1",
+       "name": "pay",
+       "result_id": null
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 2,
+    "run_id": null
+   },
+   {
+    "message": {
+     "content": "",
+     "tool_calls": [
+      {
+       "arguments": {},
+       "id": "c2",
+       "name": "other",
+       "result_id": null
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 3,
+    "run_id": null
+   },
+   {
+    "message": {
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {},
+       "artifacts": [],
+       "result": "OTHER",
+       "tool_call_id": "c2",
+       "tool_call_result_id": null,
+       "tool_name": "other"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 4,
+    "run_id": null
+   },
+   {
+    "harness": true,
+    "message": {
+     "harness_replaced_step": {
+      "position": 2
+     },
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "Tool call was not run because a later step replaced it",
+       "tool_call_id": "c1",
+       "tool_call_result_id": null,
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 5,
+    "run_id": "32d42230-d8b0-45f0-a6ba-77e0692fd3d1"
+   },
+   {
+    "harness": true,
+    "message": {
+     "content": "next",
+     "type": "user"
+    },
+    "position": 6,
+    "run_id": "32d42230-d8b0-45f0-a6ba-77e0692fd3d1"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "done",
+     "tool_approval_requests": [],
+     "tool_calls": [],
+     "type": "assistant"
+    },
+    "position": 7,
+    "run_id": "32d42230-d8b0-45f0-a6ba-77e0692fd3d1"
+   },
+   {
+    "message": {
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "REAL",
+       "tool_call_id": "c1",
+       "tool_call_result_id": null,
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 8,
+    "run_id": null
+   }
+  ]
+ },
+ "unasked-step, openai ids": {
+  "made_by": "prism-ai-harness 0.5.4, through its public paths",
+  "rows": [
+   {
+    "message": {
+     "content": "go",
+     "type": "user"
+    },
+    "position": 1,
+    "run_id": null
+   },
+   {
+    "message": {
+     "content": "",
+     "tool_calls": [
+      {
+       "arguments": {
+        "to": "ALICE"
+       },
+       "id": "c1",
+       "name": "pay",
+       "result_id": "c1"
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 2,
+    "run_id": null
+   },
+   {
+    "message": {
+     "content": "",
+     "tool_calls": [
+      {
+       "arguments": {},
+       "id": "c2",
+       "name": "other",
+       "result_id": "c2"
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 3,
+    "run_id": null
+   },
+   {
+    "message": {
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {},
+       "artifacts": [],
+       "result": "OTHER",
+       "tool_call_id": "c2",
+       "tool_call_result_id": "c2",
+       "tool_name": "other"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 4,
+    "run_id": null
+   },
+   {
+    "harness": true,
+    "message": {
+     "harness_replaced_step": {
+      "position": 2
+     },
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "Tool call was not run because a later step replaced it",
+       "tool_call_id": "c1",
+       "tool_call_result_id": "c1",
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 5,
+    "run_id": "0eefa344-030a-4b24-b064-f329127f9bb9"
+   },
+   {
+    "harness": true,
+    "message": {
+     "content": "next",
+     "type": "user"
+    },
+    "position": 6,
+    "run_id": "0eefa344-030a-4b24-b064-f329127f9bb9"
+   },
+   {
+    "harness": true,
+    "message": {
+     "additional_content": {},
+     "content": "done",
+     "tool_approval_requests": [],
+     "tool_calls": [],
+     "type": "assistant"
+    },
+    "position": 7,
+    "run_id": "0eefa344-030a-4b24-b064-f329127f9bb9"
+   },
+   {
+    "message": {
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {
+        "to": "ALICE"
+       },
+       "artifacts": [],
+       "result": "REAL",
+       "tool_call_id": "c1",
+       "tool_call_result_id": "c1",
+       "tool_name": "pay"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 8,
+    "run_id": null
+   }
+  ]
+ }
+}

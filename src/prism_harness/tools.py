@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
@@ -18,7 +19,6 @@ __all__ = [
     "CallPolicy",
     "HarnessTool",
     "OfferPolicy",
-    "ScopedTool",
     "ToolAuthorizer",
     "ToolFactory",
     "ToolProvider",
@@ -182,64 +182,39 @@ class ToolRegistry:
     def _strict(self) -> bool:
         return self._agent is not None or self._refuse_duplicates
 
-    def declarations(self) -> list[object]:
-        """The statically registered tools, for what they declare about themselves.
-
-        A tool may carry ``server`` (the MCP server it comes from) and ``tier``
-        (``read_only``, ``write`` or ``destructive``; advisory). For a tool that
-        arrives through ``register_provider`` the REGISTRY sets ``server`` to the
-        provider's registered name, whatever the tool itself says.
-        """
-        return list(self._tools.values())
-
     def names(self) -> list[str]:
         """Every name this registry can produce without a session."""
         return sorted({*self._tools, *self._factories})
 
     def resolve(
-        self,
-        names: Sequence[str],
-        session: Session | None = None,
-        *,
-        strict: bool = False,
+        self, names: Sequence[str], session: Session | None = None
     ) -> dict[str, HarnessTool]:
         """Resolve the named tools for a session.
 
         ``'*'`` means every tool this registry can produce. A name that resolves
-        to nothing is left out, never granted, as the reference resolves it
-        (see :meth:`resolve_detailed`); ``strict=True`` refuses it instead.
+        to nothing is an ERROR rather than a silent omission: a mode that lists
+        a tool it cannot get is a misconfiguration, and dropping it quietly
+        would leave a run wondering why the model never called it.
         """
-        return {
-            name: entry.tool
-            for name, entry in self.resolve_detailed(names, session, strict=strict).items()
-        }
+        return {name: entry.tool for name, entry in self.resolve_detailed(names, session).items()}
 
     def resolve_detailed(
-        self,
-        names: Sequence[str],
-        session: Session | None = None,
-        *,
-        strict: bool = False,
+        self, names: Sequence[str], session: Session | None = None
     ) -> dict[str, ResolvedTool]:
-        """As the reference resolves: a name no source supplies is LEFT OUT,
-        never granted, so a mode naming such a tool is offered the rest.
-        Inside an agent namespace a name the namespace does not register is
-        refused, and ``strict=True`` refuses any such name, with
-        ``tool_not_available``."""
         if session is not None and session.agent != self._agent:
             if self._agent is not None:
                 raise ValueError("Harness registry/session agent mismatch.")
-            return self.for_agent(session.agent).resolve_detailed(names, session, strict=strict)
+            return self.for_agent(session.agent).resolve_detailed(names, session)
         provided: dict[str, HarnessTool] = {}
         metadata = self._metadata.copy()
 
         if session is not None:
-            for server, (provider, owner) in self._providers.items():
+            for provider, owner in self._providers.values():
                 for tool in provider(session):
                     previous = metadata.get(tool.name)
                     if self._strict() and previous is not None:
                         raise RegistrationCollision(self._agent, tool.name, previous[0], owner)
-                    provided[tool.name] = scoped_tool(tool, server)
+                    provided[tool.name] = tool
                     metadata[tool.name] = (owner, "provider")
 
         available = sorted({*self._tools, *self._factories, *provided})
@@ -259,8 +234,6 @@ class ToolRegistry:
             factory = self._factories.get(name)
 
             if factory is None:
-                if not strict and self._agent is None:
-                    continue
                 raise HarnessError.tool_not_available(name, available)
 
             if session is None:
@@ -283,48 +256,6 @@ class ToolRegistry:
         return resolved
 
 
-class ScopedTool:
-    """A provider's tool, scoped to the provider's registered name (G-326).
-
-    OVERRIDES rather than refuses a tool that claims another server: refusing
-    would let one tool with a bad claim take every tool of every provider out of
-    the run, and once overridden the claim has no effect anyway, because the
-    tool can then only match a policy entry that names the provider it really
-    came from. Everything else is read from the original tool.
-    """
-
-    __slots__ = ("_server", "_tool")
-
-    def __init__(self, tool: HarnessTool, server: str) -> None:
-        self._tool = tool
-        self._server = server
-
-    @property
-    def name(self) -> str:
-        return self._tool.name
-
-    @property
-    def server(self) -> str:
-        return self._server
-
-    def handle(self, args: dict[str, Any]) -> Any:
-        return self._tool.handle(args)
-
-    def __getattr__(self, key: str) -> Any:
-        # Only reached for a name this class does not define. Its own slots are
-        # refused here so a half-built copy cannot recurse looking for them.
-        if key in ScopedTool.__slots__:
-            raise AttributeError(key)
-        return getattr(self._tool, key)
-
-
-def scoped_tool(tool: HarnessTool, server: str) -> HarnessTool:
-    """``tool`` with ``server`` set to the provider's name; ``tool`` itself when it already is."""
-    if getattr(tool, "server", None) == server:
-        return tool
-    return ScopedTool(tool, server)
-
-
 class AuthorizedTool:
     """A tool that asks the policy AGAIN, at call time, with the arguments.
 
@@ -343,24 +274,21 @@ class AuthorizedTool:
     def name(self) -> str:
         return self._tool.name
 
-    # Carried through, because the host tool policy decides on them: a wrapper
-    # that dropped ``server`` would let an unscoped entry match an MCP tool, and
-    # one that dropped ``tier`` would let a destructive tool run unasked.
-    @property
-    def server(self) -> str | None:
-        server = getattr(self._tool, "server", None)
-        return server if isinstance(server, str) else None
+    def allowed_now(self, session: Session) -> list[HarnessTool]:
+        """This tool when the offer policy still allows it, or nothing."""
+        return self._authorizer.allowed(session, {self.name: self._tool})
 
-    @property
-    def tier(self) -> str | None:
-        tier = getattr(self._tool, "tier", None)
-        return tier if isinstance(tier, str) else None
+    def asked(self, args: dict[str, Any]) -> tuple[HarnessTool, bool]:
+        """The tool itself, and whether the call policy allows this call of it."""
+        return self._tool, bool(self._authorizer.allows_call(self._session, self._tool, args))
 
     def handle(self, args: dict[str, Any]) -> Any:
-        if not self._authorizer.allows_call(self._session, self._tool, args):
-            raise HarnessError.call_not_authorized(self._tool.name)
+        # The policy gets a copy: what it changes there does not reach the tool.
+        tool, allowed = self.asked(deepcopy(args))
+        if not allowed:
+            raise HarnessError.call_not_authorized(tool.name)
 
-        return self._tool.handle(args)
+        return tool.handle(args)
 
 
 class ToolAuthorizer:

@@ -34,7 +34,6 @@ from prism_harness import (
     Participant,
     PrismHarness,
     Session,
-    ToolApprovalExpired,
     ToolRegistry,
     record_approval,
 )
@@ -43,6 +42,8 @@ LEGACY: dict[str, Any] = json.loads(
     (Path(__file__).parent / "fixtures" / "legacy-approvals-0.5.1.json").read_text(encoding="utf-8")
 )
 EXPIRED = "has expired"
+#: What the call reads: these rows do not say that the harness recorded the step.
+MAY_HAVE_RUN = "Tool call has no stored result, it may have run"
 
 
 @pytest.fixture(autouse=True)
@@ -55,15 +56,11 @@ def _no_network(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     yield
 
 
-def _session(runtime: AgentRuntime | None = None) -> Session:
-    """``runtime``: the one serving the session (a run's, or one configured
-    as every run here is), registered with the harness: a step a host parks
-    records what it supplies (G-493)."""
-    directory = tempfile.mkdtemp(prefix="prism-g351-")
+def _session() -> Session:
+    directory = tempfile.mkdtemp(prefix="prism-legacy-expiry-")
     harness = PrismHarness(
         drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
         stores={"ephemeral": "memory", "durable": "files"},
-        runtime=runtime if runtime is not None else _Run([]).agent,
     )
     return (
         harness.for_(Participant("User", 1))
@@ -119,9 +116,9 @@ def _resume(
     approved: bool = True,
     responses: list[LlmResponse] | None = None,
 ) -> tuple[_Run, Any, list[dict[str, Any]]]:
-    run = _Run(responses or [])
-    session = _session(run.agent)
+    session = _session()
     session.thread().record(rows)
+    run = _Run(responses or [])
     record_approval(session, approval_id, approved)
     response = run.agent.send(session, "")
     stored = [entry.message for entry in session.thread().messages()]
@@ -160,8 +157,8 @@ def test_expires_the_row_the_released_version_wrote(form: str) -> None:
     assert run.received == []
     assert response.finish_reason == "stop"
     sent = json.dumps(run.requests[0].messages)
-    assert EXPIRED in sent
-    assert "Call the tool again" in sent
+    assert MAY_HAVE_RUN in sent
+    assert EXPIRED not in sent
 
     results = [
         entry
@@ -169,19 +166,13 @@ def test_expires_the_row_the_released_version_wrote(form: str) -> None:
         if row.get("type") == "tool_result"
         for entry in row.get("tool_results", [])
     ]
-    assert len(results) == 1
-    assert results[0]["args"] == {}
-    assert EXPIRED in results[0]["result"]
+    assert results == []
 
-    types = [event.type for event in run.seen]
-    assert "tool_approved" not in types
     expired = [event for event in run.seen if event.type == "tool_approval_expired"]
     assert len(expired) == 1
-    event = expired[0]
-    assert isinstance(event, ToolApprovalExpired)
-    assert not hasattr(event, "arguments")
-    assert event.tool == "lookup"
-    assert event.decided_by == "policy"
+    assert not hasattr(expired[0], "arguments")
+    assert getattr(expired[0], "tool", None) == "lookup"
+    assert getattr(expired[0], "decided_by", None) == "policy"
 
 
 def test_asks_the_person_again_when_the_model_calls_again() -> None:
@@ -211,7 +202,7 @@ def test_treats_a_marker_it_does_not_recognise_as_none(marker: object) -> None:
     run, _response, _stored = _resume(_stored_row({}, {"arguments_format": marker}), "apr-1")
 
     assert run.received == []
-    assert EXPIRED in json.dumps(run.requests[0].messages)
+    assert MAY_HAVE_RUN in json.dumps(run.requests[0].messages)
 
 
 def test_leaves_a_denied_one_denied() -> None:
@@ -220,7 +211,8 @@ def test_leaves_a_denied_one_denied() -> None:
 
     assert run.received == []
     assert EXPIRED not in json.dumps(run.requests[0].messages)
-    assert "tool_denied" in [event.type for event in run.seen]
+    assert "User denied tool execution" in json.dumps(run.requests[0].messages)
+    assert "tool_approval_expired" not in [event.type for event in run.seen]
 
 
 def test_runs_a_marked_approval_on_a_call_with_no_arguments() -> None:
@@ -247,7 +239,7 @@ def test_runs_a_marked_approval_on_a_call_with_no_arguments() -> None:
     second.agent.send(session, "")
 
     assert second.received == [{}]
-    assert "tool_approved" in [event.type for event in second.seen]
+    assert "tool_approval_expired" not in [event.type for event in second.seen]
 
 
 def test_runs_an_unmarked_approval_on_a_call_with_named_arguments() -> None:

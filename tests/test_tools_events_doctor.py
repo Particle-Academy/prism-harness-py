@@ -64,14 +64,13 @@ def test_star_resolves_everything_it_can_produce() -> None:
     assert sorted(registry.resolve(["*"])) == ["a", "b"]
 
 
-def test_drops_a_name_it_cannot_produce_and_refuses_it_only_when_strict() -> None:
-    # As the reference resolves: a name no source supplies is left out, never
-    # granted; ``strict=True`` refuses it instead.
+def test_refuses_a_name_it_cannot_produce_rather_than_dropping_it() -> None:
+    # A mode that lists a tool it cannot get is a misconfiguration, and dropping
+    # it quietly would leave a run wondering why the model never called it.
     registry = ToolRegistry().register(FakeTool("search"))
 
-    assert registry.resolve(["ghost"]) == {}
     with pytest.raises(HarnessError) as caught:
-        registry.resolve(["ghost"], strict=True)
+        registry.resolve(["ghost"])
 
     assert caught.value.code == "tool_not_available"
 
@@ -175,12 +174,10 @@ def test_a_raising_listener_does_not_break_the_run() -> None:
     events.listen(explode)
     events.listen(lambda event: seen.append(event.type))
 
-    with pytest.warns(UserWarning, match=r"\[run\.failed\]: RuntimeError$") as caught:
+    with pytest.warns(UserWarning, match="listener exploded"):
         events.emit(RunFailed(run_id="r1", session_key="k", failure="nope", steps=1))
 
     assert seen == ["run.failed"]
-    # Named by its class only (G-387 round 12): never the listener's own text.
-    assert "listener exploded" not in " ".join(str(warning.message) for warning in caught)
 
 
 # -- the doctor --------------------------------------------------------------

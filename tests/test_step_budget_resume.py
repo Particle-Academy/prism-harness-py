@@ -33,10 +33,10 @@ from prism_harness import (
 
 
 @pytest.fixture(autouse=True)
-def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The provider below is a fake; opening a socket is a bug."""
+def _no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refuse any connection before the first request: these tests are offline."""
 
-    def refuse(*_args: Any, **_kwargs: Any) -> None:
+    def refuse(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("A test tried to use the network.")
 
     monkeypatch.setattr(socket.socket, "connect", refuse)

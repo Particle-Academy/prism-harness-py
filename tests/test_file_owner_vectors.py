@@ -40,11 +40,26 @@ def test_canonical_reparse_metadata_is_refused_before_rename(
 
     store, lock = fixture(tmp_path)
     lock.mkdir()
+    renames: list[Path] = []
+
+    def held(source: object, target: Path) -> None:
+        renames.append(target)
+        raise OSError(errno.ENOTEMPTY, "the directory is not empty")
+
+    # Without that metadata the same directory is asked for.
+    with monkeypatch.context() as plain:
+        plain.setattr(os, "rename", held)
+        with pytest.raises(HarnessError):
+            store.with_lock("k", lambda: pytest.fail("must not enter"), wait_seconds=0)
+    assert renames == [lock]
+
     original = Path.lstat
+    reported: list[Path] = []
 
     def reparse(path: Path) -> os.stat_result:
         result = original(path)
         if path == lock:
+            reported.append(path)
             return cast(
                 os.stat_result, SimpleNamespace(st_mode=result.st_mode, st_file_attributes=0x400)
             )
@@ -57,6 +72,7 @@ def test_canonical_reparse_metadata_is_refused_before_rename(
     monkeypatch.setattr(os, "rename", forbidden)
     with pytest.raises(HarnessError):
         store.with_lock("k", lambda: pytest.fail("must not enter"), wait_seconds=0)
+    assert reported
     assert lock.is_dir() and list(lock.iterdir()) == []
 
 
@@ -280,9 +296,16 @@ def test_unknown_liveness_keeps_matching_owner(
     store, lock = fixture(tmp_path)
     value = owner()
     plant(lock, value)
-    monkeypatch.setattr(locks, "pid_is_dead", lambda pid: False)
+    asked: list[int] = []
+
+    def unknown(pid: int) -> bool:
+        asked.append(pid)
+        return False
+
+    monkeypatch.setattr(locks, "pid_is_dead", unknown)
     with pytest.raises(HarnessError):
         store.with_lock("k", lambda: 1, wait_seconds=0)
+    assert set(asked) == {value["pid"]}
     assert (lock / name(value)).read_bytes() == raw(value)
 
 

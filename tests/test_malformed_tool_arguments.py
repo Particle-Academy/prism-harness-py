@@ -110,12 +110,8 @@ def test_reports_it_as_a_tool_error_without_running_the_tool(arguments: Any) -> 
         outcome["requests"][1].messages
     )
 
-    # Stored as core records unusable arguments (G-387 round 18, thr-0055):
-    # the marker, flagged; never the model's text, and never {}, which would
-    # read back as a call with no arguments.
     assistant = next(row for row in outcome["rows"] if row["type"] == "assistant")
-    assert assistant["tool_calls"][0]["arguments"] == "]"
-    assert assistant["tool_calls"][0]["arguments_malformed"] is True
+    assert assistant["tool_calls"][0]["arguments"] == {}
 
 
 def test_does_not_ask_a_person_to_approve_it() -> None:
@@ -157,10 +153,6 @@ def test_runs_an_empty_form_as_no_arguments(arguments: Any, no_network: None) ->
     assert outcome["crash"] is None
     assert len(outcome["requests"]) == 2
     assert outcome["received"] == [{}]
-    # Stored as no arguments, never as the unusable marker.
-    (step,) = [r for r in outcome["rows"] if r.get("type") == "assistant" and r.get("tool_calls")]
-    assert step["tool_calls"][0]["arguments"] == {}
-    assert "arguments_malformed" not in step["tool_calls"][0]
 
 
 def test_reads_json_text_naming_values(no_network: None) -> None:
@@ -208,12 +200,8 @@ def test_reports_an_unusable_value_without_running(arguments: Any, no_network: N
         outcome["requests"][1].messages
     )
 
-    # Stored as core records unusable arguments (G-387 round 18, thr-0055):
-    # the marker, flagged; never the model's text, and never {}, which would
-    # read back as a call with no arguments.
     assistant = next(row for row in outcome["rows"] if row["type"] == "assistant")
-    assert assistant["tool_calls"][0]["arguments"] == "]"
-    assert assistant["tool_calls"][0]["arguments_malformed"] is True
+    assert assistant["tool_calls"][0]["arguments"] == {}
 
 
 def test_keeps_a_control_character_and_a_long_digit_key(no_network: None) -> None:
@@ -225,42 +213,10 @@ def test_keeps_a_control_character_and_a_long_digit_key(no_network: None) -> Non
 
 
 def _resume_stored(stored: Any) -> dict[str, Any]:
-    received: list[Any] = []
-    requests: list[LlmRequest] = []
-
-    class Lookup:
-        name = "lookup"
-
-        def handle(self, args: dict[str, Any]) -> str:
-            received.append(args)
-            return "ran"
-
-    def client(request: LlmRequest) -> LlmResponse:
-        requests.append(request)
-        return LlmResponse(text="done", finish_reason="stop")
-
-    tools = ToolRegistry()
-    tools.register(Lookup())
-    runtime = AgentRuntime(
-        client=client,
-        tools=tools,
-        modes=ModeRegistry(
-            {
-                "default": "chat",
-                "modes": {
-                    "chat": {"tools": ["lookup"], "max_steps": 4, "requires_approval": ["lookup"]}
-                },
-            }
-        ),
-    )
-
     directory = tempfile.mkdtemp(prefix="prism-stored-")
-    # The runtime serving the session is registered: the host's parked step
-    # records what it supplies (G-493).
     harness = PrismHarness(
         drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
         stores={"ephemeral": "memory", "durable": "files"},
-        runtime=runtime,
     )
     session = (
         harness.for_(Participant("User", 1))
@@ -298,6 +254,35 @@ def _resume_stored(stored: Any) -> dict[str, Any]:
         ]
     )
 
+    received: list[Any] = []
+    requests: list[LlmRequest] = []
+
+    class Lookup:
+        name = "lookup"
+
+        def handle(self, args: dict[str, Any]) -> str:
+            received.append(args)
+            return "ran"
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        return LlmResponse(text="done", finish_reason="stop")
+
+    tools = ToolRegistry()
+    tools.register(Lookup())
+    runtime = AgentRuntime(
+        client=client,
+        tools=tools,
+        modes=ModeRegistry(
+            {
+                "default": "chat",
+                "modes": {
+                    "chat": {"tools": ["lookup"], "max_steps": 4, "requires_approval": ["lookup"]}
+                },
+            }
+        ),
+    )
+
     record_approval(session, "apr-1", True)
     runtime.send(session, "")
 
@@ -319,8 +304,9 @@ def _resume_stored(stored: Any) -> dict[str, Any]:
 def test_refuses_an_approved_stored_call(stored: Any, no_network: None) -> None:
     outcome = _resume_stored(stored)
 
+    # The application recorded the step, so it may have run the call itself.
     assert outcome["received"] == []
-    assert "Not run: the arguments for lookup are not a JSON object." in json.dumps(
+    assert "Tool call has no stored result, it may have run" in json.dumps(
         outcome["requests"][0].messages
     )
 

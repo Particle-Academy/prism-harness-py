@@ -11,14 +11,9 @@ __all__ = [
     "HarnessEvent",
     "HarnessEvents",
     "HarnessListener",
-    "PlanUpdated",
     "RunFailed",
     "RunFinished",
     "RunStarted",
-    "ToolApprovalAsked",
-    "ToolApproved",
-    "ToolAutoAllowed",
-    "ToolDenied",
 ]
 
 
@@ -34,10 +29,6 @@ class RunStarted:
     root_run_id: str = ""
     depth: int = 0
     at: str = ""
-    #: The named agent this run spends as (G-321), or None in the legacy
-    #: namespace -- where :meth:`HarnessEvents.to_dict` omits it, so a legacy
-    #: event keeps its shape. Unrelated to agent-integrations' presence id.
-    harness_agent: str | None = None
 
 
 @dataclass(frozen=True)
@@ -51,10 +42,6 @@ class RunFinished:
     steps: int = 0
     cost_usd: float | None = None
     at: str = ""
-    #: The named agent this run spends as (G-321), or None in the legacy
-    #: namespace -- where :meth:`HarnessEvents.to_dict` omits it, so a legacy
-    #: event keeps its shape. Unrelated to agent-integrations' presence id.
-    harness_agent: str | None = None
 
 
 @dataclass(frozen=True)
@@ -66,123 +53,27 @@ class RunFailed:
     failure: str = ""
     steps: int = 0
     at: str = ""
-    #: The named agent this run spends as (G-321), or None in the legacy
-    #: namespace -- where :meth:`HarnessEvents.to_dict` omits it, so a legacy
-    #: event keeps its shape. Unrelated to agent-integrations' presence id.
-    harness_agent: str | None = None
 
 
 @dataclass(frozen=True)
-class PlanUpdated:
-    """A plan was written (G-360): drafted, decided, settled, answered, resumed,
-    cancelled or swept, inside a run or outside one.
+class ToolApprovalExpired:
+    """A person approved the call, but the approval has expired. The approval no
+    longer runs the call.
 
-    COUNTS AND IDS ONLY, and a fixed size. A client that sees a new revision
-    fetches the plan from the host (``runtime.plan(session).current()``). No
-    title, instruction, note, question or answer travels here. ``run_id`` is the
-    run that made the write, or '' for a host call made outside a run.
-    """
-
-    type: str = field(default="plan.updated", init=False)
-    run_id: str = ""
-    session_key: str = ""
-    plan_id: str = ""
-    revision: int = 0
-    status: str = ""
-    holding_approval_id: str | None = None
-    #: ``{total, todo, running, held, waiting, done, failed, skipped}``.
-    counts: dict[str, int] = field(default_factory=dict)
-    harness_agent: str | None = None
-
-
-@dataclass(frozen=True)
-class _ToolDecision:
-    """One decision about a call to a tool that needs approval (G-326).
-
-    Carries the arguments' DIGEST, never the arguments or the result: the
-    sha256 of their RFC 8785 canonical JSON, identical in every language.
-    ``policy_revision`` is the host policy's revision when the decision was made.
-    """
-
-    run_id: str = ""
-    session_key: str = ""
-    policy_revision: str = ""
-    server: str | None = None
-    tool: str = ""
-    args_digest: str = ""
-    #: ``policy`` or ``person``.
-    decided_by: str = ""
-    harness_agent: str | None = None
-
-
-@dataclass(frozen=True)
-class ToolAutoAllowed(_ToolDecision):
-    """The host policy let the call run without asking."""
-
-    type: str = field(default="tool_auto_allowed", init=False)
-
-
-@dataclass(frozen=True)
-class ToolApprovalAsked(_ToolDecision):
-    """The call is waiting on a person."""
-
-    type: str = field(default="tool_approval_asked", init=False)
-
-
-@dataclass(frozen=True)
-class ToolApproved(_ToolDecision):
-    """A person approved the call; it runs now."""
-
-    type: str = field(default="tool_approved", init=False)
-
-
-@dataclass(frozen=True)
-class ToolDenied(_ToolDecision):
-    """Not run: denied or unanswered (``person``), or revoked before it began (``policy``)."""
-
-    type: str = field(default="tool_denied", init=False)
-
-
-@dataclass(frozen=True)
-class ToolApprovalExpired(_ToolDecision):
-    """Not run: the approval was stored by 0.5.2 or earlier without a marker, on
-    a call stored as no arguments, which cannot be told apart from a garbled
-    call. The model is told to call again. ``args_digest`` is of no arguments.
+    Carries the arguments' digest, never the arguments: ``args_digest`` is the
+    sha256 of the RFC 8785 canonical JSON of the call's arguments as they are read.
     """
 
     type: str = field(default="tool_approval_expired", init=False)
-
-
-@dataclass(frozen=True)
-class PlanBudgetExhausted:
-    """A plan stopped because its shared budget is spent (G-366). Emitted once,
-    when advance() blocks the plan for it; resume() refuses such a plan. Counts
-    only; no plan text."""
-
-    type: str = field(default="plan.budget_exhausted", init=False)
+    run_id: str = ""
     session_key: str = ""
-    plan_id: str = ""
-    #: Always ``plan_budget_exhausted``, the code all three languages use.
-    code: str = "plan_budget_exhausted"
-    #: Which limit: ``steps``, ``cost`` or ``cost_unmetered``.
-    limit: str = ""
-    steps: int = 0
-    cost_usd: float = 0.0
-    harness_agent: str | None = None
+    tool: str = ""
+    args_digest: str = ""
+    #: Always ``policy``: no person decided it; the stored row was ambiguous.
+    decided_by: str = "policy"
 
 
-HarnessEvent = (
-    RunStarted
-    | RunFinished
-    | RunFailed
-    | ToolAutoAllowed
-    | ToolApprovalAsked
-    | ToolApproved
-    | ToolDenied
-    | ToolApprovalExpired
-    | PlanUpdated
-    | PlanBudgetExhausted
-)
+HarnessEvent = RunStarted | RunFinished | RunFailed | ToolApprovalExpired
 HarnessListener = Callable[[HarnessEvent], None]
 
 
@@ -219,13 +110,8 @@ class HarnessEvents:
         A RAISING LISTENER MUST NOT BREAK THE RUN. Telemetry that takes down the
         thing it observes is worse than no telemetry, and a listener is by
         definition somebody else's code. Failures are collected and warned about
-        after every listener has had its turn, each by its CLASS NAME only (G-387
-        round 12): a listener's own text is never read, so neither what it says
-        nor a ``__str__`` that raises can reach the warning or break the emit.
+        after every listener has had its turn.
         """
-        # Imported here: failures reads the plan modules, which import events.
-        from prism_harness.failures import class_label
-
         failures: list[BaseException] = []
 
         for listener in list(self._listeners):
@@ -236,17 +122,11 @@ class HarnessEvents:
 
         for failure in failures:
             warnings.warn(
-                "A prism-harness event listener raised while handling "
-                f"[{event.type}]: {class_label(failure)}",
+                f"A prism-harness event listener raised while handling [{event.type}]: {failure}",
                 stacklevel=2,
             )
 
     @staticmethod
     def to_dict(event: HarnessEvent) -> dict[str, Any]:
         """For a consumer that wants to persist or forward the event as data."""
-        data = {"type": event.type, **asdict(event)}
-        if isinstance(event, _ToolDecision):
-            return data
-        if data.get("harness_agent") is None:
-            data.pop("harness_agent", None)
-        return data
+        return {"type": event.type, **asdict(event)}
