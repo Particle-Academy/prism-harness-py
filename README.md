@@ -402,7 +402,10 @@ stored start. A denied call returns its reason, or `User denied tool execution`
 when it has none, and then the model continues. A result your application stores
 for it after that is kept in the thread but not sent for that call. The model is
 not asked to make the calls again. A pending call with no decision is refused with
-`No approval response provided`. Who may approve is your application's decision:
+`No approval response provided`. A question your application adds in a row of its
+own to a step that harness 0.5.4 or later stored is different: no approval runs
+that call, the model usually reads that it may have run, and `record_approval()`
+usually refuses the approval. Who may approve is your application's decision:
 authorize before calling `record_approval()`.
 
 Only `True` approves; any other value is a denial. A denial is final.
@@ -445,7 +448,10 @@ Each call is decided by its own approval:
   id.** A message recorded after a call has started does not stop that call.
   `record_approval(session, approval_id, False)` also works while another worker
   is resuming the step: either the call does not start after that, or it raises
-  an error: `approval_not_pending` when it comes too late. After any other error,
+  an error: `approval_not_pending` when it comes too late. One exception: when the
+  call has already run and the text of its tool starts like a text the harness
+  stores for a call without a result, such as `Not run: `, the denial is recorded
+  without an error. After any other error,
   record the denial again. A denial that stands in a `tool_result` row on the row itself,
   together with the id of the call, stops the call, but when the row holds no
   `result` and no list, the model reads an empty result instead of the reason.
@@ -492,8 +498,8 @@ Each call is decided by its own approval:
   their call; see the changelog. Record every decision with `record_approval()`:
   a step and its approval that are both written with `thread().record()` do not
   run the call. An approval stored that way for a step that 0.5.4 or later stored
-  still runs the call. Never build such a row from client input: check who may
-  approve first.
+  with its question still runs the call. Never build such a row from client input:
+  check who may approve first.
 - **An empty send continues the turn's step count.** A resume counts the steps
   the turn has taken since its user message, so a run that ended
   `budget_exhausted` stays out of steps however many empty sends follow.

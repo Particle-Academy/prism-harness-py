@@ -1136,12 +1136,15 @@ def step_answers(
     The results are in stored order and NOT folded by call id, so each result
     stays with the call it was stored for, also when calls share an id. A
     decision is keyed by its approval id, and any DENY for an approval is
-    final, as the thread view folds them.
+    final, as the thread view folds them. A yes in a row that the harness wrote
+    for another step does not count (:func:`_written_for_another`).
     """
     view: list[dict[str, Any]] = []
     entries: list[dict[str, Any]] = []
     decisions: dict[str, dict[str, Any]] = {}
-    marks = _valid_marks(_stored(rows, stored))
+    kept = _stored(rows, stored)
+    marks = _valid_marks(kept)
+    position = 0
 
     for index, row in enumerate(rows):
         if is_replaced_row(row) and index in marks:
@@ -1153,10 +1156,12 @@ def step_answers(
             continue
 
         if normalised["type"] == "assistant" and normalised["tool_calls"]:
-            entries, decisions = [], {}
+            entries, decisions, position = [], {}, kept[index].position
         elif normalised["type"] == "tool_result":
             entries.extend(normalised["tool_results"])
             for decision in normalised["tool_approval_responses"]:
+                if decision["approved"] and _written_for_another(kept[index], position):
+                    continue
                 decisions[decision["approval_id"]] = standing_decision(
                     decisions.get(decision["approval_id"]), decision
                 )
@@ -1206,6 +1211,21 @@ def _mark(row: Mapping[str, Any]) -> int | None:
     return position if type(position) is int else None
 
 
+def _written_for_another(entry: StoredRow, position: int) -> bool:
+    """Whether the harness wrote this row for another step than the one at ``position``.
+
+    Beside the results such a row repeats decisions that were stored when its own step
+    was resolved. Each stands in a row of its own too, so a yes repeated here is no answer
+    to this step, also where the mark is not honoured (:func:`_valid_marks`). A no still
+    counts. Without a readable mark, a row with a result is taken for such a row. One
+    without a result can be the person's own decision, as the TypeScript harness stores it.
+    """
+    target = _mark(entry.message)
+    if target is None:
+        return entry.harness and bool(_dicts(entry.message.get("tool_results")))
+    return entry.harness and target != position
+
+
 def _valid_marks(entries: Sequence[StoredRow]) -> dict[int, int]:
     """The rows (by index) whose mark is HONOURED, with the step it names.
 
@@ -1250,6 +1270,21 @@ def _valid_marks(entries: Sequence[StoredRow]) -> dict[int, int]:
             continue
         valid[index] = target
     return valid
+
+
+def repeatable_results(
+    step: Mapping[str, Any], results: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Of the results of a step's calls, those the harness repeats in a row of its own.
+
+    Only one whose id and tool name a call of the step. With any other in it the whole
+    row would lose its mark (:func:`_valid_marks`), and the results beside it would count
+    for a later step. Such a result stays in the application's own row and is read there.
+    """
+    calls = {
+        (_text(call.get("id")), _text(call.get("name"))) for call in _dicts(step.get("tool_calls"))
+    }
+    return [one for one in results if (one["tool_call_id"], one["tool_name"]) in calls]
 
 
 def superseded_at(entries: Sequence[StoredRow], index: int) -> int:
@@ -1849,6 +1884,34 @@ def last_step_results(
     return _paired(steps)[-1] if steps else {}
 
 
+def _asked_in(row: Mapping[str, Any]) -> set[str]:
+    """The approval ids this stored row asks under."""
+    if row.get("type") == "assistant":
+        return {_text(one.get("approval_id")) for one in _dicts(row.get("tool_approval_requests"))}
+    if row.get("type") == "tool_approval_request":
+        return {_text(one.get("id")) for one in _dicts(row.get("approvals"))}
+    return set()
+
+
+def _asked_later(entries: Sequence[StoredRow]) -> set[str]:
+    """The approval ids first asked in a row of their own, about a step the harness recorded.
+
+    The harness stores its questions in the step itself. So it asked nobody about such a
+    call, and can have run it at once.
+    """
+    seen: set[str] = set()
+    found: set[str] = set()
+    by_harness = False
+    for entry in entries:
+        asked = _asked_in(entry.message) - seen
+        if entry.message.get("type") == "assistant":
+            by_harness = entry.harness
+        elif by_harness:
+            found |= asked
+        seen |= asked
+    return found
+
+
 def _approvals_given(entries: Sequence[StoredRow]) -> tuple[set[str], set[str]]:
     """The approval ids ever approved with nothing to say whether the call
     then started, and the ones whose call is recorded just before it starts.
@@ -1863,15 +1926,21 @@ def _approvals_given(entries: Sequence[StoredRow]) -> tuple[set[str], set[str]]:
     The harness repeats a step's decisions beside its results, and that copy
     says nothing new. Nor does any other approval after a decision taken here,
     or one stored before the step that asks.
+
+    One stored behind that step, but before the first row that asks under its id, is no
+    answer either. Its call may have run by then, so it is of the first kind, whoever
+    stored it.
     """
     askers = _asking_steps(entries)
     earlier: set[str] = set()
     current: set[str] = set()
     known: set[str] = set()
+    asked: set[str] = set()
     passed: set[int] = set()
     for entry in entries:
         passed.add(entry.position)
-        if entry.harness:
+        asked |= _asked_in(entry.message)
+        if entry.harness and entry.message.get("tool_results") != []:
             continue
         normalised = _normalise(entry.message, [])
         if normalised is None or normalised["type"] != "tool_result":
@@ -1881,7 +1950,12 @@ def _approvals_given(entries: Sequence[StoredRow]) -> tuple[set[str], set[str]]:
             step = askers.get(approval)
             if step is not None and step.position not in passed:
                 continue
-            starts_recorded = entry.recorded_as == "decision" or (step is not None and step.harness)
+            early = decision["approved"] and step is not None and approval not in asked
+            if entry.harness and not early:
+                continue
+            starts_recorded = not early and (
+                entry.recorded_as == "decision" or (step is not None and step.harness)
+            )
             if starts_recorded:
                 known.add(approval)
             if decision["approved"] and (starts_recorded or approval not in known):
@@ -1942,8 +2016,12 @@ def _standing_decisions(entries: Sequence[StoredRow]) -> dict[str, dict[str, Any
 
 def decided_since(entries: Sequence[StoredRow], position: int) -> set[str]:
     """The approval ids a decision is stored for after the step at ``position``.
-    One stored before the step is about an earlier question, never about its calls."""
-    return set(_standing_decisions([entry for entry in entries if entry.position > position]))
+    One stored before the step is about an earlier question, never about its calls, also
+    where the harness repeated a yes in a row it wrote for another step."""
+    after = [entry for entry in entries if entry.position > position]
+    own = [entry for entry in after if not _written_for_another(entry, position)]
+    noes = {key for key, each in _standing_decisions(after).items() if not each["approved"]}
+    return noes | set(_standing_decisions(own))
 
 
 #: The rows that hold no result of a call.
@@ -2053,11 +2131,16 @@ def calls_that_may_have_run(entries: Sequence[StoredRow]) -> dict[tuple[int, int
 
     So is a call that a person was asked about and did not refuse, beside a result with
     an id of it and of another call.
+
+    So is one of a step the harness recorded that was asked about in a row of its own
+    (:func:`_asked_later`), after a yes and while nobody answered. No approval runs it,
+    and a denial is stored as for any other call.
     """
     earlier, current = _approvals_given(entries)
     unreadable = _unreadable_outcomes(entries)
     of_two = _of_two_calls(entries)
-    if not earlier and not unreadable and not of_two:
+    added = _asked_later(entries)
+    if not earlier and not unreadable and not of_two and not added:
         return {}
     steps, _ = _thread_steps(entries)
     paired = _paired(steps)
@@ -2083,7 +2166,12 @@ def calls_that_may_have_run(entries: Sequence[StoredRow]) -> dict[tuple[int, int
             approval = request["approval_id"]
             if index is None or approval not in own:
                 continue
-            asked[step, index] = standing.get(approval)
+            given = standing.get(approval)
+            asked[step, index] = given
+            if approval in added and (given is None or given["approved"]):
+                if not settled(step, index):
+                    calls[(position, index)] = INTERRUPTED
+                continue
             if approval not in earlier:
                 continue
             if settled(step, index):
@@ -2203,6 +2291,17 @@ def _has_an_outcome(entries: Sequence[StoredRow], approval_id: str) -> bool:
     return bool(answered) and all(answered)
 
 
+def _has_started(entries: Sequence[StoredRow], approval_id: str) -> bool:
+    """Whether every call the approval was asked for has a stored start in its step."""
+    asker = _asking_steps(entries).get(approval_id)
+    return any(
+        asker is not None
+        and position == asker.position
+        and _too_late_to_stop(entries, position, assistant, {}, approval_id)
+        for position, assistant, _ in _thread_steps(entries)[0]
+    )
+
+
 def refused_questions(entries: Sequence[StoredRow], approval_id: str) -> list[str]:
     """The approval ids a no is recorded under: each asked one that is the same but for
     the unseen characters at its ends, or the same number written in another form, unless
@@ -2224,25 +2323,40 @@ def takes_decision(entries: Sequence[StoredRow], approval_id: str, approved: boo
         for the same approval, for a first one when its call already has a
         result, for one given again when the first one, recorded by an earlier
         version, may have run the call, and for a deny after an approve when
-        every call it could be about has started or has a result.
+        every call it could be about has started or has a result. Where that
+        approve does not count here, only when every such call has started. An
+        approve of a question first asked in a row of its own, about a step the
+        harness recorded, is refused too, since the call may have run.
     """
     if not isinstance(approval_id, str):
         # No question is asked under an id that is no text.
         raise HarnessError.approval_not_asked(approval_id)
     verdicts = decided([entry.message for entry in entries], approval_id)
+    given = True in verdicts
     asked = _asking_steps(entries).get(approval_id)
     if asked is None and not approved and _seen_part(approval_id) == "":
         # It names no question, so it stops the step that waits now, also
         # when an earlier step had such a deny.
         return True
     if asked is not None:
-        since = [entry.message for entry in entries[entries.index(asked) :]]
-        # An approve stored before the step that asks counts for nothing.
+        # An approve stored before the step that asks counts for nothing, also where the
+        # harness repeated it in a row it wrote for another step.
+        since = [
+            entry.message
+            for entry in entries[entries.index(asked) :]
+            if not _written_for_another(entry, asked.position)
+        ]
         verdicts -= {True} - decided(since, approval_id)
     if False in verdicts:
         if approved:
             raise HarnessError.approval_denied(approval_id)
         return False
+    later = approved and approval_id in _asked_later(entries)
+    if later and not _names_no_call(entries, approval_id):
+        if _has_an_outcome(entries, approval_id):
+            raise HarnessError.approval_answered(approval_id)
+        # The harness asked nobody about that call, so it can have run at once.
+        raise HarnessError.approval_given_before(approval_id)
     if True not in verdicts:
         if approval_id not in _asking_steps(entries):
             # Stored now, it would make the real answer to a later question
@@ -2254,6 +2368,9 @@ def takes_decision(entries: Sequence[StoredRow], approval_id: str, approved: boo
             # The step ended without this approval, and the person must not
             # think that it still runs the call.
             raise HarnessError.approval_answered(approval_id)
+        if given and not approved and _has_started(entries, approval_id):
+            # It has started already, so a deny stops nothing.
+            raise HarnessError.approval_started(approval_id)
         return True
     earlier, current = _approvals_given(entries)
     asker = _asking_steps(entries).get(approval_id)

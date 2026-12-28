@@ -40,6 +40,7 @@ from prism_harness.thread_rows import (
     REPLACED_STEP,
     UNWRITABLE_RESULT,
     ToolCallInput,
+    _standing_decisions,
     ambiguous_calls,
     approval_run_steps,
     approval_tool_scope,
@@ -62,12 +63,14 @@ from prism_harness.thread_rows import (
     not_for_the_application,
     open_calls,
     own_approvals,
+    own_approvals_of,
     paired_requests,
     questions_that_name_no_call,
     ran_without_asking,
     refusal_not_stored,
     refused_in_step,
     refused_questions,
+    repeatable_results,
     repeats_call_ids,
     replaced_steps,
     replay_view,
@@ -1007,8 +1010,9 @@ class AgentRuntime:
           decision before resuming.
 
         A call that has a result here is not started, whatever its decision says.
-        The results are recorded as one tool result row holding every result and
-        decision for the turn, as the reference writes it.
+        One tool result row is recorded in each round that settles a call. It holds the
+        results of the step, as far as each names its call by id and tool, and the decisions
+        stored when the round began, without a yes to a question the step did not ask first.
 
         Once the run is cancelled or its time is over, no approved call starts:
         it and the calls after it stay open, their decisions stored, for a later run.
@@ -1297,9 +1301,17 @@ class AgentRuntime:
                 kept = [entry for entry, settled in made if settled or not left_out]
                 if not kept:
                     return []
+                # A yes stored before its question is no answer to it, and the step that
+                # asks it can stand before this row by now.
+                own = own_approvals_of(entries, step)
+                told = [
+                    each
+                    for each in decisions.values()
+                    if not each["approved"] or each["approval_id"] in own
+                ]
                 return [
                     {
-                        **tool_result_row([*results, *kept], list(decisions.values())),
+                        **tool_result_row([*results, *kept], told),
                         # Marked with the step it answers: a step with tool
                         # calls written while these calls ran must not take
                         # their results.
@@ -1432,7 +1444,7 @@ class AgentRuntime:
 
         return (
             [row for row, _ in pending],
-            [results[index] for index in sorted(results)],
+            repeatable_results(stored_step.message, [results[i] for i in sorted(results)]),
             decisions,
             [approval_id for _, approval_id in pending],
             approval_tool_scope(rows, messages),
@@ -1499,15 +1511,25 @@ class AgentRuntime:
                 refusal = said
                 return None
             now = standing.get(approval_id, {}) if approval_id is not None else {}
+            at = next(i for i, entry in enumerate(messages) if entry.position == step)
+            replaced: str | None = None
+            if superseded_at(messages, at) != -1:
+                # The conversation went on since: the call reads what replaced_steps says.
+                replaced = REPLACED_BY_LATER_STEP if messages[at].harness else INTERRUPTED
             if approval_id is None or now.get("approved") is not True:
-                if now:
+                if not now and approval_id is not None and replaced is not None:
+                    # Behind a later step with tool calls only that step's answers were read.
+                    # A no to this call, stored before it, is still what the model reads.
+                    # One stored before this call's own step is about an earlier question.
+                    refusal = replaced
+                    since = [entry for entry in messages if entry.position > step]
+                    now = _standing_decisions(since).get(approval_id, {})
+                if now and now["approved"] is not True:
                     # A person said no since: the model reads that, as for any no.
                     refusal = now["reason"] or "User denied tool execution"
                 return None
-            at = next(i for i, entry in enumerate(messages) if entry.position == step)
-            if superseded_at(messages, at) != -1:
-                # The conversation went on since: the call reads what replaced_steps says.
-                refusal = REPLACED_BY_LATER_STEP if messages[at].harness else INTERRUPTED
+            if replaced is not None:
+                refusal = replaced
                 return None
             if said := mode_refuses():
                 refusal = said

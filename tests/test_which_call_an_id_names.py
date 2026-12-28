@@ -305,6 +305,18 @@ def test_a_question_under_an_approval_id_of_an_earlier_step_stops_nothing() -> N
     chat.goes_on([1], [STORED, "ran 1"])
 
 
+def test_a_call_asked_about_under_an_id_refused_in_an_earlier_step_reads_no_old_no() -> None:
+    # An approval id belongs to the step that asked it first, also with its answer.
+    chat = _Chat()
+    chat.record(USER, _step(("c0", None, 5), asks=(("q0", "c0"),)))
+    assert chat.decide("q0", False, REASON) is None
+    chat.record(_step(("c1", None, 1), ("c2", None, 2), asks=(("q1", "c1"), ("q0", "c2"))))
+    assert chat.decide("q1", True) is None
+    assert chat.decide("q0", True) == REFUSED
+    chat.meanwhile = [_step(("c9", None, 9), tool="shout")]
+    chat.goes_on([1], [REASON, "ran 1", NO_RESULT, NO_RESULT])
+
+
 def _with_an_older_question(*beside: Call) -> _Chat:
     """A step of the application that asks about its own call and about one that is done.
     A person refuses the calls beside its own."""

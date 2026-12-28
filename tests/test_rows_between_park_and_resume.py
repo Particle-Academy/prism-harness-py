@@ -16,6 +16,7 @@ Entered at the public seam; the model is scripted.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -73,7 +74,9 @@ INSERTED: dict[str, dict[str, Any]] = {
 SUPERSEDES = ("assistant_call", "assistant_text", "user")
 
 
-def a_runtime(client: Any, counts: dict[str, int], max_steps: int) -> AgentRuntime:
+def a_runtime(
+    client: Any, counts: dict[str, int], max_steps: int, shout: CountingTool | None = None
+) -> AgentRuntime:
     modes = ModeRegistry(
         {
             "default": "guarded",
@@ -90,7 +93,7 @@ def a_runtime(client: Any, counts: dict[str, int], max_steps: int) -> AgentRunti
     tools = (
         ToolRegistry()
         .register(CountingTool("echo", counts))
-        .register(CountingTool("shout", counts))
+        .register(shout or CountingTool("shout", counts))
     )
     return AgentRuntime(client=client, modes=modes, tools=tools)
 
@@ -316,3 +319,70 @@ def test_a_text_or_user_row_recorded_by_a_host_supersedes_whatever_run_id_it_car
 
     assert counts == {}
     assert outcomes(session) == {"P": [REPLACED]}
+
+
+class WhileItRuns(CountingTool):
+    """The tool ``shout``, during which something else happens."""
+
+    def __init__(self, counts: dict[str, int], during: Callable[[], None]) -> None:
+        super().__init__("shout", counts)
+        self._during = during
+
+    def handle(self, args: dict[str, Any]) -> Any:
+        self._during()
+        return super().handle(args)
+
+
+# The messages of another run that do not supersede the step. CHANGELOG.md, "Known
+# limits": "When another run of the harness stores the result of a tool call behind a
+# step that waits for approval, a user or assistant message without tool calls that this
+# run stores after it does not stop the step's approved calls". Here it is the run's
+# answer. Without such a result it does.
+@pytest.mark.parametrize("result_first", [True, False], ids=["result-and-answer", "answer-alone"])
+def test_the_answer_of_another_run_behind_a_step_with_two_approved_calls(
+    result_first: bool,
+) -> None:
+    session = a_session("guarded")
+    counts: dict[str, int] = {}
+    asked: list[LlmRequest] = []
+
+    def another_run_asks_a_person() -> None:
+        parked = runtime.send(session, "Another thing")
+        for pending in parked.pending_approvals:
+            record_approval(session, pending.id, True)
+
+    def client(request: LlmRequest) -> LlmResponse:
+        asked.append(request)
+        number = len(asked)
+        if number == 1 and result_first:
+            # The other run comes while this call runs, its result after it.
+            calls = [LlmToolCall("s", "shout", {"value": "S"})]
+            return LlmResponse(text="", finish_reason="tool_calls", tool_calls=calls)
+        if number == 1:
+            another_run_asks_a_person()
+        if number == 2:
+            calls = [LlmToolCall(i, "echo", {"value": i.upper()}) for i in ("p", "q")]
+            return LlmResponse(text="", finish_reason="tool_calls", tool_calls=calls)
+        return LlmResponse(text="Done.", finish_reason="stop")
+
+    shout = WhileItRuns(counts, another_run_asks_a_person)
+    runtime = a_runtime(client, counts, 4, shout)
+    runtime.send(session, "go")
+
+    rows = session.thread().messages()
+    [step] = [row for row in rows if row.message.get("tool_approval_requests")]
+    assert (rows[-1].message["type"], rows[-1].message["content"]) == ("assistant", "Done.")
+    assert None not in (step.run_id, rows[-1].run_id)
+    assert rows[-1].run_id != step.run_id
+    assert "echo" not in counts
+
+    for _ in range(3):
+        runtime.send(session, "")
+
+    found = outcomes(session)
+    if result_first:
+        assert counts == {"shout": 1, "echo": 2}
+        assert (found["P"], found["Q"]) == (["echo:P"], ["echo:Q"])
+    else:
+        assert counts == {}
+        assert (found["P"], found["Q"]) == ([REPLACED], [REPLACED])

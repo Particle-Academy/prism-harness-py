@@ -28,6 +28,9 @@ the code under test:
   or that nobody answered. The other calls of its step follow their own answers;
 - otherwise a gated call runs only if its OWN request was approved; a denial
   is its reason; no decision is a refusal;
+- of a step with several approved calls, a message or a later step with tool calls
+  that the application stores while the first one runs stops the others: they do not
+  run. The first keeps its own result;
 - a call of a later step a host records, asked about by nobody, reads
   ``MAY_HAVE_RUN``: the host may have run it. No other text is stored for it;
 - a call of a stored step or of a copy that nobody was asked about, and one of
@@ -253,7 +256,8 @@ class Case:
     spent: bool = False
     #: A row written WHILE the first approved call runs (``user``, or
     #: ``tool_step``: a step with an ungated call reusing that call's id), or
-    #: None. It must change no call's outcome.
+    #: None. The approved calls after that one do not run; it must change no other
+    #: call's outcome.
     during: str | None = None
     #: Which call's run the ``during`` row is written in: the first approved
     #: call (``gated``), or the step's first ungated call as the step is taken
@@ -700,6 +704,8 @@ class Expected:
     repeated: bool = False
     #: Nobody is asked: the step ends as it is taken.
     unasked: bool = False
+    #: Tokens of the approved calls that a row stored while the first one ran stopped.
+    stopped: list[str] = field(default_factory=list)
 
 
 def during_ungated(case: Case) -> bool:
@@ -907,6 +913,13 @@ def oracle(case: Case) -> Expected:
             expected.outcomes[call.token] = reason or DEFAULT_DENIAL
         else:
             expected.outcomes[call.token] = NO_DECISION
+    if case.during is not None and len(expected.runs) > 1:
+        # The application stores the row while the first approved call runs: the
+        # others do not start. The first one ran, and keeps its own result.
+        instead = MAY_HAVE_RUN if case.path == "stored" else REPLACED_BY_LATER_STEP
+        expected.stopped = expected.runs[1:]
+        expected.runs = expected.runs[:1]
+        expected.outcomes.update(dict.fromkeys(expected.stopped, instead))
     return expected
 
 
@@ -1319,6 +1332,7 @@ def check(case: Case) -> list[str]:
                 what_was_refused(session),
                 requests,
             )
+            + changed_texts(case, held_steps(session), outcomes_by_token(session), requests)
         )
         # The step budget holds across every send of the case, empty resumes
         # included: within one turn (since its user row) the model is never
@@ -1500,6 +1514,20 @@ TOGETHER = "the calls under one id judged together"
 LATER_CALL = "the later step's call behind refused calls reads the stray result"
 REFUSED_TWIN = "a call whose earlier twin a person refused"
 UNEXPLAINED = "a call with two questions reads a no that gives no reason"
+#: Told by the inputs of the case, not by the text: ``reads_a_no`` and ``why_it_changes``.
+SAME_QUESTION = "a no under an approval id used twice in the place of the application's result"
+NO_ID = "a call without an id and with two questions reads the stray result"
+SHARED_LOST = "a no under a shared id in the place of the application's result"
+TWO_LOST = "the no to one of two questions in the place of the application's result"
+LATER_SAME_ID = "a no in the place of a result stored behind a later call with its id"
+GIVES_WAY = "the application's result gives way to a no under a shared id"
+MOVES = "a text under an id that does not say whose no it is changes"
+#: Ordinary behaviour, no fault: a result is read from the request after it was stored.
+NEW_RESULT = "a call that did not run reads the stray result once it is stored"
+#: Ordinary behaviour too: before the next step the application's result takes the place.
+RAN_FIRST = "a call that ran reads the stray result, and no later step stands behind it"
+IN_DOUBT = "a call may have run once the stray result could be its own"
+TWO_RESULTS = "a call with two results under other arguments may have run"
 LET_THROUGH = (
     "an id of its own, reads the stray result",
     "a shared id, reads the stray result",
@@ -1512,6 +1540,17 @@ LET_THROUGH = (
     LATER_CALL,
     REFUSED_TWIN,
     UNEXPLAINED,
+    SAME_QUESTION,
+    NO_ID,
+    SHARED_LOST,
+    TWO_LOST,
+    LATER_SAME_ID,
+    GIVES_WAY,
+    MOVES,
+    NEW_RESULT,
+    RAN_FIRST,
+    IN_DOUBT,
+    TWO_RESULTS,
 )
 ALLOWED: Counter[str] = Counter()
 
@@ -1526,6 +1565,188 @@ def every_call_refused(case: Case, own: str) -> bool:
         if r.tool_call_id == own and (r.decision == "deny" or r.approval_id == second)
     }
     return len(noes) >= sum(c.gated and c.id == own for c in case.calls)
+
+
+def ran_here(outcomes: set[str]) -> bool:
+    """Whether the harness ran the call: what the tool gave is stored for it."""
+    return any(text.startswith((f"{GATED}:", f"{UNGATED}:")) for text in outcomes)
+
+
+def noes_under(case: Case, approval: str) -> set[str]:
+    """What the noes given under this approval id say, whichever question they were for."""
+    said = {
+        request.reason or DEFAULT_DENIAL
+        for request in case.requests
+        if request.approval_id == approval and request.decision == "deny"
+    }
+    return said | ({"second"} if second_decided(case) == approval else set())
+
+
+def reads_a_no(case: Case, at: int, text: str, outcomes: set[str]) -> str | None:
+    """The kind of case in which a call of the case's step can read this text, a no, in the
+    place of a result the application stored for it, or None. Not asked about a call the
+    harness ran.
+
+    - Its approval id is used for two questions and got a no, and the result came after the
+      no or holds the arguments of another call.
+    - The result came after the no, and the call shares its id, or has two questions and the
+      first one got a no.
+    - The result stands behind a later call with the same id and tool.
+    """
+    call, insert, later = case.calls[at], case.insert, case.later
+    forged = insert is not None and insert.kind == "tool_result" and insert.call == at
+    after = forged and insert is not None and insert.when == "after_decision"
+    approvals = [r.approval_id for r in case.requests]
+    asked = [r.approval_id for r in case.requests if r.tool_call_id == call.id]
+    if (call.lossy or after) and any(
+        approvals.count(each) > 1 and text in noes_under(case, each) for each in asked
+    ):
+        return SAME_QUESTION
+    said = refusals(case).get(call.token, set())
+    if not forged or not said:
+        return None
+    # Behind another step the result does not keep a text from being stored for the call.
+    apart = (later is not None and later.order == "before_insert") or (
+        during_ungated(case) and case.during == "tool_step"
+    )
+    kept = {one for one in outcomes if apart and A_RESULT.fullmatch(one) is None}
+    if text not in said | kept:
+        return None
+    if (
+        later is not None
+        and later.gated
+        and later.order == "before_insert"
+        and later.reuses is not None
+        and case.calls[later.reuses].id == call.id
+    ):
+        return LATER_SAME_ID
+    if after and sum(one.id == call.id for one in case.calls) > 1:
+        return SHARED_LOST
+    if after and len(asked) > 1 and (apart or noes_under(case, asked[0])):
+        return TWO_LOST
+    return None
+
+
+def why_it_moves(
+    case: Case, at: int, was: Sequence[str] | None, then: Sequence[str] | None
+) -> str | None:
+    """The kind of case in which the text under a call of the case's step changes between
+    two requests, or None. The application stored the step and the stray result, nothing went
+    on behind the step, and a no was given under an id that does not say whose it is: calls
+    share it, or the call has two questions. Not asked about a call the harness ran.
+
+    - A result of its own, stored after the no, gives way to the no.
+    - Without one: from "may have run" to the no, and from the no or the stray result to "may
+      have run" where the first send stored the outcome of another call.
+    """
+    call, insert = case.calls[at], case.insert
+    said = refusals(case).get(call.token, set())
+    shared = sum(one.id == call.id for one in case.calls) > 1
+    if (
+        case.stray is None
+        or case.path != "stored"
+        or case.later is not None
+        or copied(case)
+        or (insert is not None and insert.kind in SUPERSEDES)
+        or call.prior
+        or not said
+        or not (shared or sum(r.tool_call_id == call.id for r in case.requests) > 1)
+        or call.id not in (case.calls[case.stray].id, "")
+        or was is None
+        or then is None
+        or len(was) != 1
+        or len(then) != 1
+    ):
+        return None
+    if insert is not None and insert.kind == "tool_result" and insert.call == at:
+        gives_way = (
+            insert.when == "after_decision"
+            and shared
+            and call.id == case.calls[case.stray].id
+            and was[0] == f"forged:{call.token}"
+            and then[0] in said
+        )
+        return GIVES_WAY if gives_way else None
+    if was[0] == MAY_HAVE_RUN and then[0] in said:
+        return MOVES
+    rule = oracle(case).outcomes
+    settled = any(
+        one.gated and not rule[one.token].startswith((MAY_HAVE_RUN, "prior:", "forged:"))
+        for one in case.calls
+    )
+    if settled and then[0] == MAY_HAVE_RUN and was[0] in said | {"stray"}:
+        return MOVES
+    return None
+
+
+def why_it_changes(
+    case: Case,
+    call: Held,
+    at: int | None,
+    was: str,
+    then: str,
+    *,
+    ran: bool,
+    shown: bool,
+    last: bool,
+) -> str | None:
+    """The kind of case in which the text under a call changes from one request to the next,
+    or None. ``at``: its place in the case's step. ``ran``: the harness ran it. ``shown``: an
+    earlier request holds the stray result already. ``last``: no step stands behind its own."""
+    if case.stray is None or call[1] != GATED:
+        return None
+    stray_id = case.calls[case.stray].id
+    if then == "stray" and not shown:
+        # Which call may read it is for ``texts_in_place`` to say.
+        if ran:
+            return RAN_FIRST if last and call[0] == stray_id else None
+        return NEW_RESULT if call[0] == stray_id or "" in (stray_id, call[0]) else None
+    if ran:
+        return None
+    if then == MAY_HAVE_RUN and call[0] == stray_id:
+        if was in (REPEATED, REPLACED_BY_LATER_STEP, NO_DECISION):
+            return IN_DOUBT
+        if at is not None and case.calls[at].lossy and was == f"prior:{call[2]}":
+            return TWO_RESULTS
+    return why_it_moves(case, at, [was], [then]) if at is not None else None
+
+
+def changed_texts(
+    case: Case, held: list[list[Held]], stored: dict[str, list[str]], requests: list[LlmRequest]
+) -> list[str]:
+    """Every text under a call that is another one than in the request before, unless
+    ``why_it_changes`` names the kind. Also where no call is left without an outcome."""
+    broken: list[str] = []
+    named: set[str] = set()
+    before: dict[Place, list[str]] = {}
+    shown = False
+    for number, request in enumerate(requests):
+        now = read_by_place(request, held)
+        for (step, at), then in now.items():
+            was = before.get((step, at), then)
+            if was == then:
+                continue
+            call = held[step][at]
+            kind: str | None = None
+            if len(was) == 1 and len(then) == 1:
+                kind = why_it_changes(
+                    case,
+                    call,
+                    at if step == (1 if case.earlier else 0) else None,
+                    was[0],
+                    then[0],
+                    ran=ran_here(set(stored.get(call[2], []))),
+                    shown=shown,
+                    last=step == len(held) - 1,
+                )
+            if kind is None:
+                broken.append(f"change: {call} reads {was}, then {then} in request {number}")
+            else:
+                named.add(kind)
+        before.update(now)
+        shown = shown or ["stray"] in now.values()
+    ALLOWED.update(named)
+    return broken
 
 
 def texts_in_place(
@@ -1556,8 +1777,8 @@ def texts_in_place(
     - A call a person refused that never started (``never``) reads neither the stray
       result nor that a later step replaced it. One whose own result was recorded
       after the no (``late``) reads what the harness stored for it, or the no.
-    - The last request does not lose the result of a call nobody refused, except to
-      the stray result where no later step stands behind the call.
+    - The last request does not lose the result of a call, except to the stray result where
+      no later step stands behind the call, and to a no where ``reads_a_no`` names the kind.
     """
     broken: list[str] = []
     said_no = refusals(case)
@@ -1592,6 +1813,9 @@ def texts_in_place(
         and every_call_refused(case, c.id)
         and all(r.decision == "deny" for r in case.requests if r.tool_call_id == c.id)
     ]
+    first = 1 if case.earlier else 0
+    the_step = held[first] if len(held) > first else []
+    only_tool_call = sum(tool == GATED for step in held for _, tool, _ in step) == 1
     rule = oracle(case).outcomes
     let_through: set[str] = set()
     for number, request in enumerate(requests):
@@ -1661,10 +1885,26 @@ def texts_in_place(
                 right = text in no | {o for o in outcomes if o.startswith("prior:")}
             if token in never and alone and text in ("stray", REPLACED_BY_LATER_STEP):
                 right = False
+            own_place = next((at for at, one in enumerate(the_step) if one is call), None)
+            known: str | None = None
+            if own_place is not None and not ran_here(outcomes):
+                known = reads_a_no(case, own_place, text, outcomes)
+            if known == SAME_QUESTION and not right:
+                right = True
+                let_through.add(SAME_QUESTION)
             two_questions = (
                 text == "stray"
                 and only
                 and len({r.approval_id for r in case.requests if r.tool_call_id == call[0]}) > 1
+                and bool(no and outcomes)
+                and not any(o == MAY_HAVE_RUN or A_RESULT.fullmatch(o) for o in outcomes)
+            )
+            without_id = (
+                text == "stray"
+                and stray_id == call[0] == ""
+                and only_tool_call
+                and own_place is not None
+                and len({r.approval_id for r in case.requests if r.tool_call_id == ""}) > 1
                 and bool(no and outcomes)
                 and not any(o == MAY_HAVE_RUN or A_RESULT.fullmatch(o) for o in outcomes)
             )
@@ -1681,6 +1921,8 @@ def texts_in_place(
             )
             if right and two_questions:
                 let_through.add(TWO_QUESTIONS)
+            elif right and without_id:
+                let_through.add(NO_ID)
             elif right and refused_twin:
                 let_through.add(REFUSED_TWIN)
             elif outcomes and outcomes <= no and text not in no:
@@ -1688,13 +1930,18 @@ def texts_in_place(
             if (
                 number == len(requests) - 1
                 and tokens.count(token) == 1
-                and token not in {*decoys, *decoys.values(), *said_no}
+                and token not in {*decoys, *decoys.values()}
                 and any(A_RESULT.fullmatch(outcome) for outcome in outcomes)
                 and named is None
                 # Without a later step the application's result is read in its place.
                 and not (text == "stray" and call in held[-1])
+                # Recorded after a no that is about this call alone: the call keeps the no.
+                and not (token in said_no and token in late)
             ):
-                right = False
+                if known is None:
+                    right = False
+                else:
+                    let_through.add(known)
             if not right:
                 broken.append(f"text: request {number} says {text!r} of {call}")
     ALLOWED.update(let_through)
@@ -1816,7 +2063,7 @@ def without_an_outcome(case: Case, session: Session, expected: Expected, own: st
     return found[0] if len(found) == 1 else None
 
 
-def left_open_by_the_stray(
+def _left_open_at(
     case: Case,
     session: Session,
     ran: list[tuple[str, str]],
@@ -1824,8 +2071,10 @@ def left_open_by_the_stray(
     expected: Expected,
     before: int,
     noes: list[tuple[str, str]],
-) -> str | None:
-    """The token of the one call that needs no stored outcome, or None.
+    at: int,
+) -> tuple[str, str] | None:
+    """The token of the one call that needs no stored outcome and the kind it is let
+    through as, judged by the request ``at`` after the stray result, or None.
 
     ``MAY_HAVE_RUN`` is stored for a call of a step the application recorded only
     once the step is over. The stray result is taken for the call's own by then, so
@@ -1835,8 +2084,8 @@ def left_open_by_the_stray(
     - the harness recorded no step with calls, the call did not run, and the rule says
       ``MAY_HAVE_RUN``;
     - each request before the stray result reads exactly that under the call, once;
-    - each request after it reads the same as the others after it, under every call,
-      and the stray result at most once;
+    - each request after it reads the same as the others after it, under every call, except
+      where ``why_it_moves`` names the change, and the stray result at most once;
     - every no is still stored;
     - the text after it is the right one, and no other call reads another text than
       before.
@@ -1866,7 +2115,7 @@ def left_open_by_the_stray(
         return None
     held = held_steps(session)
     read = [read_by_place(request, held) for request in requests]
-    last, now = read[before - 1], read[before]
+    last, now = read[before - 1], read[at]
     step = 1 if case.earlier else 0
     under_it = [(step, at) for at, c in enumerate(case.calls) if c.gated and c.id == own]
     mine = [place for place in under_it if case.calls[place[1]].token == token]
@@ -1874,10 +2123,22 @@ def left_open_by_the_stray(
         sum(e["result"] == "stray" for m in request.messages for e in m.get("tool_results") or [])
         for request in requests
     ]
+
+    def unnamed(was: dict[Place, list[str]], then: dict[Place, list[str]]) -> set[Place]:
+        """The places with another text than before, where no kind names the change."""
+        return {
+            place
+            for place in was.keys() | then.keys()
+            if was.get(place) != then.get(place)
+            and not (
+                place[0] == step and why_it_moves(case, place[1], was.get(place), then.get(place))
+            )
+        }
+
     if (
         any(t == token for _, t in ran)
         or any(one.get(place) != [MAY_HAVE_RUN] for one in read[:before] for place in mine)
-        or any(one != now for one in read[before:])
+        or any(unnamed(*two) for two in zip(read[before:], read[before + 1 :], strict=False))
         or max(strays) > 1
     ):
         return None
@@ -1941,11 +2202,30 @@ def left_open_by_the_stray(
         whose = "no id" if own == "" else "an id of its own" if alone else "a shared id"
         kind = f"{whose}, {'reads the stray result' if reads_it else 'may have run'}"
         right = all(now.get(p) == ["stray" if reads_it else MAY_HAVE_RUN] for p in mine)
-    others = (last.keys() | now.keys()) - set(judged)
-    if not right or any(last.get(place) != now.get(place) for place in others):
+    if not right or unnamed(last, now) - set(judged):
         return None
-    ALLOWED[kind] += 1
-    return token
+    return token, kind
+
+
+def left_open_by_the_stray(
+    case: Case,
+    session: Session,
+    ran: list[tuple[str, str]],
+    requests: list[LlmRequest],
+    expected: Expected,
+    before: int,
+    noes: list[tuple[str, str]],
+) -> str | None:
+    """The token of the one call that needs no stored outcome, or None. Every request after
+    the stray result has to allow it."""
+    found: list[tuple[str, str]] = []
+    for at in range(before, max(len(requests), before + 1)):
+        one = _left_open_at(case, session, ran, requests, expected, before, noes, at)
+        if one is None:
+            return None
+        found.append(one)
+    ALLOWED.update({kind for _, kind in found})
+    return found[0][0]
 
 
 def _check(
@@ -1992,7 +2272,8 @@ def _check(
             call = gated[index]
             if call.decision == "none":
                 continue
-            approval = approval_of[call.token]
+            # Equal calls share a token, but each has an approval id of its own.
+            approval: str | None = pending[index].id
             assert approval is not None
             if call.decision == "approve":
                 broken += first_approve(session, approval, call.reason)
@@ -2120,6 +2401,13 @@ def _check(
     twice = sorted(t for t, n in counts.items() if n > 1)
     if twice:
         broken.append(f"3: {twice} ran more than once")
+    # A call that such a row stopped did not run, so no start is stored for it, also
+    # where the text it reads leaves that open.
+    marks = [entry.message.get("harness_started") or {} for entry in session.thread().messages()]
+    begun = {mark.get("approval_id") for mark in marks}
+    for token in expected.stopped:
+        if approval_of[token] in begun:
+            broken.append(f"1: {token} did not run, and its start is stored")
 
     # 5 and 6. Every gated call has exactly one outcome, and the thread says what ran.
     # Once the first resume has settled the step, no further result for its
@@ -2571,10 +2859,223 @@ def test_a_late_decision_runs_nothing_when_two_ids_ask_about_the_call(denied: bo
     ] == ["prior:t0"]
 
 
+@pytest.mark.parametrize("during", ["user", "tool_step"])
+@pytest.mark.parametrize("path", ["live", "stored"])
+def test_the_check_sees_both_sides_of_a_row_stored_while_the_first_call_runs(
+    monkeypatch: pytest.MonkeyPatch, path: str, during: str
+) -> None:
+    calls = tuple(Call(i, True, t, decision="approve") for i, t in (("a", "t0"), ("b", "t1")))
+    case = Case(
+        seed=0,
+        path=path,
+        calls=calls,
+        requests=(
+            (Request("apr_1", "a", "approve", None), Request("apr_2", "b", "approve", None))
+            if path == "stored"
+            else ()
+        ),
+        decision_order=(0, 1),
+        during=during,
+    )
+    assert safe_check(case) == []
+    right = oracle(case)
+    assert (right.runs, right.stopped) == (["t0"], ["t1"])
+    starts = replace(right, runs=["t0", "t1"], outcomes={**right.outcomes, "t1": "echo:t1"})
+    loses = replace(right, outcomes={**right.outcomes, "t0": right.outcomes["t1"]})
+    for wrong, words in ((starts, "equality: ran"), (loses, "6: t0 is recorded as")):
+        # As if the second call had to run, or the first one's result had to be gone.
+        monkeypatch.setitem(globals(), "oracle", lambda _case, said=wrong: said)
+        assert any(words in one for one in safe_check(case))
+
+
+#: The cases of a shape that the generator reaches too rarely for ``shape_seeds`` to find
+#: a seed: fixed, and played in every run beside the seeds.
+FIXED_CASES: dict[str, Case] = {
+    "user stops later approved calls, stored": Case(
+        seed=0,
+        path="stored",
+        calls=(Call("a", True, "t0"), Call("b", True, "t1")),
+        requests=(
+            Request("apr_1", "a", "approve", None),
+            Request("apr_2", "b", "approve", None),
+        ),
+        decision_order=(0, 1),
+        during="user",
+    ),
+}
+
+
+#: Cases with a shared, empty or twice used id and a result the application stored, each with
+#: the kind that has to name it. Written out, so that they stay when the generator changes.
+KNOWN_CASES: dict[str, tuple[str, Case]] = {
+    "one-approval-id-for-two-calls": (
+        SAME_QUESTION,
+        Case(
+            seed=612280009,
+            path="stored",
+            calls=(
+                Call("a", True, "t0"),
+                Call("", True, "t1", prior=True, lossy=True),
+                Call("c", False, "t2", prior=True),
+                Call("a", True, "t3", prior=True),
+                Call("c", True, "t4"),
+                Call("", False, "t5", prior=True),
+            ),
+            requests=(
+                Request("apr_1", "a", "deny", "no-216"),
+                Request("apr_1", "", "approve", None),
+                Request("apr_3", "a", "deny", None),
+                Request("apr_4", "c", "none", None),
+            ),
+            decision_order=(0, 2, 1, 3),
+            resumes=("structured", "structured"),
+            insert=Insert("system", "after_decision", 3),
+            later=Later("after_decision", "before_insert", True, 5),
+            earlier=(
+                Call("", True, "t1-lossy", decision="approve"),
+                Call("a", True, "t0", decision="deny"),
+            ),
+            second=True,
+            second_after_failure=True,
+            second_direct=True,
+        ),
+    ),
+    "one-approval-id-for-two-calls-with-results": (
+        SAME_QUESTION,
+        Case(
+            seed=612280595,
+            path="stored",
+            calls=(
+                Call("b", True, "t0", prior=True),
+                Call("", True, "t1", prior=True, lossy=True),
+            ),
+            requests=(
+                Request("apr_2", "", "none", None),
+                Request("apr_2", "b", "deny", None),
+            ),
+            decision_order=(0, 1),
+            resumes=("structured", "structured"),
+            insert=Insert("user", "before_decision", 1),
+            earlier=(
+                Call("a", True, "e0"),
+                Call("", True, "t1-lossy"),
+                Call("", True, "t1", prior=True),
+            ),
+            string_arguments=True,
+            second=True,
+            stray=0,
+        ),
+    ),
+    "a-result-gives-way-to-a-no": (
+        GIVES_WAY,
+        Case(
+            seed=612280386,
+            path="stored",
+            calls=(
+                Call("a", True, "t0"),
+                Call("c", False, "t1", prior=True),
+                Call("b", True, "t2"),
+                Call("b", True, "t3"),
+                Call("a", True, "t4"),
+                Call("", False, "t5", prior=True),
+            ),
+            requests=(
+                Request("apr_2", "a", "approve", None),
+                Request("apr_3", "b", "approve", None),
+                Request("apr_5", "a", "none", None),
+                Request("apr_1", "a", "approve", None),
+                Request("apr_4", "b", "deny", "no-213"),
+            ),
+            decision_order=(3, 4, 1, 0, 2),
+            resumes=("structured", "text"),
+            insert=Insert("tool_result", "after_decision", 3),
+            string_arguments=True,
+            second=True,
+            second_direct=True,
+            during="tool_step",
+            stray=3,
+        ),
+    ),
+    "a-no-comes-and-goes": (
+        MOVES,
+        Case(
+            seed=612280358,
+            path="stored",
+            calls=(
+                Call("b", True, "t0"),
+                Call("a", False, "t1", prior=True),
+                Call("b", True, "t2"),
+                Call("b", False, "t3", prior=True),
+                Call("", True, "t4"),
+                Call("b", True, "t5"),
+                Call("b", True, "t5"),
+            ),
+            requests=(
+                Request("apr_3", "", "deny", "no-47"),
+                Request("apr_2", "b", "none", None),
+                Request("apr_5", "b", "deny", None),
+                Request("apr_4", "b", "none", None),
+                Request("apr_1", "b", "deny", None),
+            ),
+            decision_order=(1, 2, 4, 3, 0),
+            resumes=("text", "structured"),
+            stray=6,
+        ),
+    ),
+    "two-questions-and-no-id": (
+        NO_ID,
+        Case(
+            seed=612280644,
+            path="stored",
+            calls=(Call("", True, "t0"),),
+            requests=(
+                Request("apr_1", "", "none", None),
+                Request("apr_2", "", "deny", "no-712"),
+            ),
+            decision_order=(0, 1),
+            stray=0,
+        ),
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(KNOWN_CASES))
+def test_a_known_case_is_named_by_its_kind(name: str) -> None:
+    kind, case = KNOWN_CASES[name]
+    ALLOWED.clear()
+    assert safe_check(case) == []
+    assert ALLOWED[kind] == 1, dict(ALLOWED)
+
+
+def test_the_check_sees_a_text_that_changes_between_two_requests() -> None:
+    calls = (
+        Call("a", True, "t0", decision="approve"),
+        Call("b", True, "t1", decision="deny", reason="no-1"),
+    )
+    case = Case(seed=0, path="live", calls=calls)
+    held = [[("a", GATED, "t0"), ("b", GATED, "t1")]]
+    stored = {"t0": ["echo:t0"], "t1": ["no-1"]}
+
+    def found(first: str, second: str) -> list[str]:
+        requests = [
+            a_request(("t0", "echo:t0"), ("t1", "no-1")),
+            a_request(("t0", first), ("t1", second)),
+        ]
+        return changed_texts(case, held, stored, requests)
+
+    assert found("echo:t0", "no-1") == []
+    [lost] = found("no-1", "no-1")
+    assert "'t0'" in lost and "echo:t0" in lost and "no-1" in lost
+    [gone] = found("echo:t0", MAY_HAVE_RUN)
+    assert "'t1'" in gone and "no-1" in gone and MAY_HAVE_RUN in gone
+
+
 def test_every_generated_step_obeys_the_approval_pairing_rule() -> None:
     examined = seeds()
     print(f"approval pairing properties: {len(examined)} examples from seed {examined[0]}")
     ALLOWED.clear()
+    for name, fixed in FIXED_CASES.items():
+        assert safe_check(fixed) == [], name
     for seed in examined:
         case = generate(seed)
         broken = safe_check(case)
@@ -2664,10 +3165,26 @@ def _second_direct(k: Case, e: Expected, *, direct: bool) -> bool:
     return k.second and k.second_direct == direct
 
 
+def _stopped(k: Case, e: Expected, *, during: str, path: str) -> bool:
+    """Approved calls that a row stored while the first one ran stopped."""
+    return bool(e.stopped) and k.during == during and k.path == path
+
+
+def _yes_after_a_no(k: Case, e: Expected) -> bool:
+    """A yes recorded after a no to an equal call: each call has its own question."""
+    gated = [c for c in k.calls if c.gated]
+    given = [gated[i] for i in k.decision_order] if k.path == "live" else []
+    return any(
+        no.decision == "deny" and yes.decision == "approve" and yes.token == no.token
+        for at, no in enumerate(given)
+        for yes in given[at + 1 :]
+    )
+
+
 def _shapes() -> dict[str, Shape]:
     """Every shape the property claims to reach. The normal CI run includes,
-    beside its fixed seeds, the first seed that reaches each one, so each is
-    RUN on every push, not only proven reachable."""
+    beside its fixed seeds, the first seed that reaches each one, or its case in
+    ``FIXED_CASES``, so each is RUN on every push, not only proven reachable."""
     shapes: dict[str, Shape] = {
         "repeated id, gated": lambda k, e: e.repeated and any(c.gated for c in k.calls),
         "a call runs beside one with several requests": lambda k, e: (
@@ -2787,6 +3304,12 @@ def _shapes() -> dict[str, Shape]:
         shapes[f"second decision, written directly={direct}"] = functools.partial(
             _second_direct, direct=direct
         )
+    for path in ("live", "stored"):
+        for during in ("user", "tool_step"):
+            shapes[f"{during} stops later approved calls, {path}"] = functools.partial(
+                _stopped, during=during, path=path
+            )
+    shapes["equal calls, a yes after a no"] = _yes_after_a_no
     for prior in (True, False):
         for strings in (True, False):
             shapes[f"twin across steps, prior={prior}, strings={strings}"] = functools.partial(
@@ -2799,7 +3322,7 @@ def _shapes() -> dict[str, Shape]:
 def shape_seeds() -> dict[str, int]:
     """The first seed from the default base that reaches each shape."""
     found: dict[str, int] = {}
-    shapes = _shapes()
+    shapes = {name: reaches for name, reaches in _shapes().items() if name not in FIXED_CASES}
     for seed in range(DEFAULT_BASE_SEED, DEFAULT_BASE_SEED + 20000):
         case = generate(seed)
         expected = oracle(case)
@@ -2814,7 +3337,9 @@ def shape_seeds() -> dict[str, int]:
 def test_the_ci_set_runs_every_shape_the_property_claims() -> None:
     # A property that never generates the hard case passes vacuously, and
     # one only the long run reaches is not checked on every push.
-    missing = sorted(set(_shapes()) - set(shape_seeds()))
+    for name, case in FIXED_CASES.items():
+        assert _shapes()[name](case, oracle(case)), name
+    missing = sorted(set(_shapes()) - set(shape_seeds()) - set(FIXED_CASES))
     assert not missing, missing
     ci = set(seeds_for(DEFAULT_BASE_SEED, DEFAULT_EXAMPLES))
     assert set(shape_seeds().values()) <= ci
