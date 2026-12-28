@@ -497,9 +497,15 @@ Each call is decided by its own approval:
 - **Approvals stored before an update to 0.5.5.** Some of them no longer run
   their call; see the changelog. Record every decision with `record_approval()`:
   a step and its approval that are both written with `thread().record()` do not
-  run the call. An approval stored that way for a step that 0.5.4 or later stored
-  with its question still runs the call. Never build such a row from client input:
-  check who may approve first.
+  run the call. In a step that your application stored with 0.5.5 or later, an
+  approval given with `record_approval()` after such an approval counts and runs
+  the call, unless the call has a result or the conversation has gone on: then it
+  raises no error, but it is not recorded and runs nothing. In a step that your
+  application stored with an older version, an approval given after such an
+  approval is not recorded and runs nothing, and `record_approval()` usually
+  refuses it with `approval_not_pending`. An approval stored that way for a step
+  that 0.5.4 or later stored with its question still runs the call. Never build
+  such a row from client input: check who may approve first.
 - **An empty send continues the turn's step count.** A resume counts the steps
   the turn has taken since its user message, so a run that ended
   `budget_exhausted` stays out of steps however many empty sends follow.
