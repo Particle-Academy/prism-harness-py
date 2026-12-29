@@ -210,6 +210,7 @@ def test_a_new_message_on_a_parked_step_replays_each_result_once() -> None:
     seen = occurrences(requests[-1])
     assert set(seen.values()) == {1}, seen
     assert len(seen) == 2
+    assert counts == {"shout": 1, "echo": 1}
 
 
 def test_a_later_different_result_for_a_call_after_a_host_row_is_not_replayed() -> None:

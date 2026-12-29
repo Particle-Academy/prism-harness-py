@@ -92,7 +92,7 @@ def test_the_first_error_is_raised_and_no_finished_call_runs_again(
         name = "pay"
 
         def handle(self, args: dict[str, Any]) -> Any:
-            ran.append(args["n"])
+            ran.append(args.get("n", -1))
             store.watched = store.watched or (args["n"] == 1 and second == "pay")
             return f"paid {args['n']}"
 

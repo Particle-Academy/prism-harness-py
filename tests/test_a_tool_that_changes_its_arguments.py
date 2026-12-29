@@ -44,8 +44,8 @@ def test_the_model_reads_its_result_beside_the_arguments_it_sent(change: str, ga
         name = "pay"
 
         def handle(self, args: dict[str, Any]) -> str:
-            CHANGES[change](args)
             ran.append(args)
+            CHANGES[change](args)
             return "paid"
 
     def client(request: LlmRequest) -> LlmResponse:

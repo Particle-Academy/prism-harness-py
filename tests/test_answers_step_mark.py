@@ -122,6 +122,7 @@ def test_the_stored_resolution_row_matches_the_typescript_ports_shape() -> None:
     approval = runtime.send(session, "go").pending_approvals[0].id
     record_approval(session, approval, True)
     runtime.send(session, "")
+    assert counts == {"echo": 1}
 
     thread = session.thread()
     # The stored bytes themselves.
@@ -154,6 +155,7 @@ def test_every_result_row_the_harness_writes_for_a_step_names_it() -> None:
     approval = runtime.send(session, "go").pending_approvals[0].id
     record_approval(session, approval, True)
     runtime.send(session, "")
+    assert counts == {"shout": 1, "echo": 1}
 
     position = step_position(session)
     marked = [
@@ -184,6 +186,7 @@ def test_a_failed_steps_refusals_name_the_step() -> None:
     with pytest.raises(HarnessError) as failed:
         runtime.send(session, "go")
     assert failed.value.code == "model_step_failed"
+    assert counts == {}
 
     [refusals] = [m for m in session.thread().messages() if m.message["type"] == "tool_result"]
     assert refusals.message["harness_answers_step"] == {"position": step_position(session)}
@@ -248,5 +251,6 @@ def test_the_mark_never_reaches_the_replay() -> None:
     approval = runtime.send(session, "go").pending_approvals[0].id
     record_approval(session, approval, True)
     runtime.send(session, "")
+    assert counts == {"echo": 1}
 
     assert "harness_answers_step" not in json.dumps(requests[-1].messages)

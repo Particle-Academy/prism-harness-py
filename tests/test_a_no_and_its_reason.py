@@ -52,7 +52,7 @@ class Chat:
 
         class Echo(CountingTool):
             def handle(self, args: dict[str, Any]) -> Any:
-                chat.ran.append(args["value"])
+                chat.ran.append(args.get("value", ""))
                 if during is not None and len(chat.ran) == 1:
                     during(chat)
                 return f"echo:{args['value']}, run {len(chat.ran)}"

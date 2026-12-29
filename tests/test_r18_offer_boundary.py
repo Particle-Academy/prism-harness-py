@@ -296,6 +296,7 @@ def test_a_row_that_is_not_plain_data_is_refused_and_nothing_is_written(
         _session(harness).thread().record([row])
 
     assert len(_session(harness).thread().messages()) == before
+    assert counts == {}
 
 
 class _Flip:

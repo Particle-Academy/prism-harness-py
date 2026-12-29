@@ -117,6 +117,7 @@ def test_w2b_no_worker_takes_the_lease_between_the_check_and_the_write() -> None
             racer[0].join(timeout=10)
 
     assert seen, "the racing worker never ran"
+    assert counts == {"shout": 1}
     held = seen[0]
     assert isinstance(held, dict) and held.get("token") != "other-worker"
 

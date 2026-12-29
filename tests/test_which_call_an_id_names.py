@@ -59,7 +59,7 @@ class _Tool:
         self._chat = chat
 
     def handle(self, args: dict[str, Any]) -> str:
-        self._chat.ran.append(args["value"])
+        self._chat.ran.append(args.get("value", -1))
         self._chat.record_meanwhile()
         return f"ran {args['value']}"
 

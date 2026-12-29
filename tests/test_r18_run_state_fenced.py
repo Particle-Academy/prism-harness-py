@@ -81,6 +81,7 @@ def test_a_turn_that_lost_its_lease_never_writes_the_run_state_again() -> None:
         code = str(getattr(error.code, "value", error.code))
 
     assert code == "session_lock_lost"
+    assert counts == {"shout": 1}
     assert taken, "the takeover never ran"
     # The run state is exactly what the worker that took the session wrote.
     assert open_session().state().get("run") == taken[0]

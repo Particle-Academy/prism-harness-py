@@ -74,7 +74,7 @@ class Echo:
         self.during: list[Any] = []
 
     def handle(self, args: dict[str, Any]) -> Any:
-        self.ran.append(int(args["n"]))
+        self.ran.append(int(args.get("n", -1)))
         while self.during:
             self.during.pop(0)()
         return "ok"

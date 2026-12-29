@@ -88,11 +88,14 @@ def test_a_malformed_calls_raw_text_is_in_no_stored_byte(provider: str, gated: b
         sent.append(request)
         return responses.pop(0)
 
+    ran: list[str] = []
+
     class Lookup:
         name = "lookup"
 
         def handle(self, args: dict[str, Any]) -> str:
-            raise AssertionError("a malformed call never runs")
+            ran.append(self.name)
+            return "ran"
 
     runtime = AgentRuntime(
         client=client,
@@ -112,6 +115,7 @@ def test_a_malformed_calls_raw_text_is_in_no_stored_byte(provider: str, gated: b
     )
     runtime.send(session, "Look it up.")
     runtime.send(session, "And again.")
+    assert ran == []
 
     step = next(e.message for e in session.thread().messages() if e.message.get("tool_calls"))
     assert step["tool_calls"][0]["arguments"] == UNUSABLE_ARGUMENTS_RECORD

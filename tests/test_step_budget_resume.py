@@ -82,7 +82,7 @@ class Echo:
 
     def handle(self, args: dict[str, Any]) -> Any:
         if self._ran is not None:
-            self._ran.append(int(args["n"]))
+            self._ran.append(int(args.get("n", -1)))
         return "ok"
 
 

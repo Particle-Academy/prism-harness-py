@@ -144,7 +144,7 @@ def test_a_denial_recorded_after_the_resume_read_its_history_refuses_the_call() 
             return "echo"
 
         def handle(self, args: dict[str, Any]) -> Any:
-            ran.append(str(args["value"]))
+            ran.append(str(args.get("value")))
             if args["value"] == "A":
                 # The person denies the second call while the first runs.
                 record_approval(session, approvals["B"], False, "changed my mind")
