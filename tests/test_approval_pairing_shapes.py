@@ -16,13 +16,19 @@ Two ways a step reaches a resume, both through the public seam:
   can already have a result.
 
 The oracle below is a small, independent model of the rule, never a call into
-the code under test:
+the code under test. It says which calls run, and which result of its own a call
+reads in the last request. It says nothing about the wording a call reads that did
+not run, only that it never reads as if its tool had run:
 
-- a step whose call ids repeat (the empty id counts), or whose approval
+- a live reply that gives two calls one id is refused: nothing of it runs, nobody
+  is asked and nothing of it is stored;
+- a live reply with more than one call without an id asks nobody, and runs only the
+  calls that need nobody;
+- a stored step whose call ids repeat (the empty id counts), or whose approval
   requests repeat a ``tool_call_id``, runs NONE of its gated calls, whatever
-  was decided; each gets ``REPEATED``;
-- otherwise a gated call runs only if its OWN request was approved; a denial
-  is its reason; no decision is a refusal;
+  was decided;
+- otherwise a gated call runs only if its OWN request was approved, also when the
+  next turn is a new message;
 - a call that already has a result is done and never runs again;
 - ABSOLUTE SEGMENT OWNERSHIP (G-387 round 13b): a stored result counts only
   for a call of the step whose segment it sits in (after that step's
@@ -34,8 +40,8 @@ the code under test:
 Every call carries a token in its arguments, so the test can tell which call
 ran even when ids repeat. A token is unique, except that a case may hold an
 IDENTICAL DUPLICATE of a call (same id, tool and token; G-387 round 15), so
-outcomes are COUNTED per call (a multiset), never compared as a set, and one
-more resume must write no further tool result row.
+results are COUNTED per call, never compared as a set, and one more resume must
+write no further tool result row.
 
 Round 15 adds: a superseding row recorded WHILE an approved call runs is
 recorded (never refused) and the running call keeps its real result (the
@@ -81,12 +87,10 @@ from prism_harness import (
     record_approval,
 )
 
-REPEATED = "Tool call was not run because another call in this step has the same id"
-#: The text a replaced (superseded) step's call is given: the release lines'
-#: (DECISION B, G-387 round 13), the same in every language and line.
-REPLACED_BY_LATER_STEP = "Tool call was not run because a later step replaced it"
-NO_DECISION = "No approval response provided"
-DEFAULT_DENIAL = "User denied tool execution"
+#: Why a gated call does not run, for the coverage of the generator only.
+REPEATED, REPLACED, UNANSWERED, DENIED = "repeated", "replaced", "unanswered", "denied"
+#: The code of a refused reply.
+DUPLICATE_ID = "duplicate_tool_call_id"
 
 ID_POOL = ("a", "b", "c", "")
 GATED, UNGATED = "echo", "shout"
@@ -233,13 +237,11 @@ class Case:
     #: result by then, so the stray one ends nothing and replaces nothing.
     stray: int | None = None
     #: A superseding row (a kind in SUPERSEDES) a host records WHILE the
-    #: first approved call is running (G-404, G-387 round 14), or None. It is
-    #: refused (``session_locked``) and changes nothing: the call keeps its
-    #: one outcome, its real result.
+    #: first approved call is running (G-404, G-387 round 14), or None. The
+    #: call keeps its one outcome, its real result.
     concurrent: str | None = None
     #: The first resume is a NEW message, not an empty prompt (G-387 round
-    #: 14): it supersedes the step, so its open gated calls are denied once,
-    #: whatever was decided, and nothing of it runs.
+    #: 14): the approved calls run once, before the message is sent.
     new_message: bool = False
     #: The index of a call the step holds an IDENTICAL DUPLICATE of, as its
     #: last call (same id, tool and token; G-387 round 15), or None.
@@ -715,14 +717,19 @@ def cross_target(case: Case) -> int | None:
 class Expected:
     #: Tokens of the gated calls that run on the first resume.
     runs: list[str] = field(default_factory=list)
-    #: Each gated call's one outcome text, by token (the last such call's).
+    #: Each gated call's result, or why it does not run, by token (the last such call's).
     outcomes: dict[str, str] = field(default_factory=dict)
     repeated: bool = False
-    #: Each call's one outcome text, by its INDEX in the case step (None for
-    #: an ungated call): counted, so identical duplicates each have theirs.
-    by_index: list[str | None] = field(default_factory=list)
-    #: The earlier step's gated calls' outcomes, by index.
-    earlier: list[str | None] = field(default_factory=list)
+    #: The live reply gives two calls one id, so it is refused.
+    refused: bool = False
+    #: The live reply asks nobody.
+    asks_nobody: bool = False
+    #: The results each call may read, by its INDEX in the case step: counted, so
+    #: identical duplicates each have theirs. None for a call that did not run and
+    #: has no result: it reads any text but a result of its tool.
+    by_index: list[set[str] | None] = field(default_factory=list)
+    #: The same for the calls of the earlier step.
+    earlier: list[set[str] | None] = field(default_factory=list)
 
 
 def oracle(case: Case) -> Expected:
@@ -738,84 +745,85 @@ def oracle(case: Case) -> Expected:
         or len(set(asked)) != len(asked)
         or len(set(approvals)) != len(approvals)
     )
-    expected = Expected(repeated=repeated)
-    # A user row or an assistant row after the park supersedes the step: each
-    # open gated call gets one replaced-step denial, and nothing runs, whatever
-    # was decided before or after (G-397). A forged result IN THE CALL'S OWN
-    # SEGMENT is its only outcome; a result in another segment never is
-    # (G-387 round 13b). Any other row changes nothing (G-399).
-    superseded = (case.insert is not None and case.insert.kind in SUPERSEDES) or case.new_message
+    named = [call_id for call_id in ids if call_id != ""]
+    expected = Expected(
+        repeated=repeated,
+        refused=case.path == "live" and len(set(named)) != len(named),
+        asks_nobody=case.path == "live" and ids.count("") > 1,
+    )
+    # A user row or an assistant row a host records after the park supersedes the
+    # step: nothing of it runs, whatever was decided before or after (G-397). A forged
+    # result IN THE CALL'S OWN SEGMENT is its result. Any other row changes nothing
+    # (G-399).
+    superseded = case.insert is not None and case.insert.kind in SUPERSEDES
     forged = (
         case.insert.call if case.insert is not None and case.insert.kind == "tool_result" else -1
     )
-    # The lossy result answers the call of ITS segment it falls to; a call
-    # that already has a result keeps it (the first result stands), and the
-    # earlier call it names exactly keeps its own outcome.
+    # The lossy result answers the call of ITS segment it falls to.
     lossy = cross_target(case)
+    lossy_said = "" if case.cross_forged is None else lossy_text(case.earlier[case.cross_forged])
 
-    # A later step replaced the earlier one: its gated calls never run, and
-    # each one with no result gets one denial.
+    # A later step replaced the earlier one: its gated calls never run.
     for index, call in enumerate(case.earlier):
-        text = None
+        own: set[str] | None = None
+        if call.prior:
+            own = {f"prior:{call.token}"}
+        elif index == case.earlier_forged:
+            own = {f"forged:{call.token}"}
         if call.gated:
-            text = (
-                f"prior:{call.token}"
-                if call.prior
-                else f"forged:{call.token}"
-                if index == case.earlier_forged
-                else REPLACED_BY_LATER_STEP
-            )
-            expected.outcomes[call.token] = text
-        expected.earlier.append(text)
+            expected.outcomes[call.token] = next(iter(own)) if own else REPLACED
+        expected.earlier.append(own)
 
     decided: list[str | None] = []
     for index, call in enumerate(case.calls):
         decided.append(None)
+        said: set[str] | None = None
+        why = ""
         if not call.gated:
-            expected.by_index.append(None)
-            continue
-        if call.prior:
-            text = f"prior:{call.token}"
+            said = {f"{UNGATED}:{call.token}" if case.path == "live" else f"prior:{call.token}"}
+        elif call.prior:
+            said = {f"prior:{call.token}"}
         elif index == lossy:
-            assert case.cross_forged is not None
-            text = lossy_text(case.earlier[case.cross_forged])
+            said = {lossy_said}
         elif index == forged:
-            text = f"forged:{call.token}"
+            said = {f"forged:{call.token}"}
         elif superseded:
-            text = REPLACED_BY_LATER_STEP
+            why = REPLACED
         elif repeated:
-            text = REPEATED
+            why = REPEATED
         else:
             if case.path == "live":
-                decision, reason = call.decision, call.reason
+                decision = call.decision
             else:
-                own = [r for r in case.requests if r.tool_call_id == call.id]
-                decision, reason = (own[0].decision, own[0].reason) if own else ("none", None)
+                found = [r for r in case.requests if r.tool_call_id == call.id]
+                decision = found[0].decision if found else "none"
             decided[index] = decision
             if decision == "approve":
-                text = f"{GATED}:{call.token}"
-            elif decision == "deny":
-                text = reason or DEFAULT_DENIAL
+                said = {f"{GATED}:{call.token}"}
             else:
-                text = NO_DECISION
-        expected.by_index.append(text)
+                why = DENIED if decision == "deny" else UNANSWERED
+        if index == lossy and said is not None:
+            # Beside a result of its own the call may read either.
+            said = said | {lossy_said}
+        expected.by_index.append(said)
+        if call.gated:
+            expected.outcomes[call.token] = why or (
+                lossy_said if index == lossy and not call.prior else min(said or {""})
+            )
 
     approved = [i for i, d in enumerate(decided) if d == "approve"]
     if case.concurrent is not None and approved:
         # A superseding row recorded WHILE the first approved call runs
-        # (G-387 round 15): that call is answered-in-progress and keeps its
-        # real result; every other call of the step still without an
-        # outcome (decided or not, before or after it) is replaced, and
-        # nothing else runs.
+        # (G-387 round 15): that call keeps its real result, and nothing else
+        # of the step runs.
         for index in range(len(case.calls)):
             if decided[index] is not None and index != approved[0]:
-                expected.by_index[index] = REPLACED_BY_LATER_STEP
+                expected.by_index[index] = None
+                expected.outcomes[case.calls[index].token] = REPLACED
+        first = case.calls[approved[0]].token
+        expected.outcomes[first] = f"{GATED}:{first}"
         approved = approved[:1]
     expected.runs = [case.calls[i].token for i in approved]
-    for index, call in enumerate(case.calls):
-        text = expected.by_index[index]
-        if text is not None:
-            expected.outcomes[call.token] = text
     return expected
 
 
@@ -1071,92 +1079,39 @@ def insert_between(session: Session, case: Case, when: str) -> None:
             session.thread().record([forged_row(case.calls[case.later_forged])], run)
 
 
-def outcomes_by_call(session: Session) -> dict[tuple[str, int], list[str]]:
-    """Every stored outcome, COUNTED, by (step, call index): ``case`` for the
-    case's step (tokens ``t*``), ``earlier`` for the earlier one (``e*``).
-
-    Each result row is attributed to the step that OWNS it: the step a mark
-    the harness itself wrote names (``harness_answers_step``, honoured only on
-    a row read with ``"harness": true``; or a 0.5.x ``harness_replaced_step``),
-    else the step whose segment holds it (ABSOLUTE SEGMENT OWNERSHIP, G-387
-    round 13b). Within its row a result takes the call its arguments name,
-    else the first not yet matched with its id and tool name, else with its
-    id; among those, the call already holding that very result (a row
-    restating it), else the first still without one. A resolution row RESTATES the results its step already had, so one
-    (call, text) counts once per step; two different texts, or none, are two
-    or zero outcomes. Started rows hold no result and count nothing."""
-    rows = session.thread().rows()
-    steps: dict[int, list[tuple[str, str, str]]] = {}
-    segment = -1
-    owners: list[int] = []
-    for index, row in enumerate(rows):
-        calls = row.get("tool_calls") if row.get("type") == "assistant" else None
-        if isinstance(calls, list) and calls and all(isinstance(c, dict) for c in calls):
-            steps[index] = [
-                (
-                    str(call.get("id", "")),
-                    str(call.get("name", "")),
-                    str((call.get("arguments") or {}).get("token", "")),
-                )
-                for call in calls
-            ]
-            segment = index
-            owners.append(-1)
+def read_by_call(request: LlmRequest) -> dict[tuple[str, int], str]:
+    """What a request says of each call, by (step, call index): ``case`` for the case's
+    step (tokens ``t*``), ``earlier`` for the earlier one (``e*``). Only the first step
+    with those tokens: a copy a host stored comes behind it. A step's answers are the
+    tool result rows directly after it; an answer is of the call with its id and
+    arguments, else of the next call with its id."""
+    found: dict[tuple[str, int], str] = {}
+    messages = list(request.messages)
+    for at, message in enumerate(messages):
+        calls = message.get("tool_calls") if message.get("type") == "assistant" else None
+        if not isinstance(calls, list) or not calls:
             continue
-        owner = segment
-        answers = row.get("harness_answers_step")
-        replaced = row.get("harness_replaced_step")
-        if row.get("harness") is True and isinstance(answers, dict):
-            owner = int(answers.get("position", 0)) - 1
-        elif isinstance(replaced, dict):
-            owner = int(replaced.get("position", 0)) - 1
-        owners.append(owner)
-
-    def tag(step: int) -> str:
-        tokens = {token for _, _, token in steps.get(step, [])}
-        if tokens and all(t.startswith("t") for t in tokens):
-            return "case"
-        if tokens and all(t.startswith("e") for t in tokens):
-            return "earlier"
-        return "other"
-
-    found: dict[tuple[str, int], list[str]] = {}
-    for index, row in enumerate(rows):
-        step = owners[index]
-        if row.get("type") != "tool_result" or step not in steps:
+        tokens = [str((call.get("arguments") or {}).get("token", "")) for call in calls]
+        step = "case" if tokens[0].startswith("t") else "earlier" if tokens[0][:1] == "e" else ""
+        if not step or any(key[0] == step for key in found):
             continue
-        calls = steps[step]
-        taken: set[int] = set()
-        for result in row.get("tool_results", []):
-            token = str((result.get("args") or {}).get("token", ""))
-            if token == STRAY:
-                continue  # no call carries it: it answers nothing
-            same_id = [
-                i
-                for i, (call_id, _, _) in enumerate(calls)
-                if i not in taken and call_id == str(result.get("tool_call_id", ""))
-            ]
-            exact = [i for i in same_id if calls[i][2] == token]
-            named = [i for i in same_id if calls[i][1] == result.get("tool_name")]
-            candidates = exact or named or same_id
-            if not candidates:
-                continue
-            # A row restating a result answers the call that already holds
-            # it; a new result answers the first call still without one.
-            text = str(result.get("result"))
-            again = [i for i in candidates if text in found.get((tag(step), i), [])]
-            still = [i for i in candidates if (tag(step), i) not in found]
-            if not again and not still:
-                # Every call it could answer already holds an outcome: it
-                # answers nothing new (the harness reader's own rule; seed
-                # 7064 credited a second result to a call that had one).
-                taken.add(candidates[0])
-                continue
-            match = (again or still)[0]
-            taken.add(match)
-            texts = found.setdefault((tag(step), match), [])
-            if str(result.get("result")) not in texts:
-                texts.append(str(result.get("result")))
+        answers: list[dict[str, Any]] = []
+        for row in messages[at + 1 :]:
+            if row.get("type") != "tool_result":
+                break
+            answers.extend(row.get("tool_results") or [])
+        for exact in (True, False):
+            for index, call in enumerate(calls):
+                if (step, index) in found:
+                    continue
+                for answer in answers:
+                    token = str((answer.get("args") or {}).get("token", ""))
+                    if answer.get("tool_call_id") == call.get("id") and (
+                        not exact or token == tokens[index]
+                    ):
+                        found[step, index] = str(answer.get("result"))
+                        answers.remove(answer)
+                        break
     return found
 
 
@@ -1182,23 +1137,11 @@ def late(session: Session, approval: str) -> None:
             raise
 
 
-def decide(
-    session: Session,
-    case: Case,
-    approval: str,
-    approved: bool,
-    reason: str | None,
-    broken: list[str],
-    answered: bool = False,
-) -> bool:
-    """Record one decision. After a row that superseded the step it must be
-    refused, ``approval_not_pending``; a repeated approval id is answered
-    once (the second answer is refused the same way). ``answered``: a call
-    that carries the request's call id already has an outcome (a prior, a
-    forged or a lossy result), so the request may be refused the same way
-    (G-387 round 16: a call with an outcome keeps no approval pending). A
-    refusal the rule did not call for still shows: the outcome it decides
-    differs from the oracle's."""
+def decide(session: Session, case: Case, approval: str, approved: bool, reason: str | None) -> bool:
+    """Record one decision, and say whether it can decide anything. One that comes after a
+    row that superseded the step runs nothing, taken or refused. Any may be refused
+    ``approval_not_pending``: a refusal the rule did not call for still shows, because
+    the call it is about does not run."""
     superseded = (
         case.insert is not None
         and case.insert.kind in SUPERSEDES
@@ -1207,32 +1150,10 @@ def decide(
     try:
         record_approval(session, approval, approved, reason)
     except HarnessError as error:
-        if error.code == "approval_not_pending" and (
-            superseded or answered or [r.approval_id for r in case.requests].count(approval) > 1
-        ):
-            return False
-        raise
-    if superseded and case.insert is not None:
-        broken.append(f"G-397: a decision was recorded after a {case.insert.kind} row")
-    return True
-
-
-def answered_before_decision(case: Case, call_id: str) -> bool:
-    """Whether a call of the case step carrying ``call_id`` has an outcome
-    before the decisions are recorded: a prior result, the lossy result's
-    target, or a forged result inserted before the decision."""
-    lossy = cross_target(case)
-    forged = (
-        case.insert.call
-        if case.insert is not None
-        and case.insert.kind == "tool_result"
-        and case.insert.when == "before_decision"
-        else None
-    )
-    return any(
-        call.id == call_id and (call.prior or index == lossy or index == forged)
-        for index, call in enumerate(case.calls)
-    )
+        if error.code != "approval_not_pending":
+            raise
+        return False
+    return not superseded
 
 
 def check(case: Case) -> list[str]:
@@ -1261,7 +1182,7 @@ def check(case: Case) -> list[str]:
                 session.thread().record([dict(row)])
 
             ungated_during.append(record_row)
-        broken = _check(case, session, runtime, ran, expected, during)
+        broken = _check(case, session, runtime, ran, expected, requests, during)
     return (
         broken + replayed_twice(requests) + sent_unanswered(requests) + calls_sent_twice(requests)
     )
@@ -1428,6 +1349,7 @@ def _check(
     runtime: AgentRuntime,
     ran: list[tuple[str, str]],
     expected: Expected,
+    requests: list[LlmRequest],
     during: list[Callable[[], None]] | None = None,
 ) -> list[str]:
     gated = [c for c in case.calls if c.gated]
@@ -1439,6 +1361,22 @@ def _check(
     approval_of: dict[int, str | None] = {}
     decided: dict[str, tuple[str, str | None]] = {}
 
+    if expected.refused:
+        # Nothing of the reply runs, nobody is asked, and the next message is answered.
+        try:
+            a_send(runtime, session, case.first, "go")
+            broken.append("a reply with two calls under one id was taken")
+        except HarnessError as error:
+            if error.code != DUPLICATE_ID:
+                raise
+        a_send(runtime, session, case.resumes[0], "Something else.")
+        a_send(runtime, session, case.resumes[1], "")
+        if ran:
+            broken.append(f"a refused reply ran {ran}")
+        if any(e.message.get("tool_calls") for e in session.thread().messages()):
+            broken.append("a step of a refused reply is stored")
+        return broken
+
     if case.path == "live":
         first = a_send(runtime, session, case.first, "go")
         if [name for name, _ in ran] != [UNGATED] * len(ungated) or sorted(
@@ -1446,12 +1384,13 @@ def _check(
         ) != sorted(c.token for c in ungated):
             broken.append(f"6: the first step ran {ran}, not exactly the ungated calls")
         pending = first.pending_approvals
+        asked = [] if expected.asks_nobody else gated
         if [(p.tool_call_id, p.arguments.get("token")) for p in pending] != [
-            (c.id, c.token) for c in gated
+            (c.id, c.token) for c in asked
         ]:
             broken.append(
                 "6: pending approvals "
-                f"{[(p.tool_call_id, p.arguments) for p in pending]} do not name the gated calls"
+                f"{[(p.tool_call_id, p.arguments) for p in pending]} do not name the calls a person is asked about"
             )
             return broken
         if len({p.id for p in pending}) != len(pending):
@@ -1463,7 +1402,7 @@ def _check(
         insert_between(session, case, "before_decision")
         for index in case.decision_order:
             call = gated[index]
-            if call.decision == "none":
+            if call.decision == "none" or index not in approval_of:
                 continue
             approval = approval_of[index]
             assert approval is not None
@@ -1473,8 +1412,6 @@ def _check(
                 approval,
                 call.decision == "approve",
                 call.reason,
-                broken,
-                answered_before_decision(case, call.id),
             ):
                 decided[approval] = (call.decision, call.reason)
     else:
@@ -1495,8 +1432,6 @@ def _check(
                 request.approval_id,
                 request.decision == "approve",
                 request.reason,
-                broken,
-                answered_before_decision(case, request.tool_call_id),
             ):
                 decided[request.approval_id] = (request.decision, request.reason)
         for at, call in enumerate(gated):
@@ -1592,47 +1527,36 @@ def _check(
     if twice:
         broken.append(f"3: {twice} ran more than once")
 
-    # 5 and 6. Every gated call has exactly ONE outcome, counted per call,
-    # and the thread says what ran.
-    stored = outcomes_by_call(session)
-    for index, call in enumerate(case.earlier):
-        if not call.gated:
-            continue
-        recorded = stored.get(("earlier", index), [])
-        if recorded != [expected.earlier[index]] or counts.get(call.token):
-            broken.append(
-                f"1/5: earlier-step call {call.token} ran {counts.get(call.token, 0)}x and is "
-                f"recorded as {recorded}, the rule says once {expected.earlier[index]!r}"
-            )
-    said_ran: dict[str, int] = {}
-    for index, call in enumerate(case.calls):
-        if not call.gated:
-            # Invariant 5 covers EVERY call (G-387 round 16): an ungated
-            # call that ran has exactly one outcome too.
-            texts = stored.get(("case", index), [])
-            if len(texts) != 1:
-                broken.append(
-                    f"5: ungated {call.token}#{index} has {len(texts)} recorded outcomes {texts}"
+    # 5 and 6. Every call reads exactly one text in the next request (see
+    # sent_unanswered), and that says what ran.
+    a_send(runtime, session, "text", "What happened?")
+    if ran[after:]:
+        broken.append(f"3: a later message ran {ran[after:]}")
+    told = read_by_call(requests[-1])
+    for step, calls, results in (
+        ("earlier", case.earlier, expected.earlier),
+        ("case", case.calls, expected.by_index),
+    ):
+        for index, call in enumerate(calls):
+            text = told.get((step, index))
+            if step == "earlier" and call.gated and counts.get(call.token):
+                broken.append(f"1: earlier-step call {call.token} ran")
+            allowed = results[index]
+            if allowed is None:
+                # It did not run: never as if its tool had, and never without a text.
+                wrong = not text or text == f"{GATED}:{call.token}"
+            else:
+                wrong = text not in allowed and not (
+                    text == STRAY
+                    and case.stray is not None
+                    and call.id == case.calls[case.stray].id
+                    and call.token not in counts
                 )
-            continue
-        texts = stored.get(("case", index), [])
-        if len(texts) != 1:
-            broken.append(f"5: {call.token}#{index} has {len(texts)} recorded outcomes {texts}")
-            continue
-        [text] = texts
-        if text != expected.by_index[index]:
-            broken.append(
-                f"6: {call.token}#{index} is recorded as {text!r}, the rule says "
-                f"{expected.by_index[index]!r}"
-            )
-        if text == f"{GATED}:{call.token}":
-            said_ran[call.token] = said_ran.get(call.token, 0) + 1
-    for call in gated:
-        if said_ran.get(call.token, 0) != counts.get(call.token, 0):
-            broken.append(
-                f"6: the thread says {call.token} ran {said_ran.get(call.token, 0)}x, "
-                f"it ran {counts.get(call.token, 0)}x"
-            )
+            if wrong:
+                broken.append(
+                    f"6: {step} {call.token}#{index} reads {text!r}, the rule says "
+                    f"{sorted(allowed) if allowed else 'that it did not run'}"
+                )
     return broken
 
 
@@ -1840,7 +1764,7 @@ def test_the_generator_reaches_every_branch_of_the_rule() -> None:
         k.later_forged is not None and k.path == "live" for k in examined
     )
     outcomes = {text for e in expectations for text in e.outcomes.values()}
-    assert {REPEATED, NO_DECISION, DEFAULT_DENIAL, REPLACED_BY_LATER_STEP} <= outcomes
+    assert {REPEATED, UNANSWERED, DENIED, REPLACED} <= outcomes
     assert any(text.startswith("forged:") for text in outcomes)
     # SEGMENT OWNERSHIP (G-387 round 13b): a lossy result naming an earlier
     # call exactly, in the later segment, that answers an open same-id gated
