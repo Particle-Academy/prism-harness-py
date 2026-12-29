@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
-from test_repeated_call_ids import Recording, park, rows, say
+from test_repeated_call_ids_in_a_step import Recording, park, rows, say
 from test_structured import a_session, scripted
 
 from prism_harness import (
@@ -34,8 +34,8 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
+from prism_harness.resume_rows import SUPERSEDED, SUPERSEDED_RESULT, pending_approval_ids
 from prism_harness.stores.file import FileSessionStore
-from prism_harness.thread_rows import SUPERSEDED, SUPERSEDED_RESULT, pending_approval_ids
 
 
 @pytest.fixture(autouse=True)

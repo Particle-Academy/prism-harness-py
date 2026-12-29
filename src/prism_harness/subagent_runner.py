@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import secrets
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from typing import Any
 
+from prism_harness.blank_text import is_empty
 from prism_harness.errors import HarnessError
+from prism_harness.events import RunFailed
 from prism_harness.failures import harness_code, named
 from prism_harness.harness import PrismHarness
 from prism_harness.modes import AgentMode
@@ -79,6 +82,8 @@ class SubagentTool:
                 "Named subagent input may contain only task. Identity changes require an explicit host-owned delegation binding."
             )
         task = args.get("task")
+        if not isinstance(task, str) or is_empty(task):
+            return f"The [{self._subagent.name}] subagent did not start: its task has to be text."
 
         # The host context's narrowing runs inside the framing: a context
         # whose ledger or budget raises comes back as a framed failure naming
@@ -155,19 +160,53 @@ class SubagentRunner:
         harness code. Never an exception's message, a host's cancel reason or
         a code the harness does not raise: the result is read by a model."""
         run_id = f"run_{secrets.token_hex(6)}"
+        child: Session | None = None
+        calls = context.ledger.calls
+        run_before: Any = _NOT_READ
         try:
-            return self._run(subagent, parent, context, parent_run_id, task, hosts, run_id)
+            child = self._child(subagent, parent)
+            run_before = child.run()
+            return self._run(subagent, parent, child, context, parent_run_id, task, hosts, run_id)
         except Exception as error:  # noqa: BLE001 - framed, not propagated
             # Tearing down the parent run would discard work it has already
             # done, and "that subagent failed" is something the parent can act
-            # on.
+            # on. The error itself is on the child's run and its RunFailed event,
+            # and on an event of that kind when the run did not begin.
             outcome, reason = _framed(error)
+            if outcome == "failed" and child is not None and _did_not_begin(child, run_before):
+                self._runtime._emit(
+                    RunFailed(
+                        run_id=run_id,
+                        session_key=child.key(),
+                        failure=reason,
+                        steps=context.ledger.steps,
+                        at=datetime.now(timezone.utc).isoformat(),
+                    )
+                )
+            if outcome == "failed" and context.ledger.calls > calls:
+                # Never "did not run": what it called may have had its effect.
+                return SubagentResult(
+                    subagent=subagent.name,
+                    run_id=run_id,
+                    parent_run_id=parent_run_id,
+                    outcome="failed",
+                    text=f"The [{subagent.name}] subagent failed. Calls it made may have run.",
+                )
             return _refused(subagent.name, run_id, parent_run_id, outcome, reason)
+
+    def _child(self, subagent: Subagent, parent: Session) -> Session:
+        # The agent was checked against the parent mode's `agents` when that mode
+        # resolved: a child only ever runs as an agent its parent declared.
+        agent = subagent.agent if subagent.agent is not None else parent.agent
+        return self._harness._pending(parent.participant, agent, parent.actor).session(
+            subagent.scope_under(parent.scope)
+        )
 
     def _run(
         self,
         subagent: Subagent,
         parent: Session,
+        child: Session,
         context: RunContext,
         parent_run_id: str,
         task: object,
@@ -203,12 +242,6 @@ class SubagentRunner:
             current_turn_run_id(parent.key()),
             parent.key(),
             {"task": task, "mode": subagent.mode, "hosts": hosts},
-        )
-
-        # The agent was checked against the parent mode's `agents` when that mode
-        # resolved: a child only ever runs as an agent its parent declared.
-        child = self._harness._pending(parent.participant, child_agent, parent.actor).session(
-            subagent.scope_under(parent.scope)
         )
 
         response = self._runtime.send(
@@ -271,13 +304,19 @@ def within_turn(host: RunContext, turn: RunContext | None) -> RunContext:
     # host handed the turn's context in).
     steps_left = host.budget.max_steps - spent.steps
     cost_left = spent.remaining_cost(host.budget)
-    seconds_left = spent.remaining_seconds(host.budget)
+    limit = host.budget.max_seconds
+    # A limit that is a part of a second is not cut to a whole number.
+    seconds_left = (
+        spent.remaining_seconds(host.budget)
+        if limit is None or limit == int(limit)
+        else max(0.0, limit - spent.elapsed_seconds())
+    )
     budget = RunBudget(
         max_steps=min(own.max_steps, ledger.steps + max(0, steps_left)),
         max_cost_usd=_lower(
             own.max_cost_usd, None if cost_left is None else ledger.cost_usd + cost_left
         ),
-        max_seconds=_lower_int(
+        max_seconds=_lower(
             own.max_seconds,
             None if seconds_left is None else int(ledger.elapsed_seconds()) + seconds_left,
         ),
@@ -318,6 +357,17 @@ def _framed(error: BaseException) -> tuple[str, str]:
         # the child's failure, and only that agent stops.
         return "exhausted", CEILINGS[code]
     return "failed", named(error, code)
+
+
+_NOT_READ = object()
+
+
+def _did_not_begin(child: Session, run_before: Any) -> bool:
+    """Whether the child has no run of this call. So it is, too, when that cannot be read."""
+    try:
+        return run_before is _NOT_READ or child.run() == run_before
+    except Exception:  # noqa: BLE001 - the error that ended the child is the one told
+        return True
 
 
 def _refused(

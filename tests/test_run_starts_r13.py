@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
-from test_repeated_call_ids import (
+from test_repeated_call_ids_in_a_step import (
     REPEATED,
     Recording,
     child_parked_on,
@@ -54,11 +54,7 @@ from prism_harness import (
 )
 from prism_harness.plans.service import Plans
 from prism_harness.plans.thread_facts import approval_decisions, pending_approval_calls
-from prism_harness.thread_rows import (
-    ENDED_BY_START,
-    ended_approval_ids,
-    pending_approval_ids,
-)
+from prism_harness.resume_rows import ENDED_BY_START, ended_approval_ids, pending_approval_ids
 
 
 @pytest.fixture(autouse=True)

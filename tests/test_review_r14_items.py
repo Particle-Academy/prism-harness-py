@@ -16,18 +16,18 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from test_repeated_call_ids import Recording, park, rows
+from test_repeated_call_ids_in_a_step import Recording, park, rows
 
 from prism_harness import record_approval
-from prism_harness.stores.memory import MemorySessionStore
-from prism_harness.thread import Thread
-from prism_harness.thread_rows import (
+from prism_harness.resume_rows import (
     ENDED_BY_START,
     SUPERSEDED,
     SUPERSEDED_RESULT,
     pending_approval_ids,
     superseded_approval_ids,
 )
+from prism_harness.stores.memory import MemorySessionStore
+from prism_harness.thread import Thread
 
 
 @pytest.fixture(autouse=True)

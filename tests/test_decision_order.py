@@ -32,7 +32,8 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
-from prism_harness.thread_rows import pending_approval_ids, tool_result_row
+from prism_harness.resume_rows import pending_approval_ids
+from prism_harness.thread_rows import tool_result_row
 
 MODES = ModeRegistry(
     {

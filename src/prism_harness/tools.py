@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
@@ -356,11 +357,21 @@ class AuthorizedTool:
         tier = getattr(self._tool, "tier", None)
         return tier if isinstance(tier, str) else None
 
-    def handle(self, args: dict[str, Any]) -> Any:
-        if not self._authorizer.allows_call(self._session, self._tool, args):
-            raise HarnessError.call_not_authorized(self._tool.name)
+    def allowed_now(self, session: Session) -> list[HarnessTool]:
+        """This tool when the offer policy still allows it, or nothing."""
+        return self._authorizer.allowed(session, {self.name: self._tool})
 
-        return self._tool.handle(args)
+    def asked(self, args: dict[str, Any]) -> tuple[HarnessTool, bool]:
+        """The tool itself, and whether the call policy allows this call of it."""
+        return self._tool, bool(self._authorizer.allows_call(self._session, self._tool, args))
+
+    def handle(self, args: dict[str, Any]) -> Any:
+        # The policy gets a copy: what it changes there does not reach the tool.
+        tool, allowed = self.asked(deepcopy(args))
+        if not allowed:
+            raise HarnessError.call_not_authorized(tool.name)
+
+        return tool.handle(args)
 
 
 class ToolAuthorizer:

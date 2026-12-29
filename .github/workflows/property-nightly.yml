@@ -62,4 +62,4 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: |
           echo "PRISM_PROPERTY_BASE_SEED=$PRISM_PROPERTY_BASE_SEED PRISM_PROPERTY_EXAMPLES=$PRISM_PROPERTY_EXAMPLES"
-          python -m pytest tests/test_approval_pairing_properties.py -v
+          python -m pytest tests/test_approval_pairing_properties.py tests/test_approval_pairing_shapes.py -v

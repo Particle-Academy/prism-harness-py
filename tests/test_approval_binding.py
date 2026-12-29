@@ -20,11 +20,11 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from test_repeated_call_ids import Recording, park, rows
+from test_repeated_call_ids_in_a_step import Recording, park, rows
 from test_step_allowance import rewrite_paused_row
 
 from prism_harness import HarnessError, record_approval
-from prism_harness.thread_rows import (
+from prism_harness.resume_rows import (
     CALL_BINDING,
     NOT_THE_APPROVED_CALL,
     binding_digest,

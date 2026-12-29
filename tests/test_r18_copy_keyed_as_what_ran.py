@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from prism_harness.thread_rows import placed_rows
+from prism_harness.resume_rows import placed_rows
 
 
 def _call(call_id: str, arguments: Any) -> dict[str, Any]:

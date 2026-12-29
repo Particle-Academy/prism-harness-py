@@ -45,11 +45,8 @@ from prism_harness import (
     tool_result_row,
 )
 from prism_harness.events import HarnessEvents, ToolApprovalAsked
-from prism_harness.thread_rows import (
-    ARGUMENTS_AS_SENT,
-    pending_approval_ids,
-    standing_decisions,
-)
+from prism_harness.resume_rows import pending_approval_ids, standing_decisions
+from prism_harness.thread_rows import ARGUMENTS_AS_SENT
 
 CORPUS = json.loads(
     (Path(__file__).parent / "fixtures" / "harness-approval-pairing.json").read_text(

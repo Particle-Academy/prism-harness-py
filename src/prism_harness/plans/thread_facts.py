@@ -10,10 +10,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from prism_harness.thread_rows import (
+from prism_harness.resume_rows import (
     ended_approval_ids,
     pending_approval_ids,
-    repeats_call_ids,
+    repeats_paused_ids,
     requested_step,
     standing_decisions,
     step_requests,
@@ -120,7 +120,7 @@ def approved_calls_awaiting_result(rows: Rows, name: str, digest: str) -> int:
                         response["approval_id"], True
                     ) and (response.get("approved") is True)
     for row in [] if at is None else [rows[at]]:
-        if repeats_call_ids(row):
+        if repeats_paused_ids(row):
             # No call of a step with a repeated id is approved (G-392).
             return 0
         approved = {approval_id for approval_id, yes in decided.items() if yes}

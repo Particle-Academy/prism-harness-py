@@ -65,8 +65,8 @@ from prism_harness import (
 )
 from prism_harness.plans.service import Plans
 from prism_harness.plans.thread_facts import approval_decisions
+from prism_harness.resume_rows import DELEGATION_ENDED, ended_approval_ids, pending_approval_ids
 from prism_harness.run_trees import RunTrees
-from prism_harness.thread_rows import DELEGATION_ENDED, ended_approval_ids, pending_approval_ids
 
 
 @pytest.fixture(autouse=True)

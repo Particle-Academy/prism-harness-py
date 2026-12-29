@@ -17,7 +17,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from test_repeated_call_ids import (
+from test_repeated_call_ids_in_a_step import (
     Recording,
     child_parked_on,
     park,
@@ -31,13 +31,13 @@ from prism_harness.plans.thread_facts import (
     approved_calls_awaiting_result,
     pending_approval_calls,
 )
-from prism_harness.thread_rows import (
-    approval_tool_scope,
+from prism_harness.resume_rows import (
     decided_unresolved_ids,
     paused_approval_row,
     pending_approval_ids,
     requested_step,
 )
+from prism_harness.resume_rows import paused_tool_scope as approval_tool_scope
 from prism_harness.tool_policy import args_digest
 
 

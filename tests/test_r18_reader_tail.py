@@ -19,7 +19,7 @@ from test_review_r16_items import misplaced
 from test_runtime import a_session, guarded_runtime
 
 from prism_harness import LlmRequest, LlmResponse
-from prism_harness.thread_rows import INTERRUPTED_RESULT, SUPERSEDED_RESULT, placed_rows
+from prism_harness.resume_rows import INTERRUPTED_RESULT, SUPERSEDED_RESULT, placed_rows
 
 TAIL: list[dict[str, Any]] = [
     {"type": "user", "content": "Weather?", "harness": True},

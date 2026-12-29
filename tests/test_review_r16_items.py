@@ -28,13 +28,12 @@ from typing import Any
 
 import pytest
 from test_concurrent_supersede import Hooked, approved_and_parked, outcomes
-from test_repeated_call_ids import park, say
+from test_repeated_call_ids_in_a_step import park, say
 
 import prism_harness.runtime as runtime_module
 from prism_harness import HarnessError, HarnessEvents, record_approval
 from prism_harness.events import ToolApprovalAsked
-from prism_harness.stores.file import FileSessionStore
-from prism_harness.thread_rows import (
+from prism_harness.resume_rows import (
     INTERRUPTED_RESULT,
     START_DENIED,
     STARTED,
@@ -44,6 +43,7 @@ from prism_harness.thread_rows import (
     placed_view,
     superseded_approval_ids,
 )
+from prism_harness.stores.file import FileSessionStore
 
 
 @pytest.fixture(autouse=True)

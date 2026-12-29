@@ -30,9 +30,15 @@ creates the project on the first successful upload.
 
 ## Cutting a release
 
-1. Bump `version` in `pyproject.toml` and commit it to `main`.
+1. Bump `version` in `pyproject.toml` and commit it to `main`, or to the release
+   branch of that version (`release/0.2.x` for v0.2.0). A tag on any other commit is
+   refused.
 2. Wait for **Tests** to go green on that commit. The release refuses to
-   publish a commit without a successful `tests.yml` run for that exact SHA.
+   publish a commit unless `tests.yml` ran for a push of that exact SHA and its
+   newest run is green.
+
+   GitHub's code scan is not asked, because it does not run for a push to a
+   release branch. Read its result by hand before you tag.
 3. Tag it and push:
 
    ```
@@ -97,8 +103,8 @@ mistake it prevents:
 
 - **Tag ≠ declared version** → a release exists that no commit claims.
 - **No green Tests for the SHA** → publishing on the assumption of green.
-- **`twine check` fails** → a malformed README is rejected by PyPI *after* the
-  tag exists, forcing a version bump to fix a typo.
+- **The metadata or the README is malformed** → the publish step checks both
+  before it uploads anything.
 - **Lightweight tag** → a release with no notes. Refused before the build,
   because once the upload has happened the version cannot be taken back.
 - **PyPI never serves the version** → the last job fails even though the

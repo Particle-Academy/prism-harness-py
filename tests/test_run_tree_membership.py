@@ -45,9 +45,9 @@ from prism_harness import (
     ToolRegistry,
 )
 from prism_harness.plans import budget
+from prism_harness.resume_rows import pending_approval_ids
 from prism_harness.run_trees import RunTrees, membership
 from prism_harness.runtime import current_turn_run
-from prism_harness.thread_rows import pending_approval_ids
 
 
 @pytest.fixture(autouse=True)

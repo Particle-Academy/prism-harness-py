@@ -41,7 +41,7 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
-from prism_harness.thread_rows import COPIED_ROW, pending_approval_ids
+from prism_harness.resume_rows import COPIED_ROW, pending_approval_ids
 
 SUMMARY = [{"type": "summary_text", "text": "thinking"}]
 OUTPUT_ITEMS: list[dict[str, Any]] = [
@@ -407,7 +407,7 @@ def test_a_call_key_never_gives_two_different_raw_arguments_one_key(
     behind a marker, never as {}, so a host call whose arguments differ is
     never read as a copy. Read through the readers' own pass: the earlier
     host call is still open, so an exact copy is dropped."""
-    from prism_harness.thread_rows import without_copied_calls
+    from prism_harness.resume_rows import without_copied_calls
 
     def step(arguments: object, approval: str) -> dict[str, Any]:
         return {

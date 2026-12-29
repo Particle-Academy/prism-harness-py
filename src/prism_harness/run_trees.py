@@ -32,10 +32,10 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from prism_harness.plans import budget
+from prism_harness.resume_rows import paused_approval_row
 from prism_harness.run_starts import StartRefused
 from prism_harness.stores.base import SessionStore
 from prism_harness.subagents import RunBudget, RunContext
-from prism_harness.thread_rows import paused_approval_row
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from prism_harness.session import Session

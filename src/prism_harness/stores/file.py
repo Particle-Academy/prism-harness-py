@@ -8,13 +8,18 @@ import os
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from prism_harness.errors import HarnessError
 from prism_harness.stores._file_lock_identity import file_lock_identity_status
 from prism_harness.stores._file_owner_lock import pending_file_owner_releases, with_file_owner_lock
-from prism_harness.stores._file_state_io import read_state_text, replace_state_file
+from prism_harness.stores._file_state_io import (
+    flush_renamed_file,
+    read_state_text,
+    replace_state_file,
+)
 from prism_harness.stores.base import Durability, T
 
 __all__ = ["FileSessionStore"]
@@ -71,14 +76,10 @@ class FileSessionStore:
         try:
             document = json.loads(raw)
         except json.JSONDecodeError as error:
-            raise HarnessError.unmappable_content(
-                f"the stored payload for [{key}] is not valid JSON"
-            ) from error
+            raise HarnessError.unmappable_content("the stored payload is not valid JSON") from error
 
         if not isinstance(document, dict):
-            raise HarnessError.unmappable_content(
-                f"the stored payload for [{key}] is not an object"
-            )
+            raise HarnessError.unmappable_content("the stored payload is not an object")
 
         expires_at = document.get("expires_at")
         if isinstance(expires_at, (int, float)) and expires_at <= time.time():
@@ -86,7 +87,12 @@ class FileSessionStore:
             return None
 
         payload = document.get("payload")
-        return payload if isinstance(payload, dict) else None
+        if isinstance(payload, dict):
+            return payload
+        if key.endswith(":mode"):
+            # Read as missing, a damaged mode would let the default mode decide.
+            raise HarnessError.unmappable_content("the stored payload is not an object")
+        return None
 
     def put(self, key: str, payload: dict[str, Any], ttl_seconds: float | None = None) -> None:
         target = self._path_for(key)
@@ -100,9 +106,11 @@ class FileSessionStore:
         )
 
         self.directory.mkdir(parents=True, exist_ok=True)
-        temporary.write_text(document, encoding="utf-8")
-
         try:
+            with temporary.open("w", encoding="utf-8") as stream:
+                stream.write(document)
+                stream.flush()
+                os.fsync(stream.fileno())
             with self._commit:
                 # Atomic on both POSIX and Windows. A reader sees the whole
                 # old payload or the whole new one, never half of either.
@@ -110,6 +118,15 @@ class FileSessionStore:
         except OSError:
             temporary.unlink(missing_ok=True)
             raise
+        # The caller may act once this returns, so what it stored is on disk by then, as far
+        # as the system can do it. The file is in place: nothing from here on is an error.
+        flush_renamed_file(target)
+        with suppress(OSError):
+            folder = os.open(self.directory, os.O_RDONLY)  # Windows opens no folder here
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
 
     def put_if_lease(
         self,

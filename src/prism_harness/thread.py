@@ -5,31 +5,50 @@ from __future__ import annotations
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
 from prism_harness.errors import HarnessError
 from prism_harness.plain import host_row, stored_form, stored_ids_exact
-from prism_harness.stores.base import SessionStore
-from prism_harness.thread_rows import (
-    ANSWERS_STEP,
+from prism_harness.resume_rows import (
     CALL_BINDING,
     COPIED_ROW,
     HARNESS,
-    REPLACED_STEP,
     UNSUPPLIED_AT_PARK,
     as_ran,
     bound_step,
-    is_only_a_copy,
     is_tool_step,
-    paired_requests,
+    requests_with_calls,
     step_calls,
-    superseding_denials,
     without_copied_calls,
+)
+from prism_harness.stores.base import SessionStore
+from prism_harness.thread_rows import (
+    ANSWERS_STEP,
+    REPLACED_STEP,
+    SUPERSEDING,
+    UNREADABLE_ENTRY,
+    last_step_superseded,
+    open_calls,
+    rows_under_own_ids,
+    step_position,
 )
 
 __all__ = ["Thread", "ThreadMessage"]
+
+
+class _HarnessRecording:
+    def __repr__(self) -> str:
+        return "<the harness's own recording path>"
+
+
+#: The harness's own recording path, internal to this package.
+#: Rows recorded with it, and only those, are stored as the harness's: their
+#: marks (the step a result row answers) are honoured, and a row they hold
+#: never counts as recorded from outside a run. A row a host records through
+#: :meth:`Thread.record` is always read as written from outside.
+_HARNESS_RECORDING = _HarnessRecording()
 
 #: A FENCE runs a thread write ATOMICALLY with the check that the lease the
 #: run took on the thread's session is still the session's (G-387 round 18,
@@ -100,8 +119,8 @@ def _put_fenced(
 
 #: The threads this context's turns write BESIDE another run that is still
 #: live (its run lease unexpired; G-387 round 18, A10): a new message there
-#: may record its own rows, but a write of the runtime's that would deny a
-#: call of the paused step (the live run's) is refused ``run_live`` and
+#: may record its own rows, but a write that would move the conversation past
+#: a step with an open call (the live run's) is refused ``run_live`` and
 #: stores nothing.
 _CONCURRENT: ContextVar[dict[str, bool]] = ContextVar("_CONCURRENT", default={})  # noqa: B039
 
@@ -111,6 +130,13 @@ _CONCURRENT: ContextVar[dict[str, bool]] = ContextVar("_CONCURRENT", default={})
 #: honoured (:data:`~prism_harness.thread_rows.ANSWERS_STEP`), and nothing a
 #: caller records can set it.
 WRITTEN_BY_HARNESS = "harness"
+
+#: How a row is stored: the harness's own, a decision
+#: :func:`~prism_harness.record_approval` took, or one an application recorded.
+_Kind = dict[str, Any]
+_BY_HARNESS: _Kind = {WRITTEN_BY_HARNESS: True}
+_AS_DECISION: _Kind = {"recorded_as": "decision"}
+_BY_APPLICATION: _Kind = {"recorded_as": "application"}
 
 #: What a guarded write's guard is handed (the thread's rows, as read, and
 #: each row's stored position) and returns: the rows to write, or None to
@@ -143,8 +169,15 @@ def _record_in_run(
     session's; when another worker has taken the session since (the lease
     lapsed while a call ran), NOTHING is written and
     :meth:`~prism_harness.errors.HarnessError.session_lock_lost` is raised."""
-    fence = _LEASES.get().get(thread._key)
-    return thread._append(messages, run_id, run_id, guard, fence)
+    if guard is None:
+        return thread._append(messages, run_id, _BY_HARNESS)
+    allows = guard
+
+    def rows(entries: list[ThreadMessage]) -> list[dict[str, Any]]:
+        allowed = allows(*_as_read(entries))
+        return [] if allowed is None else list(allowed)
+
+    return thread._append(rows, run_id, _BY_HARNESS)
 
 
 @dataclass(frozen=True)
@@ -156,14 +189,22 @@ class ThreadMessage:
     #: can rebuild.
     message: dict[str, Any]
     #: The run that produced it, when there was one. Says who wrote the row,
-    #: never whether its marks count (G-387 round 16): see
-    #: :attr:`written_by_harness`.
+    #: never whether its marks count: see :attr:`harness`.
     run_id: str | None
     recorded_at: str
-    #: Whether the harness itself wrote the row, through its private in-run
-    #: write (or as the denial a superseding write made it write): the only
-    #: rows whose harness marks count. Never set by a caller.
-    written_by_harness: bool = False
+    #: True when the harness itself recorded it, inside its run: the only rows
+    #: whose harness marks count. Never for a row recorded through the public
+    #: :meth:`Thread.record` alone.
+    harness: bool = False
+    #: ``"decision"`` for a decision :func:`~prism_harness.record_approval`
+    #: took, ``"application"`` for a row recorded through :meth:`Thread.record`,
+    #: None for the harness's own rows and for rows of earlier versions.
+    recorded_as: str | None = None
+
+    @property
+    def written_by_harness(self) -> bool:
+        """The same as :attr:`harness`."""
+        return self.harness
 
 
 def _parks(row: Mapping[str, Any]) -> bool:
@@ -181,17 +222,17 @@ def _with_offer(
     """``row`` as stored, judged on ``read``, the row as every reader will
     take it (its copied calls dropped): a step that parks carries the calls
     of the step AS READ whose tool the offer does not hold, each by its id
-    and the approval asked for it (none when there is no offer to ask: such
-    a step can only be denied on resume); any other row carries no such
-    key. The offer
+    and the approval asked for it. A step recorded where there is no offer to
+    ask carries no such key: what was supplied then is not known, and its
+    calls are read as those of a step an earlier version stored. Any other row
+    carries no such key either. The offer
     is asked here, under the write's lock."""
     if not _parks(read):
         if UNSUPPLIED_AT_PARK in row:
             return {key: value for key, value in row.items() if key != UNSUPPLIED_AT_PARK}
         return row
     if offered is None:
-        # No runtime to ask: recorded with no record of what was supplied,
-        # so the step can only be denied on resume (offer_probe_required).
+        # No runtime to ask: what was supplied is not known.
         return {key: value for key, value in row.items() if key != UNSUPPLIED_AT_PARK}
     held = offered()
     # The tool names the row records it offered (the runtime's own park):
@@ -202,7 +243,7 @@ def _with_offer(
         held = held & frozenset(name for name in names if isinstance(name, str))
     asked: dict[int, str] = {
         index: request["approval_id"]
-        for request, index in paired_requests(read)
+        for request, index in requests_with_calls(read)
         if index is not None and isinstance(request.get("approval_id"), str)
     }
     unsupplied = [
@@ -256,7 +297,18 @@ class Thread:
         if not isinstance(entries, list):
             return []
 
-        return [self._to_message(entry) for entry in entries if isinstance(entry, dict)]
+        return [self._to_message(entry) for entry in entries]
+
+    def _entries(self) -> list[ThreadMessage]:
+        """The rows as this package reads them, each result under its call's own id."""
+        return self._read(self.messages())
+
+    @staticmethod
+    def _read(entries: list[ThreadMessage]) -> list[ThreadMessage]:
+        return [
+            entry if row is entry.message else replace(entry, message=row)
+            for entry, row in zip(entries, rows_under_own_ids(entries), strict=True)
+        ]
 
     def rows(self) -> list[dict[str, Any]]:
         """The stored messages as every reader takes them, one per message.
@@ -266,7 +318,7 @@ class Thread:
         as the row's place in this list, so it is mapped here (G-387 rounds 14
         and 15): a mark naming a position no row has names nothing. A tool
         result row the harness itself wrote reads with ``"harness": true``
-        (:data:`~prism_harness.thread_rows.HARNESS`), and no other row does,
+        (:data:`~prism_harness.resume_rows.HARNESS`), and no other row does,
         whatever its stored message holds: only the harness's marks count.
         A host row that is nothing but a copy of earlier calls is no row, so
         it is not listed (the reference's view drops it; :meth:`messages`
@@ -282,137 +334,153 @@ class Thread:
         return _without_copied_rows(_readable(listed))
 
     def snapshot(self) -> tuple[list[dict[str, Any]], list[ThreadMessage]]:
-        """:meth:`rows` and :meth:`messages` from ONE read of the store (G-387
-        round 16): the rows every reader takes, and the stored entries beside
-        them (positions, run ids), index for index."""
-        stored = self._store.get(self._key)
-        entries = stored.get("messages") if stored is not None else None
-        listed = [
-            entry
-            for entry in (entries if isinstance(entries, list) else [])
-            if isinstance(entry, dict) and isinstance(entry.get("message"), dict)
-        ]
-        return _readable(listed), [self._to_message(entry) for entry in listed]
+        """:meth:`rows` and :meth:`messages` from ONE read of the store: the rows
+        every reader takes, and the stored entries beside them (positions, run
+        ids), index for index."""
+        rows, held, _ = self._snapshot()
+        return rows, held
+
+    def _snapshot(
+        self,
+    ) -> tuple[list[dict[str, Any]], list[ThreadMessage], list[ThreadMessage]]:
+        """:meth:`snapshot`, and beside it :meth:`_entries` of the same read."""
+        entries = self.messages()
+        held = [entry for entry in entries if entry.message.get("type") != UNREADABLE_ENTRY]
+        return _as_read(entries)[0], held, self._read(entries)
 
     def count(self) -> int:
         return len(self.messages())
 
     def record(
-        self, messages: Sequence[dict[str, Any]], run_id: str | None = None
+        self,
+        messages: Sequence[dict[str, Any]],
+        run_id: str | None = None,
+        origin: object = None,
     ) -> list[ThreadMessage]:
         """Append messages, in order, and return them with their positions.
 
         Read-and-write inside ONE lock. See the class docstring.
 
-        A row that SUPERSEDES the paused step (DECISION B, G-387 round 13) is
-        recorded after one denial for each of that step's calls that has no
-        result, IN THE SAME WRITE: any assistant row with tool calls, and an
-        assistant text row or a user row recorded outside the runs that own
-        the step (see :func:`~prism_harness.thread_rows.superseding_denials`).
-        A run id passed here is always outside. Nothing of the step runs after
-        it, and no decision is accepted for it.
+        Whoever can write an assistant message with tool calls and approval
+        requests decides what a later approval runs. Never build such a message
+        from client input or from an imported transcript.
 
-        A call the harness is RUNNING (its started row recorded, its result
-        not yet; G-387 round 15) is answered-in-progress: it gets no denial,
-        and its result pairs to it wherever it lands. So a row recorded here
-        never waits on, and is never refused by, a resume in progress.
+        Every row is copied once to the plain data a store keeps; a value that
+        is not plain data is refused, with nothing written.
+
+        ``origin`` is internal to the harness; a host never passes it.
         """
-        return self._append(messages, run_id, None)
+        kind = _BY_HARNESS if origin is _HARNESS_RECORDING else _BY_APPLICATION
+        return self._append(messages, run_id, kind)
 
-    def _record_fenced(
-        self, messages: Sequence[dict[str, Any]], run_id: str | None
-    ) -> list[ThreadMessage]:
-        """:meth:`record`, fenced by the lease this context holds on the
-        thread's session (the session lock's, or a live turn's run lease),
-        when it holds one: the check that the lease is still ours and the
-        write are one step, and a lapsed holder writes nothing
-        (``session_lock_lost``). A decision is recorded this way."""
-        return self._append(messages, run_id, None, None, _LEASES.get().get(self._key))
+    def _record_decision(
+        self,
+        message: Callable[[list[ThreadMessage]], dict[str, Any] | None],
+        run_id: str | None,
+    ) -> None:
+        """Append the decision ``message`` makes of the stored rows, or nothing.
+
+        Internal to the harness. The rows are read under the lock the decision
+        is written under, so what is refused is judged on what is stored. A
+        lapsed holder of the session's lease writes nothing.
+        """
+
+        def rows(entries: list[ThreadMessage]) -> list[dict[str, Any]]:
+            decision = message(entries)
+            return [] if decision is None else [decision]
+
+        self._append(rows, run_id, _AS_DECISION)
+
+    def _record_start(
+        self,
+        message: Callable[[list[ThreadMessage]], dict[str, Any] | None],
+        run_id: str | None,
+    ) -> bool:
+        """Append the started row ``message`` makes of the stored rows, or
+        nothing, and say whether it was written.
+
+        Internal to the harness. The rows are read under the lock the row is
+        written under, so a call starts only while the stored rows say it may,
+        and only while the run still holds its lease.
+        """
+
+        def rows(entries: list[ThreadMessage]) -> list[dict[str, Any]]:
+            start = message(entries)
+            return [] if start is None else [start]
+
+        return self._append(rows, run_id, _BY_HARNESS) != []
 
     def _append(
         self,
-        messages: Sequence[dict[str, Any]],
+        messages: Sequence[dict[str, Any]] | Callable[[list[ThreadMessage]], list[dict[str, Any]]],
         run_id: str | None,
-        inside: str | None,
-        guard: Guard | None = None,
-        fence: Fence | None = None,
+        kind: _Kind,
     ) -> list[ThreadMessage]:
-        if not messages and guard is None:
-            return []
-        # Every row copied ONCE to the plain data a store keeps, here at the
-        # entry: every check below, and the write, use only that copy (a
-        # value that is not plain data is refused, with nothing written).
-        # A tool call, approval request or tool result whose own reads
-        # disagree with that copy is refused here, before anything else.
-        messages = [host_row(row) for row in messages]
+        """THE write of the thread: these rows, or what a function makes of the
+        stored entries, read and written under the thread's one lock. A write of
+        the harness's own, made while this context holds the session's lease, is
+        one step with the check that the lease is still ours: a lapsed holder
+        writes nothing (``session_lock_lost``)."""
+        if callable(messages):
+            made = messages
+
+            def rows(entries: list[ThreadMessage]) -> list[dict[str, Any]]:
+                return [stored_form(row) for row in made(self._read(entries))]
+        else:
+            if not messages:
+                return []
+            # Every row copied ONCE to the plain data a store keeps, here at the
+            # entry: every check below, and the write, use only that copy (a
+            # value that is not plain data is refused, with nothing written).
+            # A tool call, approval request or tool result whose own reads
+            # disagree with that copy is refused here, before anything else.
+            given = [host_row(row) for row in messages]
+
+            def rows(entries: list[ThreadMessage]) -> list[dict[str, Any]]:
+                return given
+
+        fence = None if kind is _BY_APPLICATION else _LEASES.get().get(self._key)
         # The session's offer, asked under the write's lock for a step that
-        # parks (G-493): what is stored with the step below.
+        # parks: what is stored with the step below.
         offered = self._offer_probe
 
         def append() -> list[ThreadMessage]:
             stored = self._store.get(self._key) or {}
-            existing = [
-                entry for entry in (stored.get("messages") or []) if isinstance(entry, dict)
-            ]
-            listed = [entry for entry in existing if isinstance(entry.get("message"), dict)]
-            positions = [_position(entry) for entry in listed]
-            # Read in index terms (see rows()); written as given.
-            readable = _readable(listed)
-            if guard is None:
-                given = list(messages)
-            else:
-                allowed = guard(readable, positions)
-                if allowed is None:
-                    return []
-                given = [stored_form(row) for row in allowed]
-            # Every stored step's approval requests carry their binding (G-387
-            # round 15), whoever records it: computed here, never taken as
-            # given.
-            # And each call stored as what ran, in the row and its tool-call
-            # items (thr-0056, G-494): normalised here, at write time.
-            # And the offer recorded against each step as every reader will
-            # take it: a copied call is no call of the step (G-493).
-            batch_in: list[dict[str, Any]] = []
-            for row in given:
+            existing = stored.get("messages")
+            existing = existing if isinstance(existing, list) else []
+            entries = [self._to_message(entry) for entry in existing]
+            new = rows(entries)
+            if not new:
+                return []
+            harness = kind is _BY_HARNESS
+            readable, positions = _as_read(entries)
+            batch: list[dict[str, Any]] = []
+            for row in new:
+                # Every stored step's approval requests carry their binding,
+                # computed here and never taken as given, and each call is
+                # stored as what ran, in the row and its tool-call items. The
+                # offer is recorded against the step as every reader will take
+                # it: a copied call is no call of the step.
                 shaped = bound_step(as_ran(row))
                 read = without_copied_calls(
                     [
                         *readable,
-                        *(_flagged(done, inside is not None) for done in batch_in),
-                        _flagged(shaped, inside is not None),
+                        *(_flagged(done, harness) for done in batch),
+                        _flagged(shaped, harness),
                     ]
                 )[-1]
-                batch_in.append(_with_offer(shaped, read, offered))
-            if not batch_in:
-                return []
+                batch.append(_with_offer(shaped, read, offered))
             # Every identifier as it is STORED, right before the write.
-            for row in batch_in:
+            for row in batch:
                 stored_ids_exact(row)
-            as_read = [_flagged(row, inside is not None) for row in _indexed(batch_in, positions)]
-            original = {id(read): given for read, given in zip(as_read, batch_in, strict=True)}
-            # Each row with whether the HARNESS wrote it: the runtime's own
-            # rows, and the denials a superseding write makes the harness
-            # write whoever triggered it (G-387 round 16): the only rows
-            # whose marks count. A caller's own rows never.
-            batch = [
-                (original[id(row)], inside is not None) if id(row) in original else (row, True)
-                for row in superseding_denials(
-                    [(row, _owner_run(entry)) for row, entry in zip(readable, listed, strict=True)],
-                    as_read,
-                    run_id,
-                    inside,
-                    # A caller's row that is only a copy is no row: it
-                    # replaces nothing (the reference's isOnlyACopy).
-                    None if inside is not None else (lambda row: is_only_a_copy(readable, row)),
-                )
-            ]
-            if len(batch) > len(batch_in) and _CONCURRENT.get().get(self._key):
-                # A write beside a live run would deny a call of the paused
-                # step, its step (G-387 round 18, A10): nothing is stored.
-                raise HarnessError.run_live()
+            if _CONCURRENT.get().get(self._key) and any(
+                row.get("type") in SUPERSEDING for row in batch
+            ):
+                _assert_nothing_open(self._read(entries))
             recorded_at = datetime.now(timezone.utc).isoformat()
+            # An entry that is no object has no position, and is kept as it is.
             last = max(
-                [len(existing), *(_position(entry) for entry in existing)],
+                [sum(isinstance(entry, dict) for entry in existing), *positions],
                 default=0,
             )
             appended = [
@@ -421,18 +489,16 @@ class Thread:
                     "message": message,
                     "run_id": run_id,
                     "recorded_at": recorded_at,
-                    # The harness's own write, and only that.
-                    **({WRITTEN_BY_HARNESS: True} if harness else {}),
+                    **kind,
                 }
-                for index, (message, harness) in enumerate(batch)
+                for index, message in enumerate(batch)
             ]
-            document = {**stored, "messages": [*existing, *appended]}
-            _put_fenced(self._store, self._key, document)
+            _put_fenced(self._store, self._key, {**stored, "messages": [*existing, *appended]})
 
             return [self._to_message(entry) for entry in appended]
 
         if fence is not None:
-            # The lease check and the write, as ONE step (G-472 W2b).
+            # The lease check and the write, as ONE step.
             fenced = fence
             written: list[ThreadMessage] = self._store.with_lock(self._key, lambda: fenced(append))
             return written
@@ -453,7 +519,9 @@ class Thread:
         self._store.with_lock(self._key, empty)
 
     @staticmethod
-    def _to_message(entry: dict[str, Any]) -> ThreadMessage:
+    def _to_message(entry: Any) -> ThreadMessage:
+        if not isinstance(entry, dict):
+            return ThreadMessage(0, {"type": UNREADABLE_ENTRY}, None, "")
         message = entry.get("message")
 
         if not isinstance(message, dict):
@@ -464,22 +532,37 @@ class Thread:
         position = entry.get("position")
         run_id = entry.get("run_id")
         recorded_at = entry.get("recorded_at")
+        recorded_as = entry.get("recorded_as")
 
         return ThreadMessage(
             position=position if isinstance(position, int) else 0,
             message=message,
             run_id=run_id if isinstance(run_id, str) else None,
             recorded_at=recorded_at if isinstance(recorded_at, str) else "",
-            written_by_harness=entry.get(WRITTEN_BY_HARNESS) is True,
+            harness=entry.get(WRITTEN_BY_HARNESS) is True,
+            recorded_as=recorded_as if isinstance(recorded_as, str) else None,
         )
 
 
-def _owner_run(entry: Mapping[str, Any]) -> str | None:
-    """The run that may OWN a step through this entry (run-aware supersede):
-    its run id when the harness wrote it, else None (G-387 round 16): a run id
-    a caller passed never makes its row one of a run's own."""
-    run_id = entry.get("run_id")
-    return run_id if isinstance(run_id, str) and entry.get(WRITTEN_BY_HARNESS) is True else None
+def _assert_nothing_open(entries: list[ThreadMessage]) -> None:
+    """A row written beside another run that is still live must not move the
+    conversation past a step whose calls are still open: refused, and the step's
+    question and its answer stay for the run they belong to."""
+    if last_step_superseded(entries):
+        return
+    position = step_position(entries)
+    if position and open_calls(entries, position):
+        raise HarnessError.run_live()
+
+
+def _as_read(entries: Sequence[ThreadMessage]) -> tuple[list[dict[str, Any]], list[int]]:
+    """The entries as :func:`_readable` gives their rows, with each one's position."""
+    held = [entry for entry in entries if entry.message.get("type") != UNREADABLE_ENTRY]
+    listed = [
+        {"position": entry.position, "message": entry.message, WRITTEN_BY_HARNESS: entry.harness}
+        for entry in held
+    ]
+    return _readable(listed), [entry.position for entry in held]
 
 
 #: The harness's own keys on an assistant row: read as ABSENT on a row the
@@ -501,13 +584,13 @@ _STEP_MARKS = (
 def _readable(listed: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Stored entries as every reader takes their rows: positions mapped
     (:func:`_indexed`), and each tool result row flagged
-    :data:`~prism_harness.thread_rows.HARNESS` exactly when the harness wrote
+    :data:`~prism_harness.resume_rows.HARNESS` exactly when the harness wrote
     it -- a flag no stored message can carry for itself -- and each assistant
     row the same way (G-415: only the harness's own step is sent with its
     provider-native content unchecked). On an assistant row
     the harness did not write, its own keys (:data:`_STEP_MARKS` and each
     request's binding,
-    :data:`~prism_harness.thread_rows.CALL_BINDING`) read as absent: a request
+    :data:`~prism_harness.resume_rows.CALL_BINDING`) read as absent: a request
     with no binding binds its own step's call by position."""
     rows = _indexed([entry["message"] for entry in listed], [_position(e) for e in listed])
     flagged = [
@@ -521,7 +604,7 @@ def _readable(listed: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 def _without_copied_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """``rows`` (as :func:`_readable` reads them, index for index with the
     stored entries) without the rows that are nothing but a copy
-    (:data:`~prism_harness.thread_rows.COPIED_ROW`), each mark's place
+    (:data:`~prism_harness.resume_rows.COPIED_ROW`), each mark's place
     re-mapped to the list it is in: a mark naming a dropped row names
     nothing (0). Unchanged when there is no such row."""
     dropped = [index for index, row in enumerate(rows) if row.get("type") == COPIED_ROW]

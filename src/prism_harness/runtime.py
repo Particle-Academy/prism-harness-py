@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
-import functools
 import json
 import logging
 import math
 import uuid
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Container, Mapping, Sequence
+from contextlib import suppress
 from contextvars import ContextVar
+from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import partial
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from prism_harness.address import validate_agent
 from prism_harness.attachments import admit_attachments
-from prism_harness.errors import HarnessError
+from prism_harness.blank_text import is_empty
+from prism_harness.errors import HarnessError, _name_the_started_calls
 from prism_harness.events import (
     HarnessEvent,
     HarnessEvents,
@@ -43,10 +46,34 @@ from prism_harness.plain import (
 from prism_harness.plans import budget as plan_budget
 from prism_harness.plans.refusal import PlanRefused
 from prism_harness.plans.service import Plans
+from prism_harness.resume_rows import (
+    CALL_BINDING,
+    EVERY_CALL_UNSUPPLIED,
+    NOT_STARTED_RESULT,
+    NOT_THE_APPROVED_CALL,
+    as_ran,
+    binds,
+    carried_agent_spend,
+    decided_unresolved_ids,
+    ended_by_start_row,
+    park_record_contradicts,
+    paused_approval_row,
+    paused_run_steps,
+    pending_approval_ids,
+    requested_step,
+    step_calls,
+    unsupplied_at_park,
+)
 from prism_harness.run_budgets import allowance, fail_closed, steps_used
 from prism_harness.run_starts import StartRefused, gate
 from prism_harness.run_trees import RunTrees, kept_refs, saved_refs
-from prism_harness.session import CHILD_TURN_LIVE, Session, outside_any_start, renew_turn_leases
+from prism_harness.session import (
+    _TURN_LEASES,
+    CHILD_TURN_LIVE,
+    Session,
+    outside_any_start,
+    renew_turn_leases,
+)
 from prism_harness.structured import schema_name, schema_problems
 from prism_harness.subagents import (
     MAX_DEPTH,
@@ -55,60 +82,83 @@ from prism_harness.subagents import (
     RunContext,
     binding_route,
 )
-from prism_harness.thread import Thread, ThreadMessage, _record_in_run, _without_copied_rows
+from prism_harness.thread import (
+    _BY_HARNESS,
+    _CONCURRENT,
+    _HARNESS_RECORDING,
+    Thread,
+    ThreadMessage,
+    _as_read,
+    _record_in_run,
+    _without_copied_rows,
+)
 from prism_harness.thread_rows import (
+    ANSWERS_STEP,
     ARGUMENTS_AS_SENT,
-    EVERY_CALL_UNSUPPLIED,
-    INTERRUPTED_RESULT,
-    NOT_STARTED_RESULT,
-    NOT_THE_APPROVED_CALL,
+    INTERRUPTED,
+    NOT_OPEN,
     REPEATED_CALL_ID,
-    START_DENIED,
-    SUPERSEDED,
-    SUPERSEDED_RESULT,
+    REPLACED_BY_LATER_STEP,
+    REPLACED_STEP,
+    STARTED_KEY,
     UNUSABLE_ARGUMENTS_RECORD,
+    UNWRITABLE_RESULT,
     ToolCallInput,
+    _standing_decisions,
     ambiguous_calls,
-    answering_step,
     approval_run_steps,
     approval_tool_scope,
-    as_ran,
+    approved_before_starts,
     as_stored_call,
+    asked_calls,
     assistant_row,
-    binds,
-    call_results,
-    carried_agent_spend,
-    decided_unresolved_ids,
-    ended_by_start_row,
-    first_decisions,
-    last_tool_step,
-    new_results,
-    owned_rows,
+    call_again,
+    call_told,
+    calls_of_a_switched_reply,
+    calls_that_may_have_run,
+    copies_of_waiting_calls,
+    decided_since,
+    has_its_own_id,
+    has_open_started,
+    is_no_call,
+    is_open,
+    last_step_results,
+    last_step_superseded,
+    lost_its_question,
+    not_for_the_application,
+    open_calls,
+    own_approvals,
+    own_approvals_of,
     paired_requests,
-    park_record_contradicts,
-    paused_approval_row,
-    pending_approval_ids,
-    placed_view,
+    questions_that_name_no_call,
+    ran_without_asking,
+    refusal_not_stored,
+    refused_in_step,
+    refused_questions,
+    repeatable_results,
     repeats_call_ids,
-    replaced_earlier_steps,
-    replaced_step_row,
-    requested_step,
-    standing_decisions,
+    replaced_steps,
+    replay_view,
+    several_with_an_empty_id,
+    several_without_an_id,
     started_calls,
     started_row,
-    step_calls,
-    step_requests,
-    step_rows,
-    step_superseded,
+    step_answers,
+    step_position,
+    superseded_at,
+    takes_decision,
     thread_view,
+    told_again,
     tool_result_entry,
     tool_result_row,
-    unsupplied_at_park,
+    unclear_answers,
     unusable_stored_calls,
+    what_a_tool_said,
+    without_declined_blocks,
 )
 from prism_harness.tool_arguments import usable_arguments
 from prism_harness.tool_policy import ToolPolicy, args_digest, tool_declaration
-from prism_harness.tools import HarnessTool, ToolAuthorizer, ToolRegistry
+from prism_harness.tools import AuthorizedTool, HarnessTool, ToolAuthorizer, ToolRegistry
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from prism_harness.plans.handle import PlanHandle
@@ -291,20 +341,10 @@ def current_turn_run(session_key: str | None = None) -> RunContext | None:
 #: How long a second worker waits for that lock before giving up without running anything.
 _RESOLUTION_WAIT_SECONDS = 30
 
-#: The sessions whose approvals are being resolved in this context, each
-#: with the session lock's CONFIGURED ttl and wait (G-387 round 16): a
-#: decision a tool records on its own session while the resolver holds that
-#: lock waits only as long as the agent is configured to, never a fixed 30 s.
-_RESOLVING: ContextVar[dict[str, tuple[float, float]] | None] = ContextVar(
-    "prism_harness_resolving", default=None
-)
-
-#: What a decision recorded from inside a running approved call on its own
-#: session is refused with: a fixed text, so no session key, thread key,
-#: participant or session name reaches the model through the tool's result.
-_OWN_SESSION_LOCKED = (
-    "A decision cannot be recorded on this session while one of its approved calls is "
-    "running; it was not recorded. Record it after the turn."
+#: The sessions whose approved calls are being carried out in this context. A
+#: turn one of those calls starts on its own session is refused at once.
+_CARRYING_OUT: ContextVar[frozenset[str]] = ContextVar(
+    "prism_harness_carrying_out", default=frozenset()
 )
 
 
@@ -318,6 +358,31 @@ class RuntimeConfig(TypedDict, total=False):
     #: Positive finite USD this NAMED agent may spend per root run tree, against
     #: the tree's own ledger. Read only from ``agents=``; no per-day window.
     spend_ceiling: float | None
+
+
+#: What a provider calls the errors it answers with before it generates anything.
+_REFUSALS = (
+    "invalid_request_error",
+    "authentication_error",
+    "permission_error",
+    "not_found_error",
+)
+
+
+def _was_refused(error: BaseException) -> bool:
+    """Whether the provider refused the request before it generated anything, so
+    that it costs nothing. Read as prism-ai-core's errors say it; of any other
+    error it is not known."""
+    if getattr(error, "status", None) not in (400, 401, 403, 404):
+        return False
+    try:
+        return json.loads(getattr(error, "body", ""))["error"]["type"] in _REFUSALS
+    except (TypeError, ValueError, LookupError, RecursionError):
+        return False
+
+
+class _RunStopped(Exception):
+    """The run was cancelled, or its time was over, before an approved call started."""
 
 
 class AgentRuntime:
@@ -412,14 +477,11 @@ class AgentRuntime:
             raise TypeError("approved must be a bool")
         if reason is not None and not isinstance(reason, str):
             raise TypeError("reason must be a string or None")
-        options = self._settings(session)
-        _record_decision(
+        record_approval(
             session,
             exact_text(approval_id, DECISION),
             approved,
             None if reason is None else checked_form(reason, DECISION),
-            options.get("lock_ttl", _RESOLUTION_LOCK_SECONDS),
-            options.get("lock_wait", _RESOLUTION_WAIT_SECONDS),
         )
         self._plans.decided(session)
 
@@ -584,6 +646,7 @@ class AgentRuntime:
     def effective_tools(
         self, session: Session, mode_name: str | None = None
     ) -> list[dict[str, str]]:
+        session._cached_state = None
         mode = self._modes.for_agent(session.agent).resolve(
             mode_name if mode_name is not None else session.mode()
         )
@@ -711,7 +774,17 @@ class AgentRuntime:
             tool_names = stored_form(list(tool_names))
         if isinstance(prompt, str):
             prompt = stored_form(prompt)
+        # A turn a tool starts on the session its own run is on.
+        nested = session.key() in _TURN_LEASES.get()
         with outside_any_start(), session.run_lease(self.lock_ttl(session), prompt != ""):
+            if nested and (
+                session.key() in _CARRYING_OUT.get()
+                or _approved_waiting(session.thread()._entries())
+            ):
+                # One of that run's calls has a person's yes. A turn here would
+                # end that call or carry it out in its place, so it is refused at
+                # once and stores nothing: the yes stays for the outer run.
+                raise HarnessError.session_locked(session.key(), 0)
             return self._run_turn(session, prompt, tool_names, context, additional_content, schema)
 
     def offers_now(self, session: Session) -> frozenset[str]:
@@ -747,6 +820,12 @@ class AgentRuntime:
         # mode is written only once the start is committed (G-387 start gate).
         start = self._trees.start_of(context) if kind == "runner" else None
         start_mode = start.get("mode") if start is not None else None
+        # The application may keep one session object over several turns. What it
+        # read in an earlier one is dropped: another worker may have switched or
+        # forgotten the mode, the model or the provider since.
+        session._cached_state = None
+        if kind != "runner":
+            session._keep_stored_mode()
         mode = self._modes.for_agent(session.agent).resolve(
             start_mode if isinstance(start_mode, str) else session.mode()
         )
@@ -858,6 +937,9 @@ class AgentRuntime:
         # start's task row is in the thread (G-387 round 13). Read before any
         # undo, never a store read.
         task_recorded = [False]
+        called: list[str] = []
+        # Each call whose tool was entered, or whose start is stored.
+        underway: list[ToolCallInput] = []
         # From here the run has begun: everything it does, its RunStarted
         # included, is inside this try (G-387 round 12), so whatever raises
         # (a store write, a listener's BaseException, an emit that throws)
@@ -900,32 +982,24 @@ class AgentRuntime:
                 )
             else:
                 offered = self._offer(session, mode, tool_names)[0]
-            stored = thread.rows()
-            scope = approval_tool_scope(stored)
-            # A resume is judged ONLY by what its step recorded when it
-            # parked (G-387 round 18, G-493): the record of the calls no
-            # source supplied and, on the harness's own row, the tool
-            # names it offered. The resuming runtime's offer only ever
-            # narrows that. A step that cannot be judged so (no record on
-            # a host row or a row with no recorded names, a record that
-            # cannot be read, or one that contradicts the row's names) is
-            # refused, with nothing written and nothing run; a new
-            # message still supersedes it.
-            # Such a step can only be DENIED (G-387 round 18): with at
-            # least one of its open calls denied, the resolution closes
-            # every open call with a not-run outcome in one fenced write
-            # (an approved call included: its handler never runs) and
-            # the run moves on. Approving it, or deciding nothing, is
-            # refused as above.
-            # This read holds no lock: the resolver judges the step
-            # again from the rows it reads under the lock, and answers
-            # only the step judged here (``judged``).
-            if (
-                prompt == ""
-                and _only_deniable(stored)
-                and not _denies(self._unresolved(session, mode, stored))
-            ):
-                raise HarnessError.offer_unverifiable()
+            read_rows, held, read = thread._snapshot()
+            stored = _without_copied_rows(read_rows)
+            scope = approval_tool_scope([entry.message for entry in read], read)
+            # A step whose record of the tools that were supplied when it was
+            # stored cannot be read, or contradicts the names beside it, can only
+            # be DENIED: with at least one of its open calls denied, every open
+            # call is closed as not run and the run moves on. Approving it, or
+            # deciding nothing, is refused, with nothing written and nothing run.
+            # A step stored without such a record is not one of these. This read
+            # holds no lock: the resolver judges the step again under it.
+            if prompt == "":
+                work = self._unresolved(read, mode)
+                if (
+                    work is not None
+                    and _only_deniable(_row_at(read_rows, held, work[7]))
+                    and not _denies(work)
+                ):
+                    raise HarnessError.offer_unverifiable()
             # The run's step allowance (G-387), from facts the harness wrote
             # itself: what the parked run this turn resumes had used (its own
             # row's count, children included), a child's saved ceiling, the
@@ -935,7 +1009,7 @@ class AgentRuntime:
                 facts, forged = dict(started["facts"]), False
             else:
                 facts, forged = self._allowance_facts(
-                    session, mode, kind, context, prompt, stored, saved_binding
+                    session, mode, kind, context, prompt, stored, saved_binding, read
                 )
             claimed = started is not None
             if kind != "runner" and facts["saved_ceiling"] is not None and not forged:
@@ -1022,28 +1096,17 @@ class AgentRuntime:
             # under this run context (G-366).
             turn_token = _TURN_RUN.set((session.key(), run, run_id))
             # A step with NO trusted offer (a host's, an older worker's): every
-            # tool its approval requests name is offered PERSON-GATED for the
-            # whole resumed run, resolution and continuation alike (G-387
-            # round 18, A2, the reference's rule): a call to one runs only on
-            # a person's recorded approval of that exact call; neither the
-            # mode's gate setting nor the host's tool policy (wildcard trust
-            # included) waives it. A denied tool stays offered (the
-            # resolution answers its request), and is never callable without
-            # a new approval.
-            # What a source supplies to this session for the mode's own list
-            # (the authorizer's say included), before a resumed step's scope
-            # narrows it (G-387 round 18, G-472 E2, the reference's rule): a
-            # paused call to a tool the mode LISTS (by name or under "*") that
-            # nothing supplies is NOT OFFERED. Unknown when this send names
-            # its own tools: then no call is read so.
-            supplied: set[str] | None = None if tool_names else {tool.name for tool in offered}
+            # tool its scope names is offered PERSON-GATED for the whole resumed
+            # run: a call to one runs only on a person's recorded approval of
+            # that exact call; neither the mode's gate setting nor the host's
+            # tool policy waives it.
             person_gated: frozenset[str] = frozenset()
             if scope is not None:
                 names, legacy = scope
                 if legacy:
                     person_gated = frozenset(names)
                     logging.getLogger(__name__).warning(
-                        "Pending approval has no valid stored tool scope; offering the requested tools only."
+                        "Pending approval has no valid stored tool scope; offering approved requests only."
                     )
                 offered = [
                     tool
@@ -1051,48 +1114,6 @@ class AgentRuntime:
                     if tool.name in names and ("*" in mode.tools or tool.name in mode.tools)
                 ]
             offered, plan_gates = self._with_plan_tools(session, mode, offered, scope)
-            if supplied is not None:
-                supplied |= {tool.name for tool in offered}
-            listed = frozenset(mode.tools)
-            frozen = None if supplied is None else frozenset(supplied)
-
-            def unsupplied_in(rows: list[dict[str, Any]]) -> Unsupplied:
-                """Which calls of the step in ``rows`` were unsupplied, read
-                from ``rows``: the resolver calls it on the rows it reads
-                under the lock, never on this unlocked read."""
-                # What was supplied when the step PARKED (G-387 round 18,
-                # G-493): the offer the runtime stored on its own step, in the
-                # same leased write as the step, and read only on a step the
-                # harness wrote. A call whose tool it did not hold never runs,
-                # even once supplied. A step with no stored offer is judged by
-                # what is supplied now.
-                held = approval_tool_scope(rows)
-                at_park = frozenset(held[0]) if held is not None and not held[1] else None
-                # And whoever parked the step (a host too): the calls the park
-                # write recorded unsupplied, by call id and approval id.
-                parked = unsupplied_at_park(rows)
-
-                def unsupplied(name: str, call_id: str | None, approval_id: str | None) -> bool:
-                    if parked == EVERY_CALL_UNSUPPLIED:
-                        return True
-                    # Every call under a named id: a repeated id names them
-                    # all (the entries were checked against the step as read).
-                    if isinstance(parked, list) and any(
-                        call_id == entry_call for entry_call, _ in parked
-                    ):
-                        return True
-                    if at_park is not None and name not in at_park:
-                        return True
-                    return (
-                        frozen is not None
-                        and ("*" in listed or name in listed)
-                        and name not in frozen
-                    )
-
-                return unsupplied
-
-            called: list[str] = []
-
             if started is None and (run.ledger.cancelled or _time_spent(run)):
                 # A cancelled tree, or a context whose time is spent, acts on
                 # no decision (an approval or a denial) and records no new
@@ -1111,54 +1132,46 @@ class AgentRuntime:
                     model,
                     offered,
                     called,
+                    underway,
                     schema,
+                    tool_names,
                     system_prompt,
                     plan_gates,
                     person_gated=person_gated,
                 )
 
-            # A resume (an empty prompt) acts on the decisions recorded since
-            # the run stopped, FIRST, so the results land after the calls they
-            # answer. A new prompt supersedes the step instead (DECISION B).
-            # Never by a runner start (G-387 round 9): it acts on no recorded
-            # decision, and its task row ends every call still pending on the
-            # child, as not run.
-            if started is None and prompt != "":
-                # With attachments, the shape prism-ai-core's UserMessage.to_dict()
-                # writes: the media parts, then the turn's own text as a trailing
-                # text part, which from_dict() strips back off. Without them,
-                # unchanged.
-                turn: dict[str, Any] = (
-                    {"type": "user", "content": prompt}
-                    if not attachments
-                    else {
-                        "type": "user",
-                        "content": prompt,
-                        "additional_content": [*attachments, {"text": prompt}],
-                        "additional_attributes": {},
-                    }
-                )
-                # A NEW message supersedes the paused step (DECISION B, G-387
-                # round 13): each of its calls with no result is denied,
-                # whatever was decided on it, so nothing of it runs, and the
-                # denials stand even if this turn then fails. ONE write, with
-                # the user row (G-404), so no decision ever finds the step
-                # replaced but still answerable. It never waits on a resume
-                # (G-387 round 15): a call that resume is running has its
-                # started row and is answered-in-progress, never denied.
-                self._record_new_message(session, run_id, turn)
-            if started is None:
+            # Decisions recorded since the run stopped are acted on FIRST, before
+            # a new prompt is recorded, so the results land after the calls they
+            # answer rather than after the new turn. Never by a runner start: it
+            # acts on no recorded decision, and its task row ends every call
+            # still pending on the child, as not run. Nor by a message sent
+            # beside another run that is still live: it carries nothing out, and
+            # its row is refused while that run's step has an open call.
+            if started is None and not (prompt != "" and _CONCURRENT.get().get(thread.key)):
                 offered = self._resolve_approvals(
                     session,
                     mode,
                     offered,
+                    run,
                     run_id,
                     called,
+                    underway,
                     scope is not None and scope[1],
-                    stored if prompt == "" else None,
-                    unsupplied_in,
-                    _judged_step(stored) if prompt == "" else None,
+                    tool_names,
+                    plan_gates,
                 )
+
+            # A run stopped before an approved call takes no new message either:
+            # stored behind the call, it would close it, and the approval stands.
+            if (
+                started is None
+                and prompt != ""
+                and not (
+                    run.ledger._stopped(run.budget)
+                    and self._unresolved(thread._entries(), mode) is not None
+                )
+            ):
+                thread.record([_user_row(prompt, attachments)], run_id, _HARNESS_RECORDING)
 
             ended: list[ToolCallInput] = []
             if prompt != "" and started is not None:
@@ -1194,13 +1207,17 @@ class AgentRuntime:
                 model,
                 offered,
                 called,
+                underway,
                 schema,
+                tool_names,
                 system_prompt,
                 plan_gates,
-                read_rows=len(stored),
+                read_rows=len(read_rows),
                 person_gated=person_gated,
             )
         except Exception as error:
+            with suppress(Exception):
+                _name_the_started_calls(error, [(call.name, call.id) for call in underway])
             # THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A
             # schema violation names the values that missed, so its message
             # carries pieces of the document -- and an event carrying those would
@@ -1287,6 +1304,7 @@ class AgentRuntime:
             if turn_token is not None:
                 _TURN_RUN.reset(turn_token)
             leave_own()
+            run.ledger.record_calls(len(called))
 
     def _start_child(
         self,
@@ -1458,25 +1476,20 @@ class AgentRuntime:
         the reference's shape): the only thing that marks them ended. Returns the
         calls it ended; their events are the caller's, once the start is
         marked recorded."""
-        turn: dict[str, Any] = (
-            {"type": "user", "content": prompt}
-            if not attachments
-            else {
-                "type": "user",
-                "content": prompt,
-                "additional_content": [*attachments, {"text": prompt}],
-                "additional_attributes": {},
-            }
-        )
+        turn = _user_row(prompt, attachments)
         ended: list[ToolCallInput] = []
 
         def record(live: Session) -> None:
             rows: list[dict[str, Any]] = []
             thread = live.thread()
-            stored = thread.rows()
-            work = self._unresolved(live, mode, stored)
-            if work is not None:
-                calls, results, decisions, approval_ids, _, _, _, _ = work
+            entries = thread._entries()
+            work = self._unresolved(entries, mode)
+            # The calls of a step the application recorded are not said to have
+            # not run: it may have run them. The task row ends them all the same.
+            if work is not None and next(
+                entry.harness for entry in entries if entry.position == work[7]
+            ):
+                calls, results, decisions, approval_ids, _, _, _, position = work
                 closing = [
                     ToolCallInput(
                         id=row["id"],
@@ -1498,7 +1511,7 @@ class AgentRuntime:
                     list(decisions.values()),
                 )
                 # The step it ends, by position (G-387 round 15).
-                rows.append(answering_step(ended_row, _step_position(thread, stored)))
+                rows.append({**ended_row, ANSWERS_STEP: {"position": position}})
             _record_in_run(thread, [*rows, turn], run_id)
             # Recorded as written AT the write (G-387 round 13): a failure
             # after it (the lock's release, an event, a read in cleanup) never
@@ -1522,6 +1535,7 @@ class AgentRuntime:
         prompt: str,
         stored: Sequence[Mapping[str, Any]],
         saved_binding: ChildBinding | None,
+        read: Sequence[ThreadMessage] = (),
     ) -> tuple[dict[str, Any], bool]:
         """The facts a run's allowance is worked out from (G-387), and whether
         the parked row's steps-used count is not one the harness could have
@@ -1565,7 +1579,10 @@ class AgentRuntime:
             row = paused_approval_row(stored) if prompt == "" else None
             found = steps_used(row)
             if row is None:
-                used = 0
+                # A run that is resumed is the SAME run, also once it ended out
+                # of steps: its count goes on, however many empty sends follow.
+                if prompt == "" and context is None and session.child_ceiling() is None:
+                    used = approval_run_steps([entry.message for entry in read], read) or 0
             elif found == "forged":
                 forged = True
             elif found == "absent" and session.child_ceiling() is not None:
@@ -1574,12 +1591,12 @@ class AgentRuntime:
                 # never read as a laxer, legacy measure.
                 forged = True
             elif found == "absent":
-                used = approval_run_steps(stored) or 0
+                used = paused_run_steps(stored) or 0
             else:
                 # The larger of the row's count and the transcript's, so a row
                 # forged lower than the steps it shows gains nothing.
                 assert isinstance(found, int)
-                used = max(found, approval_run_steps(stored) or 0)
+                used = max(found, paused_run_steps(stored) or 0)
         steps_ceiling = self._settings(session).get("max_steps_ceiling")
         return {
             "context": kind,
@@ -1641,7 +1658,9 @@ class AgentRuntime:
         model: str,
         offered: list[HarnessTool],
         called: list[str],
+        underway: list[ToolCallInput],
         schema: dict[str, Any] | None = None,
+        tool_names: Sequence[str] | None = None,
         system_prompt: str | None = None,
         plan_gates: Mapping[str, PlanTool] | None = None,
         read_rows: int | None = None,
@@ -1676,16 +1695,14 @@ class AgentRuntime:
             if refused is not None:
                 raise refused
 
-            rows, entries = thread.snapshot()
-            # A NESTED PARK (G-387 round 16, the PHP reference's rule): a
-            # newer step on this session, written after this run read the
-            # thread by anyone else (a tool's own nested send, a host), waits
-            # on approval. Another model step here would answer past it and
-            # replace the step its caller was just told is waiting, so the
-            # run stops instead, before the provider is asked anything.
-            # Waiting counts a DECIDED approval whose call has not run yet
-            # (G-387 round 18, A18): answering past it would void the
-            # person's decision as replaced.
+            rows, entries, read = thread._snapshot()
+            # A NESTED PARK: a newer step on this session, written after this
+            # run read the thread by anyone else (a tool's own nested send, a
+            # host), waits on approval. Another model step here would answer
+            # past it and replace the step its caller was just told is waiting,
+            # so the run stops instead, before the provider is asked anything.
+            # Waiting counts a DECIDED approval whose call has not run yet:
+            # answering past it would void the person's decision as replaced.
             if read_rows is not None and _awaiting(rows):
                 newest = requested_step(rows)
                 if (
@@ -1695,10 +1712,10 @@ class AgentRuntime:
                 ):
                     raise HarnessError.parked_elsewhere()
 
-            renew_turn_leases(run_id)  # before each model step (A10)
+            renew_turn_leases(run_id)  # before each model step
             request = LlmRequest(
                 system_prompt=mode.system_prompt if system_prompt is None else system_prompt,
-                messages=placed_view(rows),
+                messages=_replay(read),
                 tools=offered,
                 provider=provider,
                 model=model,
@@ -1709,21 +1726,66 @@ class AgentRuntime:
                 object.__setattr__(
                     request, "_max_output_tokens", run.budget.max_output_tokens_per_call
                 )
-            # The client's calls, copied once to plain data: every check, the
-            # run and the write use only the copy (round 18).
-            response = _plain_response(self._client(request))
+            try:
+                response = self._client(request)
+            except BaseException as error:
+                # The provider may have charged for it, so its cost is unknown.
+                if not _was_refused(error):
+                    run.ledger.record_cost(None, run.agent)
+                raise
 
             run.ledger.record_steps(1)
             run.ledger.record_cost(response.cost_usd, run.agent)
+            # The client's calls, copied once to plain data: every check, the
+            # run and the write use only the copy.
+            response = _plain_response(
+                replace(
+                    response, tool_calls=[_with_an_id(call) for call in response.tool_calls or ()]
+                )
+            )
             text = response.text
             finish_reason = response.finish_reason
 
+            given = response.tool_calls
+            # A call without id, name and arguments is left out, and the rest goes on.
+            holds = [
+                not is_no_call(call.id or call.result_id, call.name, call.arguments)
+                for call in given
+            ]
+            if True in holds and False in holds[holds.index(True) :]:
+                # An empty call after another one is what a client that streams
+                # hands over where the provider switched models partway.
+                raise HarnessError.calls_of_two_models()
+            received, content = _of_the_serving_model(
+                [call for call, one in zip(given, holds, strict=True) if one],
+                response.additional_content or {},
+                finish_reason,
+            )
+            if given and not (received or text) and response.structured is None:
+                # Nothing is left of the reply, so no row is stored for it.
+                if finish_reason in ("error", "unknown"):
+                    raise HarnessError.model_step_failed(
+                        "error" if finish_reason == "error" else "unknown"
+                    )
+                if schema is not None:
+                    self._assert_document(schema, response)
+                return self._finish(session, run_id, called, finish_reason, text, run, None)
+
+            # A call without a name names no tool, so no person can decide it. The
+            # whole reply is refused before any of it is stored, asked or run.
+            for unnamed in received:
+                if is_empty(unnamed.name):
+                    raise HarnessError.tool_not_available(
+                        unnamed.name, [tool.name for tool in offered]
+                    )
+
+            response = replace(response, tool_calls=received, additional_content=content)
             # A client can hand back arguments it could not parse. Such a call is
             # recorded with none, asks nobody and runs nothing: the model is told.
             # So are arguments whose digest cannot be computed: every decision
             # about a call is recorded with that digest, and one that could not
             # be would fail the call's approval on every later send().
-            calls = [_call_input(call) for call in response.tool_calls]
+            calls = [_call_input(call) for call in received]
             # The step sealed ONCE, as it will be stored (as_ran): every
             # decision below is made on this row and this row is what is
             # written, so a call it records as unusable (its own arguments,
@@ -1731,52 +1793,62 @@ class AgentRuntime:
             # runs. What was checked is what is stored.
             sealed = _sealed_step(response, calls)
             unusable = {
-                call.id
-                for call in response.tool_calls
-                if not _digestible(usable_arguments(call.arguments))
+                call.id for call in received if not _digestible(usable_arguments(call.arguments))
             } | {
                 stored["id"]
                 for stored in sealed["tool_calls"]
                 if isinstance(stored, dict) and stored.get("arguments_malformed") is True
             }
             failed_finish = finish_reason in ("error", "unknown")
+            # Whether a person is asked is the mode's answer now, not the answer
+            # it gave when the run began.
+            asking = self._mode_now(session, mode) if calls and not failed_finish else mode
+            # A decision names its call by id. With several calls without one,
+            # nobody is asked: the calls that need a person do not run, and the
+            # model reads that it can call each again.
+            several = sum(is_empty(call.id) for call in calls) > 1
             # The host policy is read per call, never cached for the run, so a
-            # replacement applies from the next call (G-326).
+            # replacement applies from the next call.
             auto_allowed: list[ToolCallInput] = []
             gated: list[ToolCallInput] = []
-            for call in [] if failed_finish else calls:
+            # What the call policy said of a plan tool's call: asked once a call.
+            answered: dict[int, bool] = {}
+            for place, call in enumerate([] if failed_finish else calls):
                 if call.id in unusable:
                     continue
                 if call.name in person_gated:
-                    # Asked about on the resumed step with no trusted offer
-                    # (A2): a person decides this exact call.
+                    # Asked about on the resumed step with no trusted offer: a
+                    # person decides this exact call.
                     gated.append(call)
                     continue
                 gate = gates.get(call.name)
                 if gate is not None:
-                    # A plan tool decides for itself, with these arguments
-                    # (G-360). The host's call policy first: a call it forbids
-                    # records nothing, asks no one, and is refused when it runs.
-                    authorized = self._authorizer is None or self._authorizer.allows_call(
+                    # A plan tool decides for itself, with these arguments. The
+                    # host's call policy first: a call it forbids records
+                    # nothing, asks no one, and is refused when it runs.
+                    answered[place] = self._authorizer is None or self._authorizer.allows_call(
                         session, gate, dict(call.arguments)
                     )
-                    if gate.requires_approval(dict(call.arguments), authorized):
+                    if gate.requires_approval(dict(call.arguments), answered[place]):
                         gated.append(call)
                     continue
-                if not mode.needs_approval(call.name):
+                if not asking.needs_approval(call.name):
                     continue
                 declared = _offered(offered, call.name)
                 if declared is not None and self._tool_policy.allows(declared):
                     auto_allowed.append(call)
                 else:
                     gated.append(call)
+            # An approval of one of these would expire at once: nobody is asked.
+            expiring = ambiguous_calls(assistant_row("", calls), content)
+            asked = [call for call in gated if not several and call.id not in expiring]
             requests: list[dict[str, Any]] = [
                 {
                     "approval_id": f"apr_{uuid.uuid4().hex}",
                     "tool_call_id": call.id,
                     "arguments_format": ARGUMENTS_AS_SENT,
                 }
-                for call in gated
+                for call in asked
             ]
 
             # The next step's request is built from this row, so it keeps what a
@@ -1836,11 +1908,12 @@ class AgentRuntime:
                         tree = member["tree"]
                         if isinstance(tree, dict):
                             row["harness_tree"] = {"session": tree["session"], "run": tree["run"]}
-            written = _record_in_run(thread, [row], run_id)
-            # Where this step sits: its own result row names it (G-387 round
-            # 15), so the result answers it wherever another writer's row
-            # lands before it.
-            step_position = written[-1].position if written else 0
+            [recorded_step] = thread.record([row], run_id, _HARNESS_RECORDING)
+            # Where this step sits: every result row the harness writes for it
+            # names it, so a step recorded while a call runs never takes its
+            # results.
+            step_position = recorded_step.position
+            answers = {ANSWERS_STEP: {"position": step_position}}
 
             if failed_finish:
                 # Refuse, rather than queue, every call so a later resume
@@ -1848,16 +1921,20 @@ class AgentRuntime:
                 if calls:
                     thread.record(
                         [
-                            tool_result_row(
-                                [
-                                    tool_result_entry(
-                                        call, f"Not run: model step failed ({finish_reason})."
-                                    )
-                                    for call in calls
-                                ]
-                            )
+                            {
+                                **tool_result_row(
+                                    [
+                                        tool_result_entry(
+                                            call, f"Not run: model step failed ({finish_reason})."
+                                        )
+                                        for call in calls
+                                    ]
+                                ),
+                                **answers,
+                            }
                         ],
                         run_id,
+                        _HARNESS_RECORDING,
                     )
                 raise HarnessError.model_step_failed(
                     "error" if finish_reason == "error" else "unknown"
@@ -1880,90 +1957,156 @@ class AgentRuntime:
             # The calls that need nobody run now, as in the reference, and their
             # results are recorded even when the step then stops for a person.
             results: list[dict[str, Any]] = []
+            # The calls of this step whose start this run stored.
+            began_now: list[ToolCallInput] = []
 
-            for call in gated:
+            for call in asked:
                 self._tool_decision(
                     ToolApprovalAsked, session, run_id, call, _offered(offered, call.name), "person"
                 )
 
-            # WRITE-AHEAD for the ungated batch too (G-387 round 16): one
-            # started row per call the step runs at once, in ONE write before
-            # the first of them runs (the reference's shape, approval id
-            # null), so a call that ran and whose results row then failed to
-            # write reads INTERRUPTED ("it may have run"), never "not run",
-            # and is never given a replaced denial.
-            #
-            # GUARDED (G-387 round 17): the started rows are written in one
-            # write with the check that each call is still open. A row
-            # recorded since the step was written (a listener on the approval
-            # asked, a host) that replaced the step gave every call its one
-            # outcome already: such a call gets no started row and never
-            # runs, so it is never "not run" AND run.
-            batch = [call for call in calls if call not in gated and call.id not in unusable]
-            if batch:
-                try:
-                    allowed = self._start_batch(thread, run_id, step_position, calls, batch)
-                except Exception:
-                    # No started row: none of them ran. Each gets its one
-                    # honest outcome if that write can be made; else the
-                    # resolution row gives it (see the resolver).
-                    _quietly(
-                        functools.partial(
-                            self._not_started, thread, run_id, step_position, calls, batch
-                        )
+            again = told_again(calls)
+            # What each call that will not run whatever happens reads, by its place.
+            not_run: dict[int, str] = {}
+            for place, call in enumerate(calls):
+                if call in gated:
+                    if several:
+                        not_run[place] = call_again(call.name)
+                    elif call.id in expiring:
+                        not_run[place] = not_for_the_application(call.name)
+                elif call.id in unusable:
+                    not_run[place] = (
+                        f"Not run: the arguments for {call.name} are not a JSON object."
                     )
-                    raise
-            else:
-                allowed = set()
+                elif place in again:
+                    # The same call told twice: nothing tells it from two calls,
+                    # so it runs once.
+                    not_run[place] = REPEATED_CALL_ID
 
-            for call in calls:
+            for place, call in enumerate(calls):
+                if place in not_run:
+                    results.append(tool_result_entry(call, not_run[place]))
+                    continue
                 if call in gated:
                     continue
 
-                if call.id not in unusable and id(call) not in allowed:
-                    continue  # replaced before it started: its outcome stands
-
-                if (
-                    call.id not in unusable
-                    and call is not batch[0]
-                    and not self._still_open(thread, run_id, step_position, calls, call)
-                ):
-                    # Answered while an earlier call of the batch ran (G-387
-                    # round 18, A19): the row recorded meanwhile is its one
-                    # outcome, so it never runs, and no call ever has an
-                    # outcome while it is running.
+                if run.ledger._stopped(run.budget):
+                    results.append(tool_result_entry(call, _RUN_STOPPED))
                     continue
 
-                if call.id in unusable:
-                    results.append(
-                        tool_result_entry(
-                            call, f"Not run: the arguments for {call.name} are not a JSON object."
-                        )
+                try:
+                    # Read right before the call: an earlier call of this step may
+                    # have taken long enough for the mode to be switched.
+                    now = self._mode_now(session, mode)
+                    available = self._allowed_now(
+                        session,
+                        now,
+                        self._in_mode(session, now, offered, tool_names, gates),
+                        call.name,
                     )
-                    continue
-
-                if call in auto_allowed:
-                    # Checked again at the moment it would run: a revoke since
-                    # the step began refuses it rather than letting it stand.
-                    declared = _offered(offered, call.name)
-                    if declared is None or not self._tool_policy.allows(declared):
-                        self._tool_decision(ToolDenied, session, run_id, call, declared, "policy")
-                        results.append(
-                            tool_result_entry(
-                                call,
-                                "Not run: this call needs approval, and the tool policy no longer allows it.",
-                            )
-                        )
+                    if not available and any(tool.name == call.name for tool in offered):
+                        results.append(tool_result_entry(call, _not_available(call.name)))
                         continue
-                    self._tool_decision(ToolAutoAllowed, session, run_id, call, declared, "policy")
+                    if call in auto_allowed:
+                        # Checked again at the moment it would run: a revoke since
+                        # the step began refuses it rather than letting it stand.
+                        declared = _offered(offered, call.name)
+                        if declared is None or not self._tool_policy.allows(declared):
+                            self._tool_decision(
+                                ToolDenied, session, run_id, call, declared, "policy"
+                            )
+                            results.append(tool_result_entry(call, _POLICY_REVOKED))
+                            continue
+                    elif call.name not in gates and now.needs_approval(call.name):
+                        results.append(tool_result_entry(call, _needs_a_person(call.name)))
+                        continue
 
-                called.append(call.name)
-                results.append(self._invoke(offered, call))
+                    arguments = _for_the_tool(call)
+                    if arguments is None:
+                        results.append(tool_result_entry(call, _not_copied(call.name)))
+                        continue
+
+                    called.append(call.name)
+                    tool, allowed = _ask_the_policy(available, call, answered.get(place))
+                    if tool is None:
+                        raise HarnessError.tool_not_available(
+                            call.name, [candidate.name for candidate in offered]
+                        )
+                    if allowed is None:
+                        called.pop()
+                        results.append(tool_result_entry(call, _not_copied(call.name)))
+                        continue
+                    if not allowed:
+                        raise HarnessError.call_not_authorized(call.name)
+                    # And once more: the mode may have been switched while a policy was asked.
+                    if said := self._mode_refuses(
+                        session,
+                        mode,
+                        offered,
+                        tool_names,
+                        call.name,
+                        approved=call in auto_allowed,
+                        plan_tools=gates,
+                    ):
+                        called.pop()
+                        results.append(tool_result_entry(call, said))
+                        continue
+                    if run.ledger._stopped(run.budget):
+                        called.pop()
+                        results.append(tool_result_entry(call, _RUN_STOPPED))
+                        continue
+                    # WRITE-AHEAD, as for an approved call: the start is stored in
+                    # one write with the check that the call is still open, so one
+                    # that ran and whose result then failed to be stored reads
+                    # that it may have run, and one that a later step or message
+                    # replaced, or that has a result already, never runs.
+                    try:
+                        begun = sum((one.id, one.name) == (call.id, call.name) for one in began_now)
+                        unstarted = self._start_ungated(thread, run_id, step_position, call, begun)
+                    except Exception:
+                        called.pop()
+                        # No start is stored, so neither this call nor one behind
+                        # it ran. Each reads that, unless it waits for a person.
+                        results += [
+                            tool_result_entry(
+                                other,
+                                not_run.get(at, NOT_STARTED_RESULT),
+                            )
+                            for at, other in enumerate(calls)
+                            if at >= place and other not in asked
+                        ]
+                        raise
+                    if unstarted is not None:
+                        called.pop()
+                        if unstarted:
+                            results.append(tool_result_entry(call, unstarted))
+                        continue
+                    if call in auto_allowed:
+                        self._tool_decision(
+                            ToolAutoAllowed,
+                            session,
+                            run_id,
+                            call,
+                            _offered(offered, call.name),
+                            "policy",
+                        )
+                    began_now.append(call)
+                    underway.append(call)
+                    results.append(self._invoke(tool, call, arguments))
+                except Exception:
+                    if results:
+                        # The calls before this one are done, and their results are kept
+                        # where the store takes them. This error is the one raised.
+                        with suppress(Exception):
+                            thread.record(
+                                [{**tool_result_row(results), **answers}],
+                                run_id,
+                                _HARNESS_RECORDING,
+                            )
+                    raise
 
             if results:
-                _record_in_run(
-                    thread, [answering_step(tool_result_row(results), step_position)], run_id
-                )
+                thread.record([{**tool_result_row(results), **answers}], run_id, _HARNESS_RECORDING)
 
             if requests:
                 # FAILS CLOSED. The gated calls have not run, and the requests are
@@ -1993,10 +2136,10 @@ class AgentRuntime:
                 self._trees.finished(session, run_id)
                 # The approvals still pending once the run's end steps ran
                 # (host code among them may record a row), read again.
-                now, now_entries = thread.snapshot()
-                still = set(pending_approval_ids(now))
-                own_now = _at_position(now, [e.position for e in now_entries], step_position)
-                if own_now is None or requested_step(now) != own_now:
+                latest, latest_entries = thread.snapshot()
+                still = set(pending_approval_ids(latest))
+                own_now = _at_position(latest, [e.position for e in latest_entries], step_position)
+                if own_now is None or requested_step(latest) != own_now:
                     # Its step is no longer the paused one (G-387 round 17,
                     # decision 8 as amended): a row replaced it, so the turn
                     # is not awaiting approval. "replaced" when nothing
@@ -2007,7 +2150,7 @@ class AgentRuntime:
                     # by the next resume, never reported as replaced).
                     # "parked_elsewhere" whenever another step's approval is
                     # UNRESOLVED, decided or not (G-387 round 18, A17).
-                    why = "parked_elsewhere" if _awaiting(now) else "replaced"
+                    why = "parked_elsewhere" if _awaiting(latest) else "replaced"
                     session.complete_run(run_id, why, called)
                     ended = AgentResponse(
                         run_id=run_id,
@@ -2025,7 +2168,7 @@ class AgentRuntime:
                         arguments=dict(call.arguments),
                         tool_call_id=call.id,
                     )
-                    for call, request in zip(gated, requests, strict=True)
+                    for call, request in zip(asked, requests, strict=True)
                     if request["approval_id"] in still
                 ]
                 parked = AgentResponse(
@@ -2056,126 +2199,125 @@ class AgentRuntime:
         )
 
     @staticmethod
-    def _still_open(
-        thread: Thread,
-        run_id: str,
-        position: int,
-        calls: Sequence[ToolCallInput],
-        call: ToolCallInput,
-    ) -> bool:
-        """Whether ``call`` of the step at thread ``position`` has no outcome
-        yet among the rows its step owns, read UNDER the thread's lock (and
-        the run's lease) right before it runs (G-387 round 18, A19). Writes
-        nothing."""
-        found: list[bool] = []
+    def _start_ungated(
+        thread: Thread, run_id: str, position: int, call: ToolCallInput, begun: int
+    ) -> str | None:
+        """Store the start of a call the step runs at once, in one write with the
+        check that it is still open. None when it was stored; else, with nothing
+        written, what the call reads: the text of a replaced call, or nothing at
+        all when it has an outcome already. ``begun``: how many calls of this
+        step told the same way (no id, the same tool) this run started before."""
+        said = ""
 
-        def check(rows: list[dict[str, Any]], positions: list[int]) -> list[dict[str, Any]] | None:
-            at = _at_position(rows, positions, position)
-            index = next(i for i, c in enumerate(calls) if c is call)
-            found.append(
-                at is not None
-                and index not in call_results(step_calls(rows[at]), owned_rows(rows, at))
-            )
-            return None
-
-        _record_in_run(thread, [], run_id, check)
-        return found == [True]
-
-    @staticmethod
-    def _start_batch(
-        thread: Thread,
-        run_id: str,
-        position: int,
-        calls: Sequence[ToolCallInput],
-        batch: Sequence[ToolCallInput],
-    ) -> set[int]:
-        """Record the started rows of the step's ungated ``batch`` (the step
-        at thread ``position``, its calls ``calls`` in order), in ONE write
-        with the check that each is still open: no outcome among the rows its
-        step owns and not started already (G-387 round 17). The ``id()`` of
-        each call the write started; any other must not run."""
-        started: set[int] = set()
-
-        def rows_for(
-            rows: list[dict[str, Any]], positions: list[int]
-        ) -> list[dict[str, Any]] | None:
-            at = _at_position(rows, positions, position)
+        def start(entries: list[ThreadMessage]) -> dict[str, Any] | None:
+            nonlocal said
+            at = next((i for i, entry in enumerate(entries) if entry.position == position), None)
             if at is None:
                 return None
-            done = set(call_results(step_calls(rows[at]), owned_rows(rows, at)))
-            busy = set(started_calls(rows, at))
-            out: list[dict[str, Any]] = []
-            for call in batch:
-                index = next(i for i, c in enumerate(calls) if c is call)
-                if index in done or index in busy:
-                    continue
-                started.add(id(call))
-                out.append(started_row({"id": call.id, "name": call.name}, None, position))
-            return out or None
-
-        _record_in_run(thread, [], run_id, rows_for)
-        return started
-
-    @staticmethod
-    def _not_started(
-        thread: Thread,
-        run_id: str,
-        position: int,
-        calls: Sequence[ToolCallInput],
-        batch: Sequence[ToolCallInput],
-    ) -> None:
-        """Answer each call of ``batch`` that still has no outcome and no
-        started row with :data:`NOT_STARTED_RESULT`, in one guarded write."""
-
-        def rows_for(
-            rows: list[dict[str, Any]], positions: list[int]
-        ) -> list[dict[str, Any]] | None:
-            at = _at_position(rows, positions, position)
-            if at is None:
-                return None
-            done = set(call_results(step_calls(rows[at]), owned_rows(rows, at)))
-            busy = set(started_calls(rows, at))
-            entries = [
-                tool_result_entry(call, NOT_STARTED_RESULT)
-                for call in batch
-                if next(i for i, c in enumerate(calls) if c is call) not in done | busy
+            # Read without the starts, which name a call by id and tool only: the
+            # started ones among calls told the same way are counted instead.
+            told = (call.id, call.name, None)
+            ours = sum(_starts(entry, position, call) for entry in entries)
+            rest = [entry for entry in entries if not _starts(entry, position, call)]
+            same = [
+                one
+                for one in entries[at].message.get("tool_calls") or ()
+                if isinstance(one, dict) and (one.get("id"), one.get("name")) == told[:2]
             ]
-            if not entries:
+            if ours != begun or open_calls(rest, position).count(told) != len(same):
                 return None
-            return [answering_step(tool_result_row(entries), position)]
+            if superseded_at(entries, at) != -1:
+                said = REPLACED_BY_LATER_STEP
+                return None
+            return started_row(call.id, call.name, None, position)
 
-        _record_in_run(thread, [], run_id, rows_for)
+        return None if thread._record_start(start, run_id) else said
 
-    def _record_new_message(self, session: Session, run_id: str, turn: dict[str, Any]) -> None:
-        """A new message's user row, in ONE write (G-404): any earlier step a
-        later one replaced with calls left without an outcome (a thread the
-        0.5.x line wrote) gets its denials first, then the paused step's
-        denials and the row itself (see :meth:`Thread.record`), all read and
-        written inside the thread's own lock.
+    def _mode_now(self, session: Session, began: AgentMode) -> AgentMode:
+        """The mode the session is in at this moment. Another worker, or a tool
+        of this run, may have switched it since the run began, or changed what it
+        allows. A session that stores none, or forgot it meanwhile, stays in the
+        one the run began with: another default counts from the next run."""
+        stored = session._stored_mode()
+        name = began.name if stored is None else stored
+        return self._modes.for_agent(session.agent).resolve(name)
 
-        It never waits on the session lock a resume holds (G-387 round 15): a
-        call that resume is running has its started row, so it is
-        answered-in-progress and gets no denial; nothing else of the step
-        runs once this row is in."""
-        thread = session.thread()
+    def _mode_refuses(
+        self,
+        session: Session,
+        began: AgentMode,
+        offered: Sequence[HarnessTool],
+        requested: Sequence[str] | None,
+        name: str,
+        approved: bool,
+        plan_tools: Container[str] = (),
+    ) -> str | None:
+        """What the model reads when the mode of this moment does not let an
+        offered tool run: it no longer has it, or it now asks a person."""
+        now = self._mode_now(session, began)
+        held = self._in_mode(session, now, offered, requested, plan_tools)
+        if not any(tool.name == name for tool in held):
+            return _not_available(name)
+        if approved or name in plan_tools or not now.needs_approval(name):
+            return None
+        return _needs_a_person(name)
 
-        def rows_to_write(rows: list[dict[str, Any]], positions: list[int]) -> list[dict[str, Any]]:
-            earlier = replaced_earlier_steps(rows)
-            return [*(replaced_step_row(positions[at], calls) for at, calls in earlier), turn]
+    def _in_mode(
+        self,
+        session: Session,
+        mode: AgentMode,
+        offered: Sequence[HarnessTool],
+        requested: Sequence[str] | None,
+        plan_tools: Container[str] = (),
+    ) -> list[HarnessTool]:
+        """Of the tools this run offers, those the mode has. The plan tools are
+        beside the mode's list: each decides for itself."""
+        narrows = session.agent is not None or self._narrow_requested_tools
+        if requested and not narrows:
+            # The host named the tools itself, whatever the mode has.
+            return list(offered)
+        return [
+            tool
+            for tool in offered
+            if "*" in mode.tools or tool.name in mode.tools or tool.name in plan_tools
+        ]
 
-        _record_in_run(thread, [turn], run_id, rows_to_write)
+    def _allowed_now(
+        self, session: Session, mode: AgentMode, offered: Sequence[HarnessTool], name: str
+    ) -> list[HarnessTool]:
+        """The tool ``name``, when the offer policy allows it at this moment. The
+        permission may have gone since the run began, or with the mode."""
+        found: list[HarnessTool] = []
+        for tool in offered:
+            if tool.name != name:
+                continue
+            if not isinstance(tool, AuthorizedTool):
+                found.append(tool)
+                continue
+            if session.agent is None and not self._narrow_requested_tools:
+                view = copy(session)
+                view._cached_state = None
+                allowed = tool.allowed_now(view)
+            else:
+                allowed = session.resolve_read_only(mode.name, tool.allowed_now)
+            if allowed and type(tool) is not AuthorizedTool:
+                # A wrapper class of the application stays the tool that runs.
+                allowed = [tool]
+            found += allowed
+        return found
 
     def _resolve_approvals(
         self,
         session: Session,
         mode: AgentMode,
         offered: list[HarnessTool],
+        run: RunContext,
         run_id: str,
         called: list[str],
+        underway: list[ToolCallInput],
         legacy_diagnostic_emitted: bool,
-        history: list[dict[str, Any]] | None = None,
-        unsupplied_in: Callable[[list[dict[str, Any]]], Unsupplied] | None = None,
-        judged: tuple[int | None, dict[str, Any] | None] | None = None,
+        tool_names: Sequence[str] | None = None,
+        plan_tools: Container[str] = (),
     ) -> list[HarnessTool]:
         """Act on the decisions recorded for the last turn that stopped for a person.
 
@@ -2188,17 +2330,24 @@ class AgentRuntime:
         - no decision: refused, "No approval response provided". Record every
           decision before resuming.
 
-        A call that already has a result is done and never runs again, whatever
-        its decision says. The results are recorded as one tool result row
-        holding every result and decision for the turn, as the reference writes
-        it.
+        A call that has a result here is not started, whatever its decision says.
+        One tool result row is recorded in each round that settles a call. It holds the
+        results of the step, as far as each names its call by id and tool, and the decisions
+        stored when the round began, without a yes to a question the step did not ask first.
+
+        Once the run is cancelled or its time is over, no approved call starts:
+        it and the calls after it stay open, their decisions stored, for a later run.
         """
         # A read without the lock first: nearly every send() has nothing to
         # resolve and should not wait on the session lock to find that out.
-        # ``history``: the rows the run already read, when nothing was
-        # written since (a resume): no second read (G-387 round 16).
-        first = session.thread().rows() if history is None else history
-        if self._unresolved(session, mode, first) is None and not replaced_earlier_steps(first):
+        # A started call with no result may still be running, so a send then
+        # also waits on the lock, as it did while that call was pending.
+        seen = session.thread()._entries()
+        if (
+            self._unresolved(seen, mode) is None
+            and not self._replaced(seen, mode)
+            and not has_open_started(seen)
+        ):
             return list(offered)
 
         # Then under the session lock, reading again inside it. Two workers
@@ -2206,294 +2355,375 @@ class AgentRuntime:
         # approved call with no result, and both run it. The second now waits,
         # finds the result the first recorded, and runs nothing. If it cannot get
         # the lock it raises, and nothing runs.
-        options = self._settings(session)
-        seconds = options.get("lock_ttl", _RESOLUTION_LOCK_SECONDS)
+        began = mode
 
-        def resolve(live: Session) -> list[HarnessTool]:
-            thread = live.thread()
-            # An earlier step a later one replaced, left with calls that have
-            # no outcome (a thread the 0.5.x line wrote): each gets its one
-            # denial first, and nothing of it runs (G-387 round 13).
-            # ONE read of the thread for everything the answer needs (G-387
-            # round 16): the rows, their positions and run ids together.
-            stored, entries = thread.snapshot()
-            # The step the resume judged without the lock must be the one
-            # held now (the same place, the same row): one any writer
-            # recorded since is never answered on a judgement made about
-            # other rows. Refused before anything is written.
-            if judged is not None and _judged_step(_without_copied_rows(stored)) != judged:
-                # Unless nothing is left to answer: no step is paused now and
-                # every call has its outcome (another worker's resume of the
-                # same step finished meanwhile). Nothing runs, as before.
-                if (
-                    requested_step(_without_copied_rows(stored)) is not None
-                    or self._unresolved(live, mode, stored) is not None
-                    or replaced_earlier_steps(stored)
-                ):
-                    raise HarnessError.offer_unverifiable()
-                return list(offered)
-            earlier = replaced_earlier_steps(stored)
-            if earlier:
-                _record_in_run(
-                    thread,
-                    [replaced_step_row(entries[at].position, calls) for at, calls in earlier],
+        def resolve(
+            live: Session,
+            offered: Sequence[HarnessTool] = tuple(offered),
+            before: tuple[object, ...] | None = None,
+        ) -> list[HarnessTool]:
+            # The mode may have been switched while this worker waited.
+            mode = self._mode_now(live, began)
+            # An earlier parked step that a later step followed is answered
+            # first, once: each of its gated calls with no result gets one, and
+            # none of its decisions runs anything.
+            replaced = self._replaced(live.thread()._entries(), mode)
+            if replaced:
+                live.thread()._append(
+                    lambda entries: [
+                        {
+                            **tool_result_row(
+                                [tool_result_entry(_stored_call(row), text) for row, text in rows]
+                            ),
+                            REPLACED_STEP: {"position": position},
+                        }
+                        for position, rows in self._replaced(entries, mode)
+                    ],
                     run_id,
+                    _BY_HARNESS,
                 )
-                stored, entries = thread.snapshot()
-            work = self._unresolved(live, mode, stored)
+                for row, text in [one for _, rows in replaced for one in rows]:
+                    if text == REPLACED_BY_LATER_STEP:
+                        self._tell(ToolDenied, live, run_id, _stored_call(row), None, "policy")
+
+            # ONE read of the thread for everything judged below. The start of a
+            # call and the row with the outcomes are judged again on what is
+            # stored when they are written.
+            read_rows, held, entries = live.thread()._snapshot()
+            work = self._unresolved(entries, mode)
 
             if work is None:
-                return list(offered)
-            step = last_tool_step(stored)
-            position = entries[step].position if step is not None else 0
-            return answer(live, thread, work, position, stored, entries)
+                # A paused step whose calls may have run runs nothing here, and
+                # still bounds the tools of this run.
+                rows = entries
+                paused = approval_tool_scope([entry.message for entry in rows], rows)
+                return [tool for tool in offered if paused is None or tool.name in paused[0]]
 
-        def answer(
-            live: Session,
-            thread: Thread,
-            work: _Unresolved,
-            position: int,
-            stored: list[dict[str, Any]],
-            entries: list[ThreadMessage],
-        ) -> list[HarnessTool]:
-
-            calls, results, decisions, approval_ids, scope, ambiguous, repeated, indexes = work
-            # The WHOLE judgement, made again from the rows read under the
-            # lock, as the unlocked read made it: whether the step can only
-            # be denied, and which of its calls were unsupplied. A step that
-            # can only be denied and holds no denial now is refused, with
-            # nothing written.
-            view = _without_copied_rows(stored)
-            deny_only = _only_deniable(view)
-            if deny_only and not _denies(work):
-                raise HarnessError.offer_unverifiable()
-            unsupplied = unsupplied_in(view) if unsupplied_in is not None else None
-            # A step a row in the thread already superseded, never answered
-            # for it (a thread the 0.5.x line wrote): each call with no
-            # result gets its one replaced-step denial (G-387 round 13).
-            # The owning runs come only from rows the harness wrote (G-387
-            # round 16): a run id a caller passed never makes a row a run's.
-            superseded = step_superseded(
-                list(
-                    zip(
-                        stored,
-                        [entry.run_id if entry.written_by_harness else None for entry in entries],
-                        strict=True,
-                    )
-                )
-            )
+            calls, results, decisions, approval_ids, scope, ambiguous, repeated, step = work
+            # A step the application recorded: it may have run a call of a tool
+            # that takes no approval in the current mode itself.
+            by_application = any(entry.position == step and not entry.harness for entry in entries)
+            # Asked by an earlier version about several calls without an id. The
+            # model may call again, unless a person refused one of them: it then reads
+            # the reason, which may be about either call.
+            asking = next(entry.message for entry in entries if entry.position == step)
+            asked_row = _row_at(read_rows, held, step)
+            deny_only = _only_deniable(asked_row)
+            several = several_without_an_id(asking)
+            several_empty = several_with_an_empty_id(asking)
+            given = [decisions.get(r["approval_id"]) for r, _ in paired_requests(asking)]
+            denied = [decision for decision in given if decision and not decision["approved"]]
+            reasons = list(dict.fromkeys(d["reason"] for d in denied if d["reason"]))
             # Bind calls, decisions and scope from the same locked snapshot.
             # A concurrent narrower approval also bounds the continuation.
             if scope is not None and scope[1] and not legacy_diagnostic_emitted:
                 logging.getLogger(__name__).warning(
-                    "Pending approval has no valid stored tool scope; offering the requested tools only."
+                    "Pending approval has no valid stored tool scope; offering approved requests only."
                 )
             bounded = [tool for tool in offered if scope is not None and tool.name in scope[0]]
-            resolved: list[tuple[int, dict[str, Any]]] = []
-            unusable = unusable_stored_calls(stored) | {
-                row["id"] for row in calls if not _digestible(row["arguments"])
-            }
+            judged = (step, [(row["id"], row["name"]) for row in calls], approval_ids, decisions)
+            if judged == before:
+                # Nothing changed since the round before: another one would end the same.
+                return bounded
+            resolved: list[dict[str, Any]] = []
+            # The questions nobody answered about a call whose tool takes no approval now.
+            unanswered: set[str] = set()
+            # The calls this turn started, or refused right after recording that.
+            began_here: list[bool] = []
+            # What ended the turn at one of the calls: raised once the outcomes of
+            # the calls before it are stored. A call not reached stays open.
+            failure: Exception | None = None
+            stopped = False
+            earlier = approved_before_starts(entries)
+            # What each outcome is told as, once it is stored: by whom, and whether
+            # the approval expired. None for a call that started, or may have run.
+            told_as: list[tuple[type[ToolDenied | ToolApprovalExpired], str] | None] = []
+            # Of this step only: another step's call can have the same id, or none too.
+            unusable = unusable_stored_calls(
+                [entry.message for entry in entries if entry.position == step]
+            ) | {row["id"] for row in calls if not _digestible(row["arguments"])}
 
-            for row, approval_id, index in zip(calls, approval_ids, indexes, strict=True):
-                call = ToolCallInput(
-                    id=row["id"],
-                    name=row["name"],
-                    arguments=row["arguments"],
-                    result_id=row["result_id"],
-                )
+            unclear = unclear_answers(entries, step, decisions)
+            copies = copies_of_waiting_calls(entries) if by_application else {}
+
+            def not_run(text: str) -> str:
+                # The harness only knows that it did not run the call itself.
+                return INTERRUPTED if by_application else text
+
+            for row, approval_id in zip(calls, approval_ids, strict=True):
+                call = _stored_call(row)
                 decision = decisions.get(approval_id) if approval_id is not None else None
+                invoked = started = False
+                event: tuple[type[ToolDenied | ToolApprovalExpired], str] | None = (
+                    ToolDenied,
+                    "policy",
+                )
 
-                declared = _offered(bounded, call.name)
-                if superseded:
-                    self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
-                    resolved.append((index, tool_result_entry(call, SUPERSEDED_RESULT)))
-                elif repeated:
+                # The application may have run a call of a step it recorded that
+                # nobody was asked about, or whose tool takes no approval now: it is
+                # never said not to have run.
+                may_have_run = by_application and (
+                    approval_id is None or _takes_no_approval(mode, call.name)
+                )
+                without_id = several and is_empty(call.id)
+                empty_id = several_empty and call.id == ""
+                # A no to a call of such a step whose id is its own says which call it means.
+                own_no: str | None = None
+                if (
+                    by_application
+                    and decision is not None
+                    and not decision["approved"]
+                    and has_its_own_id(asking, call.id)
+                ):
+                    own_no = decision["reason"] or "User denied tool execution"
+
+                if said := unclear.get(call.id):
+                    resolved.append(tool_result_entry(call, said))
+                elif approval_id is None and (step, call_told(row)) in copies:
+                    # A copy of a call that waited for a person and never started.
+                    unchanged = copies[step, call_told(row)]
+                    said = "No approval response provided" if unchanged else INTERRUPTED
+                    resolved.append(tool_result_entry(call, said))
+                elif repeated and own_no:
+                    resolved.append(tool_result_entry(call, own_no))
+                elif repeated and (may_have_run or (by_application and without_id)):
+                    resolved.append(tool_result_entry(call, INTERRUPTED))
+                elif repeated and empty_id and reasons:
+                    resolved.append(tool_result_entry(call, refused_in_step(reasons)))
+                elif repeated and empty_id and not denied:
+                    resolved.append(tool_result_entry(call, call_again(call.name)))
+                elif repeated and call.id not in unclear:
                     # A repeated id cannot say which decision answers which
-                    # call, so none of the step's gated calls runs (G-392).
-                    self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
-                    resolved.append((index, tool_result_entry(call, REPEATED_CALL_ID)))
-                elif unsupplied is not None and unsupplied(call.name, call.id, approval_id):
-                    # Listed by the mode, supplied by nothing (G-472 E2): its
-                    # one outcome, whatever was decided; it never runs.
-                    self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
-                    resolved.append((index, tool_result_entry(call, NOT_OFFERED_RESULT)))
+                    # call, so none of the step's gated calls runs.
+                    resolved.append(tool_result_entry(call, not_run(REPEATED_CALL_ID)))
+                elif _not_supplied(asked_row, call.id):
+                    # Nothing supplied its tool when the question was stored, so
+                    # nobody could know what it would do: it never runs, whatever
+                    # was decided.
+                    asked_for = approval_id is not None and not may_have_run
+                    said = NOT_OFFERED_RESULT if asked_for else not_run(NOT_OFFERED_RESULT)
+                    resolved.append(tool_result_entry(call, said))
                 elif deny_only and decision is not None and decision["approved"]:
-                    # A step with no offer record the harness can verify can
-                    # only be denied: an approval on it never runs its call.
-                    self._tool_decision(ToolDenied, live, run_id, call, declared, "policy")
-                    resolved.append((index, tool_result_entry(call, UNVERIFIABLE_RESULT)))
+                    # Its step can only be denied: a yes never runs its call.
+                    resolved.append(tool_result_entry(call, not_run(UNVERIFIABLE_RESULT)))
                 elif decision is not None and decision["approved"] and call.id in unusable:
-                    resolved.append(
-                        (
-                            index,
-                            tool_result_entry(
-                                call,
-                                f"Not run: the arguments for {call.name} are not a JSON object.",
-                            ),
-                        )
-                    )
+                    event = None
+                    said = not_run(f"Not run: the arguments for {call.name} are not a JSON object.")
+                    resolved.append(tool_result_entry(call, said))
+                elif (
+                    may_have_run
+                    and decision is not None
+                    and decision["approved"]
+                    and call.id in ambiguous
+                ):
+                    # Not run here, but the application may have run it.
+                    resolved.append(tool_result_entry(call, INTERRUPTED))
                 elif decision is not None and decision["approved"] and call.id in ambiguous:
-                    # Stored by 0.5.2 or earlier with no marker. Not run, and
-                    # recorded without arguments; the model is told to call
+                    # The stored step does not show that the reply asked for this
+                    # call (ambiguous_calls). Not run; the model is told to call
                     # again, and a new call is a new approval for the person.
-                    cleared = ToolCallInput(
-                        id=call.id, name=call.name, arguments={}, result_id=call.result_id
-                    )
-                    self._tool_decision(
-                        ToolApprovalExpired, live, run_id, cleared, declared, "policy"
-                    )
-                    resolved.append(
-                        (index, tool_result_entry(cleared, _approval_expired(call.name)))
-                    )
+                    event = (ToolApprovalExpired, "policy")
+                    if by_application:
+                        # No outcome is stored for it below, so it is told here.
+                        event = None
+                        declared = _offered(bounded, call.name)
+                        self._tell(ToolApprovalExpired, live, run_id, call, declared, "policy")
+                    resolved.append(tool_result_entry(call, not_run(_approval_expired(call.name))))
                 elif decision is not None and decision["approved"]:
-                    # WRITE-AHEAD (G-387 round 15): the started row first, in
-                    # one write with the check that the call is still open. A
-                    # superseding row recorded before it has denied the call,
-                    # so it does not run; one recorded after it leaves the
-                    # call answered-in-progress, and its result below pairs to
-                    # it wherever it lands.
-                    refused = self._start_call(thread, run_id, position, row, approval_id, index)
-                    if refused is not None:
-                        # Not the call the person was shown, no longer open,
-                        # or denied since: never run, and this its one
-                        # outcome unless it has one already (left out below).
-                        if refused != NOT_THE_APPROVED_CALL:
-                            self._tool_decision(ToolDenied, live, run_id, call, declared, "person")
-                        resolved.append((index, tool_result_entry(call, refused)))
-                        continue
-                    self._tool_decision(ToolApproved, live, run_id, call, declared, "person")
-                    entry, ran = self._run_approved(bounded, call)
-                    if ran:
-                        # Only a call that was invoked is reported as called;
-                        # one refused instead (not offered, not authorized) is
-                        # not.
+                    try:
+                        now = self._mode_now(live, began)
+                        available = self._allowed_now(
+                            live,
+                            now,
+                            self._in_mode(live, now, bounded, tool_names, plan_tools),
+                            call.name,
+                        )
+                        refuses = partial(
+                            self._mode_refuses,
+                            live,
+                            began,
+                            bounded,
+                            tool_names,
+                            call.name,
+                            approved=True,
+                            plan_tools=plan_tools,
+                        )
+                        tells = partial(
+                            self._tell,
+                            ToolApproved,
+                            live,
+                            run_id,
+                            call,
+                            _offered(bounded, call.name),
+                            "person",
+                        )
+                        entry, invoked, started, by = self._start_and_run(
+                            live, available, call, approval_id, step, run_id, run, refuses, tells
+                        )
+                        event = None if started else (ToolDenied, by)
+                    except _RunStopped:
+                        stopped = True
+                        break
+                    except Exception as error:  # noqa: BLE001 - raised below, once the rest is stored
+                        failure = error
+                        break
+                    if started:
+                        underway.append(call)
+                    if invoked:
+                        # Only a call that was invoked is reported as called.
                         called.append(call.name)
-                    resolved.append((index, entry))
+                    resolved.append(entry)
+                elif decision is None and may_have_run:
+                    if approval_id is not None:
+                        unanswered.add(approval_id)
+                    resolved.append(tool_result_entry(call, INTERRUPTED))
                 elif decision is None:
-                    self._tool_decision(ToolDenied, live, run_id, call, declared, "person")
-                    resolved.append(
-                        (index, tool_result_entry(call, "No approval response provided"))
-                    )
+                    event = (ToolDenied, "person")
+                    resolved.append(tool_result_entry(call, "No approval response provided"))
                 else:
-                    self._tool_decision(ToolDenied, live, run_id, call, declared, "person")
+                    event = (ToolDenied, "person")
                     resolved.append(
-                        (
-                            index,
-                            tool_result_entry(
-                                call, decision["reason"] or "User denied tool execution"
-                            ),
-                        )
+                        tool_result_entry(call, decision["reason"] or "User denied tool execution")
                     )
 
-            def answer_row(
-                rows: list[dict[str, Any]], positions: list[int]
-            ) -> list[dict[str, Any]] | None:
-                # Read in the answer's own write. EXACTLY ONE STORED OUTCOME
-                # PER CALL (G-387 round 15): every result the step already
-                # holds is left out (its earlier results, and a denial a
-                # superseding row gave a call meanwhile).
-                at = _at_position(rows, positions, position)
-                every = [*results, *(entry for _, entry in resolved)]
-                if at is not None:
-                    every.extend(
-                        _never_started(
-                            rows,
-                            at,
-                            {index for index, _ in resolved},
-                            unsupplied,
-                        )
+                if not invoked and approval_id in earlier and decision and decision["approved"]:
+                    # Its first approval was recorded by an earlier version with no
+                    # record of its start, so it may have run: nothing here says it was not.
+                    resolved[-1] = tool_result_entry(call, INTERRUPTED)
+                began_here.append(started or invoked)
+                told_as.append(None if resolved[-1]["result"] == INTERRUPTED else event)
+
+            left_out = False
+            # The places of the outcomes that were stored.
+            settled_here: list[int] = []
+
+            def outcomes(entries: list[ThreadMessage]) -> list[dict[str, Any]]:
+                # Judged on the rows this one is written after. While a call ran,
+                # another turn may have started or answered another call of the
+                # step, or a person decided one nobody had: what was made here for
+                # such a call is not its outcome.
+                nonlocal left_out, settled_here
+                decided = decided_since(entries, step)
+                still = [
+                    call
+                    for call in open_calls(entries, step)
+                    if call[2] in decisions or call[2] not in decided
+                ]
+                made: list[tuple[int, dict[str, Any], bool]] = []
+                for place, (row, approval_id, entry, ours) in enumerate(
+                    zip(
+                        calls,
+                        approval_ids,
+                        resolved,
+                        began_here,
+                        strict=failure is None and not stopped,
                     )
-                entries = new_results(rows, at, every) if at is not None else every
-                row = tool_result_row(entries, list(decisions.values()))
-                if superseded:
-                    row[SUPERSEDED] = {
-                        "approval_ids": list(
-                            dict.fromkeys(approval for approval in approval_ids if approval)
+                ):
+                    if (
+                        entry["result"] == INTERRUPTED
+                        and approval_id not in unanswered
+                        and (
+                            approval_id is not None
+                            or copies.get((step, call_told(row))) is not False
                         )
+                    ):
+                        # Not stored: the call's own result may still come. Only a changed
+                        # copy of a waiting call gets this text, and a call whose question
+                        # nobody answered and whose tool takes no approval now. A later
+                        # result of the application's is read in its place.
+                        continue
+                    answer = decisions.get(approval_id) if approval_id is not None else None
+                    # A person's no is the call's outcome also when the application
+                    # recorded a result for the call while another one ran.
+                    refused = (
+                        answer is not None
+                        and not answer["approved"]
+                        and entry["result"] == (answer["reason"] or "User denied tool execution")
+                        and refusal_not_stored(entries, step, entry)
+                    )
+                    waits = (row["id"], row["name"], approval_id) in still
+                    if not (ours or waits or refused):
+                        left_out = True
+                        continue
+                    made.append((place, entry, ours or approval_id in decisions))
+                # When another round follows, a person may still decide the others.
+                kept = [entry for _, entry, settled in made if settled or not left_out]
+                settled_here = [place for place, _, settled in made if settled or not left_out]
+                if not kept:
+                    return []
+                # A yes stored before its question is no answer to it, and the step that
+                # asks it can stand before this row by now.
+                own = own_approvals_of(entries, step)
+                told = [
+                    each
+                    for each in decisions.values()
+                    if not each["approved"] or each["approval_id"] in own
+                ]
+                return [
+                    {
+                        **tool_result_row([*results, *kept], told),
+                        # Marked with the step it answers: a step with tool
+                        # calls written while these calls ran must not take
+                        # their results.
+                        ANSWERS_STEP: {"position": step},
                     }
-                if not row["tool_results"] and not row["tool_approval_responses"]:
-                    return None
-                return [answering_step(row, position) if row["tool_results"] else row]
+                ]
 
-            _record_in_run(thread, [], run_id, answer_row)
-            return bounded
+            try:
+                live.thread()._append(outcomes, run_id, _BY_HARNESS)
+                # Told once it is stored, and only of the calls it is stored for.
+                for place in settled_here:
+                    if (tell := told_as[place]) is not None:
+                        denied_call = _stored_call(calls[place])
+                        declared = _offered(bounded, denied_call.name)
+                        self._tell(tell[0], live, run_id, denied_call, declared, tell[1])
+            except Exception:
+                if failure is None:
+                    raise
+            if failure is not None:
+                raise failure
+            # A decision given meanwhile is acted on now.
+            return resolve(live, bounded, judged) if left_out and not stopped else bounded
 
-        wait = options.get("lock_wait", _RESOLUTION_WAIT_SECONDS)
-        resolving = _RESOLVING.get() or {}
-        token = _RESOLVING.set({**resolving, session.key(): (seconds, wait)})
+        options = self._settings(session)
+        token = _CARRYING_OUT.set(_CARRYING_OUT.get() | {session.key()})
         try:
-            return session.lock(resolve, seconds, wait)
-        finally:
-            _RESOLVING.reset(token)
-
-    @staticmethod
-    def _start_call(
-        thread: Thread,
-        run_id: str,
-        position: int,
-        call: Mapping[str, Any],
-        approval_id: str | None,
-        index: int,
-    ) -> str | None:
-        """Record the started row for the call at ``index`` of the step at
-        thread ``position`` (G-387 round 15), in one write with the check
-        that the call is still open (no outcome among the rows its step owns,
-        not started already). None when it started; else, writing nothing,
-        the call's one outcome, which says why it must not run:
-        :data:`START_DENIED` when the decision that stands is a denial
-        (G-387 round 17), else :data:`NOT_THE_APPROVED_CALL`."""
-        started: list[bool] = []
-        denied: list[str] = []
-
-        def row_for(
-            rows: list[dict[str, Any]], positions: list[int]
-        ) -> list[dict[str, Any]] | None:
-            at = _at_position(rows, positions, position)
-            if at is None or index in started_calls(rows, at):
-                return None
-            if index in call_results(step_calls(rows[at]), owned_rows(rows, at)):
-                return None
-            # Its own request must BIND it (item 7): the tool name and the
-            # arguments the person was shown, as stored and as held here.
-            own: Mapping[str, Any] | None = next(
-                (r for r, c in step_requests(rows, at) if c == index), None
+            return session.lock(
+                resolve,
+                options.get("lock_ttl", _RESOLUTION_LOCK_SECONDS),
+                options.get("lock_wait", _RESOLUTION_WAIT_SECONDS),
             )
-            if own is None and not _dicts_of(rows[at].get("tool_approval_requests")):
-                own = {}  # 0.1.0: the requests are rows of their own, unbound
-            if own is None or not binds(own, step_calls(rows[at])[index], call.get("arguments")):
-                return None
-            # And its approval must still STAND (G-387 round 16): a denial
-            # recorded by any channel since the resolver read its decisions
-            # (a host's raw row while an earlier call ran) refuses it here,
-            # in the same write as the started row, so it never runs.
-            standing = standing_decisions(rows).get(approval_id or "")
-            if approval_id is not None and (standing is None or standing["approved"] is not True):
-                if standing is not None:
-                    denied.append(START_DENIED)
-                return None
-            started.append(True)
-            return [started_row(call, approval_id or "", position)]
+        finally:
+            _CARRYING_OUT.reset(token)
 
-        _record_in_run(thread, [], run_id, row_for)
-        if started:
-            return None
-        return denied[0] if denied else NOT_THE_APPROVED_CALL
+    def _tell(
+        self,
+        kind: type[ToolApproved | ToolDenied | ToolApprovalExpired],
+        session: Session,
+        run_id: str,
+        call: ToolCallInput,
+        tool: HarnessTool | None,
+        decided_by: str,
+    ) -> None:
+        """The event of what became of a waiting call. One whose stored arguments
+        cannot be digested is told of with none."""
+        known = call if _digestible(call.arguments) else replace(call, arguments={})
+        self._tool_decision(kind, session, run_id, known, tool, decided_by)
 
     @staticmethod
-    def _unresolved(
-        session: Session, mode: AgentMode, stored: list[dict[str, Any]] | None = None
-    ) -> _Unresolved | None:
-        """The gated calls of the last tool-calling turn that have no result
-        yet, each with the approval id of its OWN request (or None), the
-        results the turn already has (one per call, in call order), and
-        whether the turn repeats a call id (G-392).
+    def _replaced(
+        messages: list[ThreadMessage], mode: AgentMode
+    ) -> list[tuple[int, list[tuple[dict[str, Any], str]]]]:
+        """The gated calls of earlier steps a later step replaced, with no result yet."""
+        return replaced_steps(messages, mode.needs_approval)
 
-        Results are matched to calls BY POSITION (G-387 round 13), never
-        through a map keyed by call id: a gated call that shares its id with
-        an ungated call that already ran is still pending, so a resume denies
-        it and a runner start ends it with its own approval."""
-        rows = session.thread().rows() if stored is None else stored
-        view = thread_view(rows)
+    @staticmethod
+    def _unresolved(messages: list[ThreadMessage], mode: AgentMode) -> _Unresolved | None:
+        """The gated calls of the last tool-calling turn that have no result
+        yet, each with the approval id of its OWN request (or None), and
+        whether the turn repeats a call id. See :data:`_Unresolved`."""
+        rows = [entry.message for entry in messages]
+        view = thread_view(rows, messages)
         index = next(
             (
                 i
@@ -2506,135 +2736,238 @@ class AgentRuntime:
         if index is None:
             return None
 
-        assistant = view[index]
-        # The same step as stored: its results are read from the stored rows,
-        # which the view folds by call id.
-        at = last_tool_step(rows)
-        if at is None:  # never: the view's step is the stored one (G-408)
+        # A superseded step is answered by the replaced-step denials, never
+        # resolved.
+        if last_step_superseded(messages):
             return None
-        answered = call_results(assistant["tool_calls"], step_rows(rows, at))
-        results = [answered[i] for i in sorted(answered)]
-        # Which decision counts comes from the stored rows, the FIRST recorded
-        # for an approval id standing; the view folds later over earlier. A
-        # decision applies ONLY to the step whose approvals were requested,
-        # selected by the one rule every decision reader uses (G-397): when
-        # the step this resolves is not that step (a row recorded after the
-        # park ended it), none of its calls is acted on as decided.
-        decisions = first_decisions(rows) if requested_step(rows) == at else {}
-        # Each request paired with its own call by position, never through a
-        # map keyed by call id, where the last request under a repeated id
-        # would answer every call carrying it (G-392); and never with a call
-        # the step ran at once (G-387 round 13).
-        # Only the requests this step asked FIRST (G-408): a copy repeating
-        # an earlier step's approval id asks for nothing.
-        stored_pairs = step_requests(rows, at)
-        requested: dict[int, str] = {
-            call: request["approval_id"]
-            for request, call in stored_pairs
-            if call is not None and isinstance(request.get("approval_id"), str)
-        }
-        if (
-            not _dicts_of(rows[at].get("tool_approval_requests"))
-            and (assistant["tool_approval_requests"])
-        ):
-            # Requests kept in rows of their own (0.1.0): paired on the view.
-            requested = {
-                call: request["approval_id"]
-                for request, call in paired_requests(assistant)
-                if call is not None
-            }
 
-        # A call that has a result is DONE, whatever its decision says. So is
-        # one the resolver STARTED (G-387 round 15): running, or interrupted,
-        # it may have run, and it never runs again. A call that needs nobody
-        # is not this method's to run.
-        busy = started_calls(rows, at)
-        pending = [
-            (row, requested.get(index), index)
+        assistant = view[index]
+        # Decisions from every tool result row after the turn, and results
+        # from the turn's whole segment. Each result is paired with its own call by
+        # position, so every call keeps its own outcome, gated or not, also when
+        # calls share an id.
+        _, decisions = step_answers(rows, messages)
+        results = last_step_results(messages)
+        # Each request is paired with its own call by position, so a request
+        # answers only the call it was issued for, also when calls share an id.
+        # Only the requests this step asked FIRST: a later row repeating an
+        # approval id (a copy of the paused step) asks for nothing.
+        own = own_approvals(messages)
+        requested = {
+            index: approval_id
+            for index, approval_id in asked_calls(assistant, results).items()
+            if approval_id in own
+        }
+
+        # A call that has a result is DONE, whatever its decision says. A call that
+        # needs nobody is not this method's to run. A call the harness recorded
+        # as started may have run: it is not started here, and gets no stored
+        # outcome here; the replay answers it "interrupted" until its own result
+        # lands.
+        step = step_position(messages)
+        started = started_calls(messages)
+        # A call whose approval an earlier version recorded with no record of its
+        # start, and a call of a tool taking no approval in a step the harness
+        # ran, may have run: neither gets a stored outcome here.
+        closed = calls_that_may_have_run(messages)
+        stored_step = next(entry for entry in messages if entry.position == step)
+        waiting = [
+            index
             for index, row in enumerate(assistant["tool_calls"])
-            if index not in answered
-            and index not in busy
-            and (index in requested or mode.needs_approval(row["name"]))
+            if index not in results
+            and (step, row["id"], row["name"]) not in started
+            and (step, index) not in closed
+        ]
+        # The harness asks about each call that needs a person and runs the others at
+        # once. Only with a question under another id for each call of the step that has
+        # none, also one that is done, was a person asked about each, and none ran
+        # without a yes.
+        unasked = len(assistant["tool_calls"]) - len(requested)
+        ran = ran_without_asking(stored_step, assistant) and not (
+            stored_step.harness
+            and (
+                questions_that_name_no_call(assistant, own) == unasked
+                or (lost_its_question(stored_step, assistant) and not decisions)
+            )
+        )
+        copies = {} if stored_step.harness else copies_of_waiting_calls(messages)
+        pending = [
+            (assistant["tool_calls"][index], requested.get(index))
+            for index in waiting
+            if index in requested
+            or (step, call_told(assistant["tool_calls"][index])) in copies
+            or (not ran and mode.needs_approval(assistant["tool_calls"][index]["name"]))
         ]
 
         if not pending:
             return None
 
         return (
-            [row for row, _, _ in pending],
-            results,
+            [row for row, _ in pending],
+            repeatable_results(stored_step.message, [results[i] for i in sorted(results)]),
             decisions,
-            [approval_id for _, approval_id, _ in pending],
-            approval_tool_scope(rows),
-            ambiguous_calls(assistant),
+            [approval_id for _, approval_id in pending],
+            approval_tool_scope(rows, messages),
+            ambiguous_calls(
+                assistant,
+                next(row.message for row in messages if row.position == step).get(
+                    "additional_content"
+                ),
+            ),
             repeats_call_ids(assistant),
-            [index for _, _, index in pending],
+            step,
         )
 
     @classmethod
-    def _run_approved(
-        cls, offered: Sequence[HarnessTool], call: ToolCallInput
-    ) -> tuple[dict[str, Any], bool]:
-        """Run a call a person approved, or record why it could not run, and
-        say whether it was invoked.
+    def _start_and_run(
+        cls,
+        live: Session,
+        offered: Sequence[HarnessTool],
+        call: ToolCallInput,
+        approval_id: str | None,
+        step: int,
+        run_id: str,
+        run: RunContext,
+        mode_refuses: Callable[[], str | None],
+        tells: Callable[[], None],
+    ) -> tuple[dict[str, Any], bool, bool, str]:
+        """Record that the approved call is starting, then run it, and say whether
+        it was invoked, whether the start was recorded here, and who refused a
+        call that did not start. ``tells`` is called between the two.
 
-        Recorded rather than raised. Resolution runs at the start of every
-        send(), so a call that raises here, because its tool is no longer
-        offered to this run or the authorizer now refuses it, would raise again
-        on every later send(), and the session could never move on. The approval
-        stands, but the call does not run.
+        The decision that STANDS for its approval is read again at this
+        moment: a denial recorded since the resume read its history refuses
+        the call, and so does a message that replaced the step. The write-ahead row comes first, so a call whose result the
+        store then fails to record reads interrupted, and a later turn that reads
+        this row does not start it.
+
+        The call policy is asked before that, outside the store's lock. An error
+        of it ends the run: nothing is stored for the call, and its approval stays.
+        The mode is read again after it, in the step that stores the start.
+
+        A call that does not run is recorded rather than raised. Resolution runs
+        at the start of every send(), so a call that raises here, because its
+        tool is no longer offered to this run, would raise again on every later
+        send(), and the session could never move on. The approval stands, but the
+        call does not run.
         """
-        if not any(tool.name == call.name for tool in offered):
-            return (
-                tool_result_entry(call, f"Not run: {call.name} is not available to this run."),
-                False,
-            )
+        if not any(candidate.name == call.name for candidate in offered):
+            return tool_result_entry(call, _not_available(call.name)), False, False, "policy"
+        refusal, by, arguments = NOT_OPEN, "policy", _for_the_tool(call)
+        tool, allowed = (None, None) if arguments is None else _ask_the_policy(offered, call)
 
-        try:
-            return cls._invoke(offered, call), True
-        except HarnessError as error:
-            if harness_code(error) == "call_not_authorized":
-                return (
-                    tool_result_entry(
-                        call, f"Not run: this call to {call.name} is not authorized."
-                    ),
-                    False,
-                )
-            raise
+        def start(messages: list[ThreadMessage]) -> dict[str, Any] | None:
+            nonlocal refusal, by
+            if run.ledger._stopped(run.budget):
+                raise _RunStopped
+            if (step, call.id, call.name) in started_calls(messages) or not is_open(
+                messages, step, approval_id
+            ):
+                # Another worker started or answered it since this one read the
+                # history. Its own result is its outcome; nothing is stored here.
+                refusal = INTERRUPTED
+                return None
+            _, standing = step_answers([entry.message for entry in messages], messages)
+            if said := unclear_answers(messages, step, standing).get(call.id):
+                # Something stored since makes it unclear whether the call may run.
+                refusal = said
+                return None
+            now = standing.get(approval_id, {}) if approval_id is not None else {}
+            at = next(i for i, entry in enumerate(messages) if entry.position == step)
+            replaced: str | None = None
+            if superseded_at(messages, at) != -1:
+                # The conversation went on since: the call reads what replaced_steps says.
+                replaced = REPLACED_BY_LATER_STEP if messages[at].harness else INTERRUPTED
+            if approval_id is None or now.get("approved") is not True:
+                if not now and approval_id is not None and replaced is not None:
+                    # Behind a later step with tool calls only that step's answers were read.
+                    # A no to this call, stored before it, is still what the model reads.
+                    # One stored before this call's own step is about an earlier question.
+                    refusal = replaced
+                    since = [entry for entry in messages if entry.position > step]
+                    now = _standing_decisions(since).get(approval_id, {})
+                if now and now["approved"] is not True:
+                    # A person said no since: the model reads that, as for any no.
+                    refusal, by = now["reason"] or "User denied tool execution", "person"
+                return None
+            if replaced is not None:
+                refusal = replaced
+                return None
+            if messages[at].harness and not _is_the_asked_call(
+                messages[at].message, approval_id, call
+            ):
+                refusal = NOT_THE_APPROVED_CALL
+                return None
+            if said := mode_refuses():
+                refusal = said
+                return None
+            if arguments is None or allowed is None:
+                refusal = _not_copied(call.name)
+                return None
+            if not allowed:
+                refusal = f"Not run: this call to {call.name} is not authorized."
+                return None
+            return started_row(call.id, call.name, approval_id, step)
+
+        recorded = cls._start_call(live.thread(), start, run_id)
+        if not recorded or arguments is None or tool is None:
+            return tool_result_entry(call, refusal), False, False, by
+        tells()
+        return (*cls._run_approved(tool, call, arguments), True, "person")
 
     @staticmethod
-    def _invoke(offered: Sequence[HarnessTool], call: ToolCallInput) -> dict[str, Any]:
-        tool = next((candidate for candidate in offered if candidate.name == call.name), None)
+    def _start_call(
+        thread: Thread,
+        start: Callable[[list[ThreadMessage]], dict[str, Any] | None],
+        run_id: str,
+    ) -> bool:
+        """Store the start of an approved call, or nothing, and say which."""
+        return thread._record_start(start, run_id)
 
-        if tool is None:
-            raise HarnessError.tool_not_available(
-                call.name, [candidate.name for candidate in offered]
-            )
-
+    @classmethod
+    def _run_approved(
+        cls, tool: HarnessTool, call: ToolCallInput, arguments: dict[str, Any]
+    ) -> tuple[dict[str, Any], bool]:
+        """Run a call a person approved, whose start is stored, and say it was invoked."""
         try:
-            renew_turn_leases()  # before each tool (A10)
-            result = tool.handle(dict(call.arguments))
+            return cls._invoke(tool, call, arguments), True
+        except HarnessError as error:
+            # The policy was asked before the start, so this is the tool's own error.
+            return tool_result_entry(
+                call, what_a_tool_said(f"The tool failed: {_text_of(error)}")
+            ), True
+
+    @staticmethod
+    def _invoke(
+        tool: HarnessTool, call: ToolCallInput, arguments: dict[str, Any]
+    ) -> dict[str, Any]:
+        try:
+            renew_turn_leases()  # before each tool
+            result = tool.handle(arguments)
         except HarnessError as error:
             # A refused call propagates. A refusal fed back to the model reads
             # as a retryable failure, which is the opposite of a guard.
             if harness_code(error) == "call_not_authorized":
                 raise
 
-            return tool_result_entry(call, f"The tool failed: {_text_of(error)}")
+            return tool_result_entry(call, what_a_tool_said(f"The tool failed: {_text_of(error)}"))
         except Exception as error:  # noqa: BLE001 - a tool is someone else's code
             # A failed tool is a RESULT, not a crashed run: the model can often
             # recover, and losing the whole turn to one bad call is worse.
-            return tool_result_entry(call, f"The tool failed: {_text_of(error)}")
+            return tool_result_entry(call, what_a_tool_said(f"The tool failed: {_text_of(error)}"))
 
-        # A result that cannot be recorded is the tool's failure too, written
-        # down as exactly the refusal (the value never kept). Escaping here
-        # would leave every call resolved before it unrecorded, to run again
-        # on the next resume.
+        # Copied once to the plain data a store keeps: only the copy is recorded.
         try:
-            text = _result_text(result)
-        except _ResultRefused as refused:
-            return tool_result_entry(call, refused.text)
-        return tool_result_entry(call, text)
+            stored = stored_form(result)
+            if not agrees(result, stored):
+                refused = str(HarnessError.inconsistent_host_value(TOOL_RESULT))
+                return tool_result_entry(call, refused)
+            text = stored if isinstance(stored, str) else json.dumps(stored)
+            return tool_result_entry(call, what_a_tool_said(text))
+        except Exception:  # noqa: BLE001 - what a tool returns is someone else's object
+            # The tool ran, so the run goes on and the model is told so. The
+            # error is not shown: it can quote what the tool returned.
+            return tool_result_entry(call, UNWRITABLE_RESULT)
 
     @staticmethod
     def _assert_document(schema: dict[str, Any], response: LlmResponse) -> None:
@@ -2716,8 +3049,8 @@ class AgentRuntime:
 
 #: What :meth:`AgentRuntime._unresolved` finds: the open calls, the results
 #: the step has, the decisions, each open call's approval id, the tool scope,
-#: the ambiguous call ids, whether the step repeats an id, and each open
-#: call's index in its step.
+#: the ambiguous call ids, whether the step repeats an id, and the step's
+#: position in the thread.
 _Unresolved = tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -2726,22 +3059,22 @@ _Unresolved = tuple[
     tuple[list[str], bool] | None,
     set[str],
     bool,
-    list[int],
+    int,
 ]
 
 
-def _dicts_of(value: object) -> list[dict[str, Any]]:
-    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
-
-
-def _step_position(thread: Thread, rows: Sequence[Mapping[str, Any]]) -> int:
-    """The thread POSITION of the last step with tool calls in ``rows`` (as
-    :meth:`Thread.rows` read them), or 0."""
-    at = last_tool_step(rows)
-    if at is None:
-        return 0
-    entries = thread.messages()
-    return entries[at].position if at < len(entries) else 0
+def _user_row(prompt: str, attachments: Sequence[object]) -> dict[str, Any]:
+    """A turn's message as the thread keeps it. With attachments, the shape
+    prism-ai-core's UserMessage.to_dict() writes: the media parts, then the
+    turn's own text as a trailing text part, which from_dict() strips back off."""
+    if not attachments:
+        return {"type": "user", "content": prompt}
+    return {
+        "type": "user",
+        "content": prompt,
+        "additional_content": [*attachments, {"text": prompt}],
+        "additional_attributes": {},
+    }
 
 
 def _at_position(
@@ -2753,6 +3086,25 @@ def _at_position(
         if stored == position and index < len(rows):
             return index if step_calls(rows[index]) else None
     return None
+
+
+def _row_at(
+    rows: Sequence[dict[str, Any]], held: Sequence[ThreadMessage], position: int
+) -> list[dict[str, Any]]:
+    """The row at thread ``position``, alone, as every reader takes it."""
+    return [row for row, entry in zip(rows, held, strict=True) if entry.position == position]
+
+
+def _approved_waiting(entries: list[ThreadMessage]) -> bool:
+    """Whether a call of the last step has a person's yes and has not started."""
+    position = step_position(entries)
+    if not position or last_step_superseded(entries):
+        return False
+    _, decisions = step_answers([entry.message for entry in entries], entries)
+    return any(
+        approval_id is not None and decisions.get(approval_id, {}).get("approved") is True
+        for _, _, approval_id in open_calls(entries, position)
+    )
 
 
 #: The one outcome of an open call of a resumed step whose tool the mode
@@ -2767,26 +3119,25 @@ UNVERIFIABLE_RESULT = (
 )
 
 
-def _only_deniable(rows: list[dict[str, Any]]) -> bool:
-    """Whether the paused step in ``rows`` can only be denied: it has no
-    record the harness can verify of what was offered when it parked (no
-    record on a host row or a row with no recorded names, a record that
-    cannot be read, or one that contradicts the row's recorded names)."""
-    scope = approval_tool_scope(rows)
-    if scope is None:
-        return False
-    parked = unsupplied_at_park(rows)
-    return (
-        parked == EVERY_CALL_UNSUPPLIED
-        or (parked is None and scope[1])
-        or (not scope[1] and park_record_contradicts(rows, scope[0]))
+def _only_deniable(row: list[dict[str, Any]]) -> bool:
+    """Whether the waiting step (its row alone) can only be denied: its record
+    of what was supplied when it was stored cannot be read, or contradicts the
+    names recorded beside it. A step without a record is not one of these."""
+    if unsupplied_at_park(row) == EVERY_CALL_UNSUPPLIED:
+        return True
+    names = row[0].get("harness_tool_names") if row else None
+    return isinstance(names, list) and park_record_contradicts(
+        row, [name for name in names if isinstance(name, str)]
     )
 
 
-def _judged_step(rows: list[dict[str, Any]]) -> tuple[int | None, dict[str, Any] | None]:
-    """The paused step in ``rows`` a resume judges: its place and its row."""
-    at = requested_step(rows)
-    return at, (rows[at] if at is not None else None)
+def _not_supplied(row: list[dict[str, Any]], call_id: str) -> bool:
+    """Whether nothing supplied the tool of this call when the waiting step (its
+    row alone) was stored. An id several calls share names them all."""
+    parked = unsupplied_at_park(row)
+    if parked == EVERY_CALL_UNSUPPLIED:
+        return True
+    return isinstance(parked, list) and any(call_id == named for named, _ in parked)
 
 
 def _denies(work: _Unresolved | None) -> bool:
@@ -2855,86 +3206,6 @@ def _plain_text(value: Any) -> Any:
     if value is None:
         return None
     return exact_text(value, TOOL_CALL)
-
-
-#: A tool's result that JSON cannot hold: the call fails, nothing of it kept.
-UNSERIALISABLE_RESULT = "The tool's result could not be serialised, so it was not recorded."
-
-
-def _result_text(result: Any) -> str:
-    """A tool's result as it is recorded: its stored form, a string as it
-    is and anything else as its JSON text. A result JSON cannot hold, or
-    whose own reads disagree with its stored form, raises
-    :class:`_ResultRefused`, and the call's outcome is exactly that refusal;
-    the value is never kept."""
-    try:
-        stored = stored_form(result)
-    except (TypeError, ValueError, RecursionError):
-        raise _ResultRefused(UNSERIALISABLE_RESULT) from None
-    if not agrees(result, stored):
-        raise _ResultRefused(str(HarnessError.inconsistent_host_value(TOOL_RESULT)))
-    return stored if isinstance(stored, str) else json.dumps(stored)
-
-
-class _ResultRefused(Exception):
-    """A tool's result that is not recorded: ``text`` is its outcome."""
-
-    def __init__(self, text: str) -> None:
-        super().__init__(text)
-        self.text = text
-
-
-#: Whether a paused call (its tool's name, its id, its approval id) is NOT
-#: OFFERED: its tool unsupplied when its step parked, or now (G-472 E2, G-493).
-Unsupplied = Callable[[str, "str | None", "str | None"], bool]
-
-
-def _never_started(
-    rows: Sequence[Mapping[str, Any]],
-    at: int,
-    answering: Collection[int],
-    unsupplied: Unsupplied | None,
-) -> list[dict[str, Any]]:
-    """The one outcome of each call of the step at ``at`` that no request
-    asks about (it needed nobody) and that has neither a started row nor an
-    outcome, nor one being written now (``answering``), recorded with the
-    resolution (G-387 round 17): :data:`INTERRUPTED_RESULT`, on any step.
-
-    The ABSENCE of a started row never proves a call did not run (G-387
-    round 18, A21): the published 0.5.x line wrote none for an ungated call,
-    so a call it was running when its worker died has none either, and a
-    host's step may have been run by the host. "Not run" is said only by the
-    write that knows it (:meth:`AgentRuntime._not_started`, when the started
-    write failed), never inferred here; a false "not run" would stand as the
-    call's one outcome and invite the model to run a side effect again.
-
-    The one exception (G-387 round 18, G-472 E2): a call to a tool the mode
-    lists but nothing supplies to the session (or the authorizer refuses)
-    could never have run, so it is answered :data:`NOT_OFFERED_RESULT`.
-    """
-    calls = step_calls(rows[at])
-    requested = {call for _, call in step_requests(rows, at) if call is not None}
-    done = set(call_results(calls, owned_rows(rows, at))) | set(started_calls(rows, at))
-    return [
-        tool_result_entry(
-            ToolCallInput(
-                id=str(call.get("id") or ""),
-                name=str(call.get("name") or ""),
-                arguments=usable_arguments(call.get("arguments")) or {},
-                result_id=call.get("result_id") if isinstance(call.get("result_id"), str) else None,
-            ),
-            NOT_OFFERED_RESULT
-            if unsupplied is not None
-            and unsupplied(
-                str(call.get("name") or ""),
-                call.get("id") if isinstance(call.get("id"), str) else None,
-                None,
-            )
-            else INTERRUPTED_RESULT,
-        )
-        for index, call in enumerate(calls)
-        if index not in requested and index not in done and index not in answering
-    ]
 
 
 def _awaiting(rows: Sequence[Mapping[str, Any]]) -> bool:
@@ -3065,13 +3336,6 @@ def _structured(response: AgentResponse, document: Any) -> StructuredAgentRespon
     )
 
 
-def _approval_expired(tool: str) -> str:
-    return (
-        f"Not run: the approval for {tool} was recorded by an earlier version and has expired. "
-        "Call the tool again if it is still needed, and the person will be asked to approve it again."
-    )
-
-
 def _offered(offered: Sequence[HarnessTool], name: str) -> HarnessTool | None:
     return next((tool for tool in offered if tool.name == name), None)
 
@@ -3081,124 +3345,223 @@ def record_approval(
 ) -> None:
     """Answer a pending approval, durably.
 
-    ``approved`` must be a ``bool`` and ``reason`` a string or None: each is
-    copied once to plain data here, and every check and the write use only
-    that copy (any other value raises ``TypeError``, with nothing written).
-
     The decision is RECORDED IN THE THREAD, not held anywhere else. Who may
     approve is the APPLICATION's decision, not this package's: the session is
     already scoped to a participant, so nobody can answer another participant's
     approval through it, but "this user may approve THIS action" is a question
     only the host can answer. Authorize before calling.
 
-    Nothing runs until the next resume, ``send(session, "")``, which acts on
-    every decision recorded by then and refuses any pending call still without
-    one. With several pending, record them all first. A new message instead,
-    or any row that supersedes the paused step (a later step with tool calls,
-    or an assistant or user row recorded outside the runs that own the
-    step), denies
-    its open calls, "Tool call was not run because a later step replaced it", whatever was
-    decided.
+    Nothing runs until the next ``send()``, which acts on every decision recorded
+    by then and refuses any pending call still without one. With several
+    pending, record them all first: an approve given after that is refused with
+    ``approval_not_pending`` and records nothing.
 
-    ``approval_id`` is :attr:`PendingApproval.id`, not the tool call id.
+    ``approval_id`` is :attr:`PendingApproval.id`, not the tool call id. A
+    decision for an id that was never asked is refused with
+    ``approval_not_pending`` and not recorded. A deny whose id differs from the asked one
+    only by spaces or invisible characters at its ends, or is written as another form of
+    the same number, counts for that question.
 
-    It must name an approval the session is waiting on (G-354). An id the run
-    never issued, or one already answered, raises ``approval_not_pending``
-    before anything is written.
+    ONLY ``True`` APPROVES. Any other value, also ``1`` or ``"yes"``, is a deny.
+
+    ANY DENY IS FINAL. Approving an approval that already has a deny is refused
+    with ``approval_not_pending`` and records nothing. A deny sent again records
+    nothing, and nor does an approve for one already approved; a deny after an
+    approve is recorded and revokes it. Once the approved call has started or has
+    its own result, a deny is refused with ``approval_not_pending`` and records
+    nothing: it comes too late to stop the call.
+
+    An approve recorded by an earlier version runs the call only in a step that
+    0.5.4 stored. In any other step the call may have run already and does not
+    run. Approving it again there is refused with
+    ``approval_not_pending`` and records nothing. Deny it with a reason instead.
     """
-    if type(approved) is not bool:
-        raise TypeError("approved must be a bool")
-    if reason is not None and not isinstance(reason, str):
-        raise TypeError("reason must be a string or None")
-    _record_decision(
-        session,
-        exact_text(approval_id, DECISION),
-        approved,
-        None if reason is None else checked_form(reason, DECISION),
-        _RESOLUTION_LOCK_SECONDS,
-        _RESOLUTION_WAIT_SECONDS,
+
+    approved = approved is True
+
+    def decision(entries: list[ThreadMessage]) -> dict[str, Any] | None:
+        taken: list[str] = []
+        refusal: HarnessError | None = None
+        for each in [approval_id] if approved else refused_questions(entries, approval_id):
+            try:
+                if takes_decision(entries, each, approved):
+                    taken.append(each)
+            except HarnessError as error:
+                refusal = error
+        if refusal is not None and not taken:
+            raise refusal
+        if taken:
+            # A decision the resuming turn could not act on at all is refused
+            # too: a child with no saved binding, or one too deep to run.
+            assert_decidable(session, _without_copied_rows(_as_read(entries)[0]))
+        given = [{"approval_id": each, "approved": approved, "reason": reason} for each in taken]
+        return tool_result_row([], given) if given else None
+
+    with outside_any_start():
+        run = session.run()
+    # A decision is never a runner start's own run: it reads the child's
+    # records as any other reader does, even from inside one.
+    with outside_any_start():
+        session.thread()._record_decision(decision, run["id"] if run else None)
+
+
+def _of_the_serving_model(
+    received: list[LlmToolCall], content: dict[str, Any], finish_reason: str
+) -> tuple[list[LlmToolCall], dict[str, Any]]:
+    """A reply's calls and content without the calls of a model that declined the
+    turn (an Anthropic ``fallback``): such a call never runs and is not stored.
+
+    :raises HarnessError: ``unreplayable_stored_content`` where the content does
+        not say which model made a call. A reply that ended its turn waits for no
+        tool, so where its content holds no call at all, its calls are left out.
+    """
+    declined, unplaced = calls_of_a_switched_reply(
+        content,
+        [{"id": call.id, "name": call.name, "arguments": call.arguments} for call in received],
+    )
+    if unplaced:
+        stop = content.get("stop_reason")
+        ended = (
+            stop == "end_turn"
+            if isinstance(stop, str)
+            else str(finish_reason).lower() in ("stop", "end_turn")
+        )
+        blocks = content["content_blocks"]
+        if not ended or any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks):
+            raise HarnessError.calls_of_two_models()
+        return [], content
+    if not declined:
+        return received, content
+    kept = [call for place, call in enumerate(received) if place not in declined]
+    return kept, without_declined_blocks(content)
+
+
+_RUN_STOPPED = (
+    "Not run: this run was stopped before this call was started. "
+    "Call the tool again if it is still needed."
+)
+
+
+#: A call the host's tool policy allowed when the step began, and no longer does.
+_POLICY_REVOKED = "Not run: this call needs approval, and the tool policy no longer allows it."
+
+
+def _not_available(name: str) -> str:
+    return f"Not run: {name} is not available to this run."
+
+
+def _needs_a_person(name: str) -> str:
+    return (
+        f"Not run: {name} now needs a person's approval. Call the tool again if it is still "
+        "needed, and the person will be asked."
     )
 
 
-def _record_decision(
-    session: Session,
-    approval_id: str,
-    approved: bool,
-    reason: str | None,
-    ttl_seconds: float,
-    wait_seconds: float,
-) -> None:
-    """The pending check and the write, together under the session lock.
+def _takes_no_approval(mode: AgentMode, name: str) -> bool:
+    """Whether ``mode`` offers the tool ``name`` and asks no approval for it."""
+    return ("*" in mode.tools or name in mode.tools) and not mode.needs_approval(name)
 
-    Apart, two decisions for one id (a double click, two reviewers, a retry
-    racing the original) would both pass the check and both be written. The
-    second now waits, finds the id answered, and is refused.
-    """
 
-    def write(live: Session) -> None:
-        rows = live.thread().rows()
-        # ANY DENY IS FINAL (G-401, decided by the owner: denial wins): a deny for an
-        # approval already approved but not yet acted on is recorded and
-        # revokes it; anything else for an answered id is refused.
-        revoking = (
-            not approved
-            and approval_id in decided_unresolved_ids(rows)
-            and first_decisions(rows).get(approval_id, {}).get("approved") is True
-        )
-        if approval_id not in pending_approval_ids(rows) and not revoking:
-            raise HarnessError.approval_not_pending(approval_id)
-        # A decision the resuming turn could not act on at all is refused
-        # here, with nothing written (G-387): a linked child with no saved
-        # binding, or one too deep to run.
-        assert_decidable(live, rows)
-        # No budget refuses a decision (G-387): acting on an approved call
-        # makes no provider call, so a resume with no steps or cost left acts
-        # on it and takes no model step. Only what the call itself cannot
-        # pass (its binding, depth, a call-level limit) is refused, when the
-        # resume runs it.
+def _stored_call(row: Mapping[str, Any]) -> ToolCallInput:
+    """A call of a stored step, as the readers give it."""
+    return ToolCallInput(
+        id=row["id"], name=row["name"], arguments=row["arguments"], result_id=row["result_id"]
+    )
 
-        run = live.run()
-        # A step whose call ids repeat cannot say which call a decision
-        # answers: every decision on it is recorded as a DENIAL with the
-        # G-392 text (G-387 round 13), as the PHP reference records it, so no
-        # reader (a plan, a later resume) ever reads one as approved.
-        tail = paused_approval_row(rows)
-        repeated = tail is not None and repeats_call_ids(tail)
 
-        # Fenced by the lock's lease (the PHP review's decision shape): a
-        # holder whose lease lapsed after its pending check writes nothing.
-        live.thread()._record_fenced(
-            [
-                tool_result_row(
-                    [],
-                    [
-                        {
-                            "approval_id": approval_id,
-                            "approved": False if repeated else approved,
-                            "reason": REPEATED_CALL_ID if repeated else reason,
-                        }
-                    ],
-                )
-            ],
-            run["id"] if run else None,
-        )
+def _starts(entry: ThreadMessage, position: int, call: ToolCallInput) -> bool:
+    """Whether ``entry`` is the harness's record that a call told as this one, of
+    the step at ``position``, started."""
+    started, mark = entry.message.get(STARTED_KEY), entry.message.get(ANSWERS_STEP)
+    return (
+        entry.harness
+        and isinstance(started, dict)
+        and isinstance(mark, dict)
+        and mark.get("position") == position
+        and (started.get("tool_call_id"), started.get("tool_name")) == (call.id, call.name)
+    )
 
-    # From inside a call the resolver is running on this very session (a
-    # tool recording a decision on its own session): the lock is the one the
-    # resolver holds, so wait only as long as the agent is CONFIGURED to, and
-    # refuse with a fixed text that names no key (G-387 round 16).
-    own = (_RESOLVING.get() or {}).get(session.key())
-    if own is not None:
-        ttl_seconds, wait_seconds = own
-    # A decision is never a runner start's own run: it reads the child's
-    # records by the provisional rule, even from inside one (G-387 round 11).
-    with outside_any_start():
-        try:
-            session.lock(write, ttl_seconds, wait_seconds)
-        except HarnessError as error:
-            if own is None or error.code != "session_locked":
-                raise
-            raise HarnessError(error.code, _OWN_SESSION_LOCKED) from None
+
+def _is_the_asked_call(
+    step: Mapping[str, Any], approval_id: str | None, call: ToolCallInput
+) -> bool:
+    """Whether the question under ``approval_id`` in the stored ``step`` is about
+    this call: the tool's name and the arguments the person was shown, as stored
+    and as they are about to run. One stored before a question named them is."""
+    calls = [
+        one
+        for one in step.get("tool_calls") or ()
+        if isinstance(one, dict) and one.get("id") == call.id and one.get("name") == call.name
+    ]
+    return all(
+        any(binds(request, one, call.arguments) for one in calls)
+        for request in step.get("tool_approval_requests") or ()
+        if isinstance(request, dict)
+        and request.get("approval_id") == approval_id
+        and CALL_BINDING in request
+    )
+
+
+def _ask_the_policy(
+    offered: Sequence[HarnessTool], call: ToolCallInput, known: bool | None = None
+) -> tuple[HarnessTool | None, bool | None]:
+    """The tool to run this call with, which does not ask again, and whether each
+    call policy around it allows the call. What one raises goes to the application.
+    Each gets a copy of the arguments: what it changes there reaches nobody else.
+    None when a copy cannot be made."""
+    tool = next((candidate for candidate in offered if candidate.name == call.name), None)
+    # ``known``: what the policy said when it was asked before, with these arguments.
+    if known is not None and type(tool) is AuthorizedTool:
+        return tool._tool, known
+    # A wrapper class with a handle() of its own asks in its own way, when it runs.
+    while (
+        isinstance(tool, AuthorizedTool)
+        and getattr(tool.handle, "__func__", None) is AuthorizedTool.handle
+    ):
+        arguments = _for_the_tool(call)
+        if arguments is None:
+            return tool, None
+        tool, allowed = tool.asked(arguments)
+        if not allowed:
+            return tool, False
+    return tool, True
+
+
+def _for_the_tool(call: ToolCallInput) -> dict[str, Any] | None:
+    """A copy of the call's arguments, lists and objects inside them too: a tool
+    that changes what it was given must not change what is stored with its result.
+    Made before the call starts. None when a value cannot be copied."""
+    try:
+        return deepcopy(dict(call.arguments))
+    except Exception:  # noqa: BLE001 - a value of the application's client
+        return None
+
+
+def _not_copied(tool: str) -> str:
+    return f"Not run: the arguments for {tool} could not be copied."
+
+
+def _approval_expired(tool: str) -> str:
+    return (
+        f"Not run: the approval for {tool} has expired. "
+        "Call the tool again if it is still needed, and the person will be asked to approve it again."
+    )
+
+
+def _with_an_id(call: LlmToolCall) -> LlmToolCall:
+    """The call as the client gave it. An id that is a number, true or false reads as its
+    JSON text, and a null id or name as an empty one."""
+    call_id = json.dumps(call.id) if isinstance(call.id, (int, float)) else call.id
+    if call_id is call.id and call_id is not None and call.name is not None:
+        return call
+    return LlmToolCall(
+        id="" if call_id is None else call_id,
+        name="" if call.name is None else call.name,
+        arguments=call.arguments,
+        result_id=call.result_id,
+        reasoning_id=call.reasoning_id,
+        reasoning_summary=call.reasoning_summary,
+    )
 
 
 def assert_decidable(session: Session, rows: Sequence[Mapping[str, Any]]) -> None:
@@ -3303,6 +3666,11 @@ def _narrowed_tools(ceiling: Sequence[str], requested: Sequence[str] | None) -> 
         if name not in ceiling:
             raise HarnessError.tool_not_available(name, ceiling)
     return requested
+
+
+def _replay(messages: Sequence[ThreadMessage]) -> list[dict[str, Any]]:
+    """The thread as the model is shown it, with what was stored beside each row."""
+    return replay_view(messages)
 
 
 def _now() -> str:

@@ -1,0 +1,90 @@
+[
+  {
+    "position": 1,
+    "message": {
+      "type": "user",
+      "content": "go"
+    },
+    "run_id": "038aeefa-3b57-4329-bb82-ab9b668ce92e",
+    "recorded_at": "2026-12-21T20:00:15.323270+00:00"
+  },
+  {
+    "position": 2,
+    "message": {
+      "type": "assistant",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "pay",
+          "arguments": {
+            "to": "ALICE"
+          },
+          "result_id": null,
+          "reasoning_id": null,
+          "reasoning_summary": null
+        },
+        {
+          "id": "c2",
+          "name": "report",
+          "arguments": {},
+          "result_id": null,
+          "reasoning_id": null,
+          "reasoning_summary": null
+        }
+      ],
+      "additional_content": {},
+      "tool_approval_requests": [
+        {
+          "approval_id": "apr_38feee266efb4067ac56d64abee435a5",
+          "tool_call_id": "c1",
+          "arguments_format": 1
+        },
+        {
+          "approval_id": "apr_9ae640611d174465ab29425998ccbec1",
+          "tool_call_id": "c2",
+          "arguments_format": 1
+        }
+      ],
+      "harness_tool_names": [
+        "pay",
+        "report",
+        "note"
+      ]
+    },
+    "run_id": "038aeefa-3b57-4329-bb82-ab9b668ce92e",
+    "recorded_at": "2026-12-21T20:00:15.336092+00:00"
+  },
+  {
+    "position": 3,
+    "message": {
+      "type": "tool_result",
+      "tool_results": [],
+      "tool_approval_responses": [
+        {
+          "approval_id": "apr_38feee266efb4067ac56d64abee435a5",
+          "approved": true,
+          "reason": null
+        }
+      ]
+    },
+    "run_id": "038aeefa-3b57-4329-bb82-ab9b668ce92e",
+    "recorded_at": "2026-12-21T20:00:15.354111+00:00"
+  },
+  {
+    "position": 4,
+    "message": {
+      "type": "tool_result",
+      "tool_results": [],
+      "tool_approval_responses": [
+        {
+          "approval_id": "apr_9ae640611d174465ab29425998ccbec1",
+          "approved": true,
+          "reason": null
+        }
+      ]
+    },
+    "run_id": "038aeefa-3b57-4329-bb82-ab9b668ce92e",
+    "recorded_at": "2026-12-21T20:00:15.366045+00:00"
+  }
+]

@@ -35,6 +35,8 @@ def _windows_api() -> Any:
         ctypes.c_void_p,
     ]
     api.ReadFile.restype = wintypes.BOOL
+    api.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+    api.FlushFileBuffers.restype = wintypes.BOOL
     api.CloseHandle.argtypes = [wintypes.HANDLE]
     api.CloseHandle.restype = wintypes.BOOL
     return api

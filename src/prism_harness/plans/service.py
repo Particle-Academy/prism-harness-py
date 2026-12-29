@@ -26,9 +26,9 @@ from prism_harness.plans.ids import PlanIds
 from prism_harness.plans.limits import PlanLimits
 from prism_harness.plans.refusal import PlanRefused, PlansDisabled
 from prism_harness.plans.thread_facts import approval_decisions, pending_approval_calls
+from prism_harness.resume_rows import paused_approval_row
 from prism_harness.run_trees import saved_refs
 from prism_harness.stores.base import SessionStore
-from prism_harness.thread_rows import paused_approval_row
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from prism_harness.modes import ModeRegistry

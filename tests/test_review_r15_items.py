@@ -32,12 +32,11 @@ from test_concurrent_supersede import (
     step_position,
     stored_outcomes,
 )
-from test_repeated_call_ids import park, say
+from test_repeated_call_ids_in_a_step import park, say
 
 from prism_harness import HarnessError, record_approval
 from prism_harness.plans.thread_facts import approval_decisions
-from prism_harness.stores.file import FileSessionStore
-from prism_harness.thread_rows import (
+from prism_harness.resume_rows import (
     ANSWERS_STEP,
     CALL_BINDING,
     ENDED_BY_START,
@@ -52,6 +51,7 @@ from prism_harness.thread_rows import (
     placed_view,
     standing_decisions,
 )
+from prism_harness.stores.file import FileSessionStore
 
 
 @pytest.fixture(autouse=True)

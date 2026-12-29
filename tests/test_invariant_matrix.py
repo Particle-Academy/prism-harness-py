@@ -102,8 +102,8 @@ from prism_harness import (
 )
 from prism_harness.plans.service import Plans
 from prism_harness.plans.thread_facts import approval_decisions
+from prism_harness.resume_rows import ended_approval_ids, paused_approval_row, pending_approval_ids
 from prism_harness.session import outside_any_start
-from prism_harness.thread_rows import ended_approval_ids, paused_approval_row, pending_approval_ids
 
 
 @pytest.fixture(autouse=True)
@@ -1209,7 +1209,7 @@ def _resolution(phase: str, side: str, action: str) -> dict[str, Any]:
         for entry in row["tool_results"]
         if entry["tool_call_id"] == "c1" and entry["args"].get("n") == 1
     ]
-    from prism_harness.thread_rows import superseded_approval_ids
+    from prism_harness.resume_rows import superseded_approval_ids
 
     return {
         "acted": acted[0] if acted else "never",
@@ -1316,7 +1316,7 @@ def _placement_expected(phase: str, gating: str, action: str) -> dict[str, Any] 
 
 
 def _placement(phase: str, gating: str, action: str) -> dict[str, Any]:
-    from test_repeated_call_ids import say
+    from test_repeated_call_ids_in_a_step import say
     from test_review_r16_items import Both, _concurrent
 
     from prism_harness import HarnessEvents
@@ -1403,7 +1403,7 @@ def _placement(phase: str, gating: str, action: str) -> dict[str, Any]:
 
 
 def _parked_world(world: World) -> tuple[Session, list[str]]:
-    from test_repeated_call_ids import park
+    from test_repeated_call_ids_in_a_step import park
 
     return park(world, ("c1", "echo", {"n": 1}))
 
@@ -1446,7 +1446,7 @@ def _r18_observe(
     from test_review_r16_items import misplaced
 
     from prism_harness.plans.thread_facts import pending_approval_calls
-    from prism_harness.thread_rows import call_results, owned_rows, step_calls
+    from prism_harness.resume_rows import call_results, owned_rows, step_calls
 
     rows = session.thread().rows()
     counts: list[int] = []
@@ -1470,7 +1470,7 @@ def _r18_world() -> Any:
 
 
 def say(world: Any, *calls: tuple[str, str, dict[str, Any]]) -> None:
-    from test_repeated_call_ids import say as queue
+    from test_repeated_call_ids_in_a_step import say as queue
 
     queue(world, *calls)
 

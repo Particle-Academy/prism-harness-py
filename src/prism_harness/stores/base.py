@@ -88,6 +88,15 @@ class SessionStore(Protocol):
         job finishing a run while the user sends another message is ordinary,
         not exotic. Whatever must not happen twice goes in here.
 
+        ``with_lock`` must exclude every process that opens the same store, and
+        hold for as long as the callback runs. ``ttl_seconds`` is only for a holder
+        that has died: the lock must not end while the callback runs, however
+        long that takes.
+
+        A read inside ``with_lock`` must give the newest committed value. A store
+        on a database reads it so that a transaction begun earlier does not hand
+        back an older one.
+
         Returns the callback's value. Raises :class:`HarnessError` with code
         ``session_locked`` if the lock cannot be acquired within
         ``wait_seconds``, rather than running the callback anyway.

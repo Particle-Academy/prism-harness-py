@@ -6,6 +6,7 @@ import ctypes
 import os
 import sys
 import time
+from contextlib import suppress
 from ctypes import wintypes
 from pathlib import Path
 
@@ -60,3 +61,22 @@ def replace_state_file(temporary: Path, target: Path) -> None:
                 return
             except PermissionError:
                 continue
+
+
+def flush_renamed_file(target: Path) -> None:
+    """Windows opens no folder to flush, so there the renamed file is flushed once more.
+    That is no promise about the rename, and a failure is no error.
+
+    Opened with write access, without which nothing is flushed, and closed right after. It
+    shares reading, writing and deleting; a replacement may have to wait until it is closed."""
+    if sys.platform != "win32":
+        return
+    with suppress(OSError):
+        api = _windows_api()
+        handle = api.CreateFileW(str(target), 0x40000000, 0x7, None, 3, 0x80, None)
+        if handle is None or handle == ctypes.c_void_p(-1).value:
+            return
+        try:
+            api.FlushFileBuffers(handle)
+        finally:
+            api.CloseHandle(handle)

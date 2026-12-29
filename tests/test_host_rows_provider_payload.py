@@ -1,4 +1,4 @@
-"""No copied provider content of a host row reaches a provider payload (G-415).
+"""No copied provider content of a host row reaches a provider payload.
 
 The history the harness sends is mapped here through prism-py's own Anthropic
 and OpenAI message maps, so these assertions are made on what the provider

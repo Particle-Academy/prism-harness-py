@@ -24,7 +24,7 @@ from test_step_allowance import World
 
 from prism_harness import HarnessError, ModeRegistry, Participant, Session, record_approval
 from prism_harness.plans.thread_facts import approval_decisions
-from prism_harness.thread_rows import SUPERSEDED_RESULT
+from prism_harness.resume_rows import SUPERSEDED_RESULT
 
 FIXTURE = json.loads(
     (Path(__file__).parent / "fixtures" / "py-0.5.x-replaced-step-threads.json").read_text(

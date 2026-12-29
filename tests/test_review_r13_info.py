@@ -24,7 +24,7 @@ from test_upgrade_from_0_5 import FIXTURE, Upgrade, load_again
 import prism_harness.thread as thread_module
 from prism_harness import HarnessError, Session, record_approval
 from prism_harness.plans.thread_facts import approval_decisions
-from prism_harness.thread_rows import (
+from prism_harness.resume_rows import (
     REPLACED_STEP,
     SUPERSEDED,
     SUPERSEDED_RESULT,

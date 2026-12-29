@@ -41,8 +41,8 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
+from prism_harness.resume_rows import paused_approval_row, pending_approval_ids
 from prism_harness.runtime import RuntimeConfig
-from prism_harness.thread_rows import paused_approval_row, pending_approval_ids
 
 
 @pytest.fixture(autouse=True)

@@ -141,10 +141,7 @@ def test_failed_model_step_never_dispatches_tools_or_continues_on_resume(
         any(row["type"] == "tool_result" and "Not run" in json.dumps(row) for row in rows)
         == with_tools
     )
-    # The failed step issued no approval, so this answers nothing (G-354).
-    with pytest.raises(HarnessError) as refused:
-        record_approval(session, "failed-call", True)
-    assert refused.value.code == "approval_not_pending"
+    refuses_approval(session, "failed-call")
     runtime.send(session, "")
     assert state["models"] == 2
     assert state["tools"] == 0
@@ -158,9 +155,23 @@ def test_failed_model_step_reason_is_bounded_for_dynamic_callers() -> None:
         factory("model_step_failed", "bounded", finish_reason="owned-not-a-reason")
 
 
+def refuses_approval(session: Session, approval_id: str) -> None:
+    """An approve is refused with ``approval_not_pending`` and stores nothing."""
+    refuses_decision(session, approval_id, True)
+
+
+def refuses_decision(session: Session, approval_id: str, approved: bool) -> None:
+    """The decision is refused with ``approval_not_pending`` and stores nothing."""
+    stored = [entry.message for entry in session.thread().messages()]
+    with pytest.raises(HarnessError) as refused:
+        record_approval(session, approval_id, approved)
+    assert refused.value.code == "approval_not_pending"
+    assert [entry.message for entry in session.thread().messages()] == stored
+
+
 def a_session(mode: str = "chat", runtime: AgentRuntime | None = None) -> Session:
     """``runtime``: the one serving the session, registered with the harness
-    (a step a host parks on the session records what it supplies, G-493)."""
+    (a step a host parks on the session records what it supplies)."""
     directory = tempfile.mkdtemp(prefix="prism-harness-runtime-")
     harness = PrismHarness(
         drivers={"memory": MemorySessionStore, "files": lambda: FileSessionStore(directory)},
@@ -233,7 +244,7 @@ def test_does_not_record_a_user_message_for_an_empty_prompt() -> None:
     assert [m.message["type"] for m in session.thread().messages()] == ["assistant"]
 
 
-# -- what the next step is sent back (G-58) ------------------------------------
+# -- what the next step is sent back ------------------------------------
 
 
 def test_records_call_arguments_ids_and_provider_state_and_sends_them_on_the_next_step() -> None:
@@ -472,7 +483,7 @@ def test_writes_the_request_onto_the_assistant_row() -> None:
             "approval_id": response.pending_approvals[0].id,
             "tool_call_id": "c1",
             "arguments_format": 1,
-            # The binding to the call the person is shown (G-387 round 15),
+            # The binding to the call the person is shown,
             # LAST: the tool name and the digest of its arguments ({}).
             "harness_call": {
                 "tool_name": "echo",
@@ -652,7 +663,7 @@ def test_records_an_approved_call_whose_tool_is_no_longer_offered_as_not_run() -
     assert "Not run: echo is not available to this run." in json.dumps(rows)
 
 
-def test_an_approval_recorded_by_0_1_0_in_the_rows_it_wrote_refuses_the_resume() -> None:
+def test_resumes_an_approval_recorded_by_0_1_0_in_the_rows_it_wrote() -> None:
     # 0.1.0 kept the request in its own row, keyed by the CALL id, and answered
     # it in a tool_approval_response row.
     session = a_session("guarded")
@@ -679,17 +690,22 @@ def test_an_approval_recorded_by_0_1_0_in_the_rows_it_wrote_refuses_the_resume()
         ]
     )
 
-    # 0.1.0 recorded neither what was supplied at the park nor the tool
-    # names it offered, so the step cannot be judged by what it recorded:
-    # the resume is refused, and the call never runs. A new message
-    # supersedes the step.
-    with pytest.raises(HarnessError) as error:
-        guarded_runtime(
-            scripted([LlmResponse(text="Finished.", finish_reason="stop")]), counts
-        ).send(session, "")
+    read: list[str] = []
 
-    assert str(getattr(error.value.code, "value", error.value.code)) == "offer_probe_required"
+    def client(request: LlmRequest) -> LlmResponse:
+        read.extend(
+            entry["result"]
+            for row in request.messages
+            if row["type"] == "tool_result"
+            for entry in row["tool_results"]
+        )
+        return LlmResponse(text="Finished.", finish_reason="stop")
+
+    resumed = guarded_runtime(client, counts).send(session, "")
+
     assert counts == {}
+    assert read == ["Tool call has no stored result, it may have run"]
+    assert resumed.text == "Finished."
 
 
 # -- tools -------------------------------------------------------------------

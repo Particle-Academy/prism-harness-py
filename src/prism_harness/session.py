@@ -119,9 +119,10 @@ class Session:
 
     State is split deliberately:
 
-    - mode, model, provider and run bookkeeping are EPHEMERAL. Lose them and the
-      next turn falls back to a default, which is a shrug.
-    - the thread and stored capabilities are DURABLE.
+    - model, provider and run bookkeeping are EPHEMERAL. Lose them and the next
+      turn falls back to a default, which is a shrug.
+    - the thread, stored capabilities and a copy of the mode are DURABLE. The
+      mode decides which tools run and who is asked, so it never falls back.
     """
 
     def __init__(
@@ -237,33 +238,84 @@ class Session:
         start's OWN run reads it on its own Session (round 11)."""
         if self._resolved_mode is not None:
             return self._resolved_mode
-        return self._mode_of(self.state())
+        return self._stored_mode()
 
-    def _mode_of(self, state: Mapping[str, Any]) -> str | None:
+    def _stored_mode(self) -> str | None:
+        """The mode as it is stored now, whatever this session read before."""
+        return self._read_mode(self._ephemeral.get(self._ephemeral_key()) or {})[0]
+
+    def _read_mode(self, state: Mapping[str, Any]) -> tuple[str | None, bool]:
+        """The mode that counts, and whether only the short-lived ``state`` says so. The one
+        place that chooses between the two copies: the start of a run and the looks
+        before each call all come here.
+
+        ``using_mode()`` writes ``mode_kept`` beside the short-lived mode. A mode without
+        it, or with another one, was set by an earlier version, which knows no kept copy,
+        or by a runner start, and counts. Otherwise the kept copy does: another process may
+        have switched it. A damaged one is refused until the mode is set again or forgotten.
+
+        A mode a runner start wrote is absent, and never copied, until that start's task
+        row is in the thread: the mode before the start is read meanwhile. A mark that is
+        not a run id never confirms, and reads as no mode at all. The start's own run
+        reads its mode, which is not copied either.
+        """
+        started = False
         if _MODE_PROVISIONAL in state:
             mark = state[_MODE_PROVISIONAL]
             if not (type(mark) is str and mark != "" and self._mark_confirmed(mark)):
-                # Unconfirmed: the mode before the start. A mark that is not a
-                # run id never confirms, and reads as no mode at all.
                 prior = state.get(_MODE_PRIOR) if type(mark) is str and mark != "" else None
-                return prior if isinstance(prior, str) else None
-        value = state.get("mode")
-        return value if isinstance(value, str) else None
+                return prior if isinstance(prior, str) else None, False
+            started = mark not in self._task_runs()
+        mode = state.get("mode")
+        known = mode if isinstance(mode, str) else None
+        if known is not None and state.get("mode_kept") != known:
+            return known, not started
+        kept = self._durable.get(self._mode_key())
+        if kept is None:
+            # Lost, or a store that does not keep it: forget() leaves a mark.
+            return known, known is not None and not started
+        mode = kept.get("mode")
+        if mode is None and kept.get("forgotten") is True:
+            return None, False
+        if not isinstance(mode, str):
+            raise HarnessError.mode_not_configured(str(mode))
+        return mode, False
 
     def using_mode(self, mode: str) -> Session:
-        """Set the session's mode. Written by the host, it is confirmed: any
-        mark a runner start left on the mode goes with the old value."""
+        """Lasts until it is switched or forgotten. When one of its two copies
+        cannot be written, the error is raised. Written by the host, it is
+        confirmed: any mark a runner start left on the mode goes with the old
+        value."""
         self._assert_writable()
-        return self._update_state(
-            lambda state: {
-                **{
-                    name: value
-                    for name, value in state.items()
-                    if name not in (_MODE_PROVISIONAL, _MODE_PRIOR)
-                },
-                "mode": mode,
+
+        def switched(state: dict[str, Any]) -> dict[str, Any]:
+            self._keep_mode(mode)
+            left = {
+                name: value
+                for name, value in state.items()
+                if name not in (_MODE_PROVISIONAL, _MODE_PRIOR)
             }
-        )
+            return {**left, "mode": mode, "mode_kept": mode}
+
+        return self._update_state(switched)
+
+    def _keep_mode(self, mode: str | None) -> None:
+        if mode is not None:
+            self._durable.put(self._mode_key(), {"mode": mode})
+
+    def _keep_stored_mode(self) -> None:
+        """Copies a mode only the short-lived state has. It is read again under the
+        lock, so a switch made meanwhile stands. A kept mode that counts is not written."""
+
+        def copy_it(state: dict[str, Any]) -> dict[str, Any]:
+            mode, alone = self._read_mode(state)
+            if not alone:
+                return state
+            self._keep_mode(mode)
+            return {**state, "mode_kept": mode}
+
+        if self._read_mode(self._ephemeral.get(self._ephemeral_key()) or {})[1]:
+            self._update_state(copy_it)
 
     def model(self) -> str | None:
         return self._read_str("model")
@@ -283,9 +335,16 @@ class Session:
         return deepcopy(self._cached_state) if self._resolution_only else self._cached_state
 
     def forget(self) -> Session:
+        """Drop the ephemeral half and the mode. THE CONVERSATION IS UNTOUCHED."""
         self._assert_writable()
-        """Drop the ephemeral half. THE CONVERSATION IS UNTOUCHED."""
-        self._ephemeral.forget(self._ephemeral_key())
+
+        def drop() -> None:
+            # A mark, because another process may still hold the mode in its short-lived
+            # state, and an entry that is only gone does not say that it was forgotten.
+            self._durable.put(self._mode_key(), {"mode": None, "forgotten": True})
+            self._ephemeral.forget(self._ephemeral_key())
+
+        self._durable.with_lock(self._mode_key(), drop)
         self._cached_state = None
         return self
 
@@ -322,7 +381,6 @@ class Session:
         return thread if thread.exists() else None
 
     def tasks(self, lease_seconds: float = DEFAULT_LEASE_SECONDS) -> StoreTaskSource:
-        self._assert_writable()
         """This session's task list, in the DURABLE half.
 
         The same reasoning as :meth:`thread`, and the reason the address is the
@@ -336,6 +394,7 @@ class Session:
         :class:`~prism_harness.tasks.StoreTaskSource` checks again anyway,
         because a consumer can build one over any store it likes.
         """
+        self._assert_writable()
         store = (
             IndexedSessionStore(
                 self._raw_durable, self._address_index, self.address, "durable", "tasks"
@@ -708,10 +767,10 @@ class Session:
                     def provisional(state: dict[str, Any]) -> dict[str, Any]:
                         before.update(state)
                         return {
-                            **state,
+                            **{name: held for name, held in state.items() if name != "mode_kept"},
                             "mode": mode,
                             _MODE_PROVISIONAL: run_id,
-                            _MODE_PRIOR: self._mode_of(state),
+                            _MODE_PRIOR: self._read_mode(state)[0],
                         }
 
                     self._update_state(provisional)
@@ -728,7 +787,7 @@ class Session:
                     "written": deepcopy(written),
                     "mode_before": {
                         name: before[name]
-                        for name in ("mode", _MODE_PROVISIONAL, _MODE_PRIOR)
+                        for name in ("mode", "mode_kept", _MODE_PROVISIONAL, _MODE_PRIOR)
                         if name in before
                     },
                     "mode_written": mode,
@@ -776,7 +835,7 @@ class Session:
                 # start is never clobbered.
                 if current.get("mode") != written_mode or current.get(_MODE_PROVISIONAL) != run_id:
                     return current
-                for name in ("mode", _MODE_PROVISIONAL, _MODE_PRIOR):
+                for name in ("mode", "mode_kept", _MODE_PROVISIONAL, _MODE_PRIOR):
                     current.pop(name, None)
                 mode_before = handle.get("mode_before")
                 if isinstance(mode_before, dict):
@@ -1384,6 +1443,9 @@ class Session:
     def _ephemeral_key(self) -> str:
         return f"{self.key()}:ephemeral"
 
+    def _mode_key(self) -> str:
+        return f"{self.key()}:mode"
+
     def _durable_key(self) -> str:
         return f"{self.key()}:durable"
 
@@ -1392,32 +1454,34 @@ class Session:
         return value if isinstance(value, str) else None
 
     def _write(self, key: str, value: Any) -> Session:
-        self._assert_writable()
         return self._update_state(lambda state: {**state, key: value})
 
     def _update_state(self, change: Callable[[dict[str, Any]], dict[str, Any]]) -> Session:
-        """Change the ephemeral half from what is STORED NOW, never from this
-        instance's cached copy, in one step under its own lock (G-387 round
-        18, G-472 W2a): a value another worker wrote meanwhile (the model,
-        the mode) is never written back over with an older one."""
+        """Every write of the ephemeral half: a change of what is STORED NOW,
+        never of this instance's cached copy, in one step under the one lock a
+        switch of the mode takes too. A value another worker wrote meanwhile
+        (the model, the mode) is never written back over with an older one."""
+        self._assert_writable()
         key = self._ephemeral_key()
 
         def write() -> dict[str, Any]:
             stored = self._ephemeral.get(key)
-            state = change(dict(stored) if isinstance(stored, dict) else {})
-            _put_fenced(self._ephemeral, key, state, self._ttl_seconds)
+            before = dict(stored) if isinstance(stored, dict) else {}
+            given = dict(before)
+            state = change(given)
+            if state is not given or state != before:
+                _put_fenced(self._ephemeral, key, state, self._ttl_seconds)
             return state
 
-        # FENCED like the thread (the review's run-state shape): while this
-        # context holds the session's run lease or its lock's lease, the write
-        # lands only if that lease is still ours, checked under the lease
-        # key's lock in the same step. A turn that lost the session (another
-        # worker took it) writes no run state, its failure path included:
-        # ``session_lock_lost``, and nothing is written.
+        # FENCED like the thread: while this context holds the session's run
+        # lease or its lock's lease, the write lands only if that lease is still
+        # ours, checked under the lease key's lock in the same step. A turn that
+        # lost the session (another worker took it) writes no run state, its
+        # failure path included: ``session_lock_lost``, and nothing is written.
         fence = _LEASES.get().get(f"{self.key()}:state")
 
         def locked() -> dict[str, Any]:
-            written: dict[str, Any] = self._lock_store.with_lock(f"{key}:write", write, 10, 5)
+            written: dict[str, Any] = self._durable.with_lock(self._mode_key(), write, 10, 5)
             return written
 
         if fence is None:
@@ -1429,10 +1493,14 @@ class Session:
 
     def _write_capabilities(self, mutate: Callable[[dict[str, Any]], dict[str, Any]]) -> Session:
         self._assert_writable()
-        stored = self._durable.get(self._durable_key()) or {}
-        capabilities = stored.get("capabilities")
-        current = capabilities if isinstance(capabilities, dict) else {}
-        self._durable.put(self._durable_key(), {**stored, "capabilities": mutate(current)})
+
+        def change() -> None:
+            stored = self._durable.get(self._durable_key()) or {}
+            capabilities = stored.get("capabilities")
+            current = capabilities if isinstance(capabilities, dict) else {}
+            self._durable.put(self._durable_key(), {**stored, "capabilities": mutate(current)})
+
+        self._durable.with_lock(self._durable_key(), change)
         return self
 
     def _finish_run(self, run_id: str, status: str, extra: dict[str, Any]) -> Session:

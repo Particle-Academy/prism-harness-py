@@ -33,7 +33,7 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
-from prism_harness.thread_rows import call_results, last_tool_step, owned_rows, step_calls
+from prism_harness.resume_rows import call_results, last_tool_step, owned_rows, step_calls
 
 T = TypeVar("T")
 REPEATED = "Tool call was not run because another call in this step has the same id"

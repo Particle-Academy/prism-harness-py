@@ -38,6 +38,7 @@ from prism_harness.plans import (
     PlanUpdated,
 )
 from prism_harness.registration import RegistrationCollision
+from prism_harness.resume_rows import ended_by_start_row
 from prism_harness.runtime import (
     AgentResponse,
     AgentRuntime,
@@ -90,7 +91,6 @@ from prism_harness.thread import Thread, ThreadMessage
 from prism_harness.thread_rows import (
     ToolCallInput,
     assistant_row,
-    ended_by_start_row,
     thread_view,
     tool_result_entry,
     tool_result_row,

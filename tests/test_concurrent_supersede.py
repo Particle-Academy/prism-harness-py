@@ -33,12 +33,11 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
-from test_repeated_call_ids import Recording, park, rows
+from test_repeated_call_ids_in_a_step import Recording, park, rows
 
 from prism_harness import AgentRuntime, HarnessError, Session, record_approval
 from prism_harness.plans.thread_facts import approval_decisions
-from prism_harness.stores.file import FileSessionStore
-from prism_harness.thread_rows import (
+from prism_harness.resume_rows import (
     ANSWERS_STEP,
     INTERRUPTED_RESULT,
     STARTED,
@@ -51,6 +50,7 @@ from prism_harness.thread_rows import (
     step_calls,
     superseded_approval_ids,
 )
+from prism_harness.stores.file import FileSessionStore
 
 
 @pytest.fixture(autouse=True)
@@ -361,7 +361,7 @@ def test_a_supersede_between_the_read_and_the_started_row_wins() -> None:
     approval = approved_and_parked(world)
     original = AgentRuntime._start_call
 
-    def start_call(*args: Any, **kwargs: Any) -> str | None:
+    def start_call(*args: Any, **kwargs: Any) -> Any:
         world.root().thread().record([dict(HOST_ROWS["user"])])
         return original(*args, **kwargs)
 

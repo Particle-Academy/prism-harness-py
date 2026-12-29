@@ -45,7 +45,7 @@ from prism_harness import (
     record_approval,
 )
 from prism_harness.plans.thread_facts import approval_decisions
-from prism_harness.thread_rows import ENDED_BY_START, ended_approval_ids
+from prism_harness.resume_rows import ENDED_BY_START, ended_approval_ids
 
 
 @pytest.fixture(autouse=True)

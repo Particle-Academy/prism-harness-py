@@ -20,11 +20,11 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from test_repeated_call_ids import Recording, park, rows
+from test_repeated_call_ids_in_a_step import Recording, park, rows
 
 from prism_harness import HarnessError, Session, record_approval
 from prism_harness.plans.thread_facts import approval_decisions
-from prism_harness.thread_rows import (
+from prism_harness.resume_rows import (
     SUPERSEDED,
     SUPERSEDED_RESULT,
     pending_approval_ids,

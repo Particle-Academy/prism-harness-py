@@ -32,8 +32,8 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
+from prism_harness.resume_rows import pending_approval_ids, placed_view
 from prism_harness.stores.file import FileSessionStore
-from prism_harness.thread_rows import pending_approval_ids, placed_view
 
 INTERRUPTED = "Tool call was interrupted, it may have run"
 

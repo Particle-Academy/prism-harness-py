@@ -26,16 +26,16 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
-from test_repeated_call_ids import Recording, park, rows
+from test_repeated_call_ids_in_a_step import Recording, park, rows
 
 from prism_harness import HarnessError, record_approval
-from prism_harness.thread import _record_in_run
-from prism_harness.thread_rows import (
+from prism_harness.resume_rows import (
     decided_unresolved_ids,
     paused_approval_row,
     pending_approval_ids,
     requested_step,
 )
+from prism_harness.thread import _record_in_run
 
 
 @pytest.fixture(autouse=True)
@@ -143,7 +143,8 @@ def test_a_list_holding_an_object_call_is_a_step_by_its_objects() -> None:
     """The TS 0.11.x #92 rule (the PHP reference's, REVISION 2): a list
     holding at least one object is a step, its calls exactly those objects;
     a list with none replays as a text row with no calls."""
-    from prism_harness.thread_rows import is_tool_step, step_calls, thread_view
+    from prism_harness.resume_rows import folded_view as thread_view
+    from prism_harness.resume_rows import is_tool_step, step_calls
 
     call = {"id": "c1", "name": "e", "arguments": {}}
     mixed = {"type": "assistant", "content": "", "tool_calls": ["x", call, None]}
