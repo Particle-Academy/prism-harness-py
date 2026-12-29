@@ -3,9 +3,9 @@
 1. An unconfirmed (provisional) child record reads as the last CONFIRMED run
    tree and plan ledger, never as none: a failed start whose undo also failed
    never detaches the child from the tree and plan budget it was saved with.
-2. A decision a person recorded that a resume could still act on blocks a
-   runner start exactly like an answerable pending approval: a model never
-   voids a person's decision by delegating.
+2. A decision a person recorded that nothing acted on yet is carried out by a
+   runner start before its task: a model never voids a person's decision by
+   delegating.
 3. The session mode a runner start writes is provisional like its other
    records: absent (the previous confirmed mode) until its task row exists.
 4. A ``BaseException`` from host code still releases the start's holds, and
@@ -26,7 +26,8 @@ from typing import Any
 
 import pytest
 from test_plan_budget import Rig
-from test_run_starts import child_records, direct, stored
+from test_repeated_call_ids_in_a_step import approved_calls
+from test_run_starts import direct, stored
 from test_run_starts_r8 import fail_tools_for_the_child, is_child, live_holds
 from test_run_starts_r9 import (
     fail_the_undo,
@@ -238,57 +239,81 @@ def test_an_unconfirmed_record_in_its_window_reads_the_confirmed_tree(
 # -- 2. a decided approval a resume could act on blocks a runner start ----------
 
 
+def echo_outcomes(world: World) -> list[str]:
+    return [
+        entry["result"]
+        for row in world.fresh().child("worker").thread().messages()
+        for entry in row.message.get("tool_results") or []
+        if entry["tool_name"] == "echo"
+    ]
+
+
 @pytest.mark.parametrize("path", ["direct", "tool"])
-def test_a_decided_approval_refuses_a_re_delegation_until_it_is_resumed(path: str) -> None:
+def test_a_re_delegation_carries_a_decided_approval_out_once_before_its_task(path: str) -> None:
     world = World()
     world.run_child_in_runner("worker")
     (approval,) = world.pending(world.child("worker"))
     record_approval(world.fresh().child("worker"), approval, True)
-    before = child_records(world)
-    requests = child_requests(world)
+    [(approved, _)] = approved_calls(world.child("worker"))
+    assert approved == "echo"
 
-    text = start(world, path, "New task.", answer=False)
+    text = start(world, path, "New task.")
 
-    assert "it is waiting on a person's approval" in text
-    assert child_requests(world) == requests
-    assert child_records(world) == before
-    assert "echo" not in world.ran
-
-    # The host resumes the child: the approved call runs, once.
-    world.text("Child done.")
-    world.fresh().runtime.send(world.child("worker"), "")
     assert world.ran.count("echo") == 1
+    assert "Child answer." in text
+    assert echo_outcomes(world) == ["ok"]
+
+    # A later turn of the host carries nothing out again.
+    world.text("Child done.")
+    try:
+        world.fresh().runtime.send(world.child("worker"), "")
+    except HarnessError:
+        pass
+    assert world.ran.count("echo") == 1
+    assert echo_outcomes(world) == ["ok"]
 
 
 @pytest.mark.parametrize("approved", [True, False])
-def test_a_decision_recorded_after_the_gate_read_refuses_the_start_under_the_lock(
+def test_a_decision_recorded_after_the_gate_read_is_acted_on_before_the_task(
     approved: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """(b)'s locked re-check: a host turn parks an approval and a person
-    decides it between the gate read and (b): refused, nothing written."""
+    """A host turn parks an approval and a person decides it between the gate read
+    and (b): the start acts on that decision, once, before its task."""
     world = World()
     world.text("Child answer.")
     assert start(world, "direct", "First.").count("Child answer.") >= 1
     original = Session.child_live_hold
-    parked: list[dict[str, str]] = []
+    parked: list[bool] = []
 
     def host_turn_and_decision(self: Session, *args: Any) -> bool:
         found = original(self, *args)
         if is_child(self) and not parked:
+            world.calls(("echo", {"n": 1}))
+            world.queue.insert(0, world.queue.pop())  # the host turn's model step
             response = world.runtime.send(world.child("worker"), "Host asks.")
             assert response.finish_reason == "awaiting_approval"
             record_approval(world.child("worker"), response.pending_approvals[0].id, approved)
-            parked.append(child_records(world))
+            parked.append(True)
         return found
 
     monkeypatch.setattr(Session, "child_live_hold", host_turn_and_decision)
 
-    text = start(world, "direct", "Again.", answer=False)
+    text = start(world, "direct", "Again.")
 
     assert parked
-    assert "it is waiting on a person's approval" in text
-    assert child_records(world) == parked[0]
-    assert "echo" not in world.ran
+    assert "Child answer." in text
+    assert approved_calls(world.child("worker")) == ([("echo", {"n": 1})] if approved else [])
+    outcome = ["ok"] if approved else ["User denied tool execution"]
+    assert world.ran.count("echo") == int(approved)
+    assert echo_outcomes(world) == outcome
+
+    world.text("Child done.")
+    try:
+        world.fresh().runtime.send(world.child("worker"), "")
+    except HarnessError:
+        pass
+    assert world.ran.count("echo") == int(approved)
+    assert echo_outcomes(world) == outcome
 
 
 # -- 3. the mode a runner start writes is provisional --------------------------

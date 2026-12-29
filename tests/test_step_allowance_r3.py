@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_repeated_call_ids_in_a_step import approved_calls
 from test_step_allowance import World, approve_and_resume, rewrite_paused_row
 from test_step_allowance_r2 import child_key, child_requests, drop_child_field, set_child_field
 
@@ -203,35 +204,32 @@ def released_world() -> World:
     return world.fresh()
 
 
-def test_a_child_parked_by_released_v0_5_3_is_refused_on_an_approving_resume_and_runs_nothing() -> (
-    None
-):
-    """v0.5.3 recorded no offer the harness can verify (its stored entries
-    carry no harness flag, so its row reads as a host's): a resume that
-    approves is refused ``offer_probe_required``, with no model step and no
-    tool run, and nothing is written."""
+def test_a_child_parked_by_released_v0_5_3_carries_an_approved_call_out_once() -> None:
+    """v0.5.3 did not record what was offered, so that is not known: a yes given now
+    carries the call out, and no later turn does so again."""
     world = released_world()
     child = world.child("worker")
     waiting = world.pending(child)
     assert len(waiting) == 1
     assert child.child_ceiling_state() == ("absent", None)
     record_approval(world.child("worker"), waiting[0], True)
-    before = [entry.message for entry in world.child("worker").thread().messages()]
+    [(approved, _)] = approved_calls(world.child("worker"))
+    assert approved == "echo"
 
-    with pytest.raises(HarnessError) as refused:
-        world.fresh().runtime.send(world.child("worker"), "")
-
-    assert refused.value.code == "offer_probe_required"
-    assert world.requests == []
-    assert world.ran == []
-    assert [entry.message for entry in world.child("worker").thread().messages()] == before
+    for _ in range(2):
+        world.text("Done.")
+        try:
+            world.fresh().runtime.send(world.child("worker"), "")
+        except HarnessError:
+            pass  # its allowance is spent
+        assert world.ran == ["echo"]
+        assert world.pending(world.child("worker")) == []
 
 
 def test_a_child_parked_by_released_v0_5_3_whose_allowance_is_spent_can_be_denied_which_unblocks_it() -> (
     None
 ):
-    """Such a step can only be denied: the denial is recorded as the call's
-    one outcome, no tool runs, and with the child's allowance spent the run
+    """The denial is recorded as the call's one outcome, no tool runs, and with the child's allowance spent the run
     stops there, with no model step. The step is closed, so it no longer
     waits on a person."""
     world = released_world()
