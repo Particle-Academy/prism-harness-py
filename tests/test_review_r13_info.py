@@ -25,6 +25,7 @@ import prism_harness.thread as thread_module
 from prism_harness import HarnessError, Session, record_approval
 from prism_harness.plans.thread_facts import approval_decisions
 from prism_harness.resume_rows import (
+    INTERRUPTED_RESULT,
     REPLACED_STEP,
     SUPERSEDED,
     SUPERSEDED_RESULT,
@@ -217,7 +218,7 @@ def test_the_fixture_file_is_the_one_the_upgrade_tests_read() -> None:
     assert json.loads(path.read_text(encoding="utf-8")) == FIXTURE
 
 
-def test_a_mark_naming_no_rows_position_names_nothing_and_the_step_is_denied_once() -> None:
+def test_a_mark_naming_no_rows_position_names_nothing_and_the_step_is_ended_once() -> None:
     world = Upgrade()
     session = load_shifted(world, "later_step-resumed")
     key = f"{session.key()}:thread"
@@ -233,11 +234,12 @@ def test_a_mark_naming_no_rows_position_names_nothing_and_the_step_is_denied_onc
     world.fresh()
     world.runtime.send(load_again(world), "")
 
-    # Main gives the step its own one denial per call, and runs nothing.
+    # Main gives each call of the step its own one outcome, and runs nothing: the row does
+    # not say that the harness wrote it, so the call may have run.
     entries = load_again(world).thread().messages()
     own = [e for e in entries if e.message.get(REPLACED_STEP) == {"position": 2 + SHIFT}]
     assert len(own) == 1
-    assert [r["result"] for r in own[0].message["tool_results"]] == [SUPERSEDED_RESULT] * 2
+    assert [r["result"] for r in own[0].message["tool_results"]] == [INTERRUPTED_RESULT] * 2
     assert world.ran == []
     # New rows go after the highest position, never onto an earlier one.
     positions = [entry.position for entry in entries]

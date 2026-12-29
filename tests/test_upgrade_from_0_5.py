@@ -126,7 +126,7 @@ def outcomes(session: Session) -> dict[str, list[str]]:
 
 
 @pytest.mark.parametrize("name", sorted(FIXTURE["threads"]))
-def test_main_resumes_a_0_5_x_thread_with_one_outcome_per_gated_call(name: str) -> None:
+def test_main_resumes_a_0_5_x_thread_and_runs_none_of_its_calls(name: str) -> None:
     world = Upgrade()
     session = load(world, name)
     stored = [entry.message for entry in session.thread().messages()]
@@ -143,9 +143,7 @@ def test_main_resumes_a_0_5_x_thread_with_one_outcome_per_gated_call(name: str) 
                 assert error.code == "approval_not_pending"
 
     found = outcomes(load_again(world))
-    assert {token: len(set(texts)) for token, texts in found.items()} == {"t0": 1, "t1": 1}
-    # No call is answered twice: one outcome per call, in all.
-    assert found == {"t0": [outcome_of(name)], "t1": [outcome_of(name)]}
+    assert found == {"t0": outcomes_of(name), "t1": outcomes_of(name)}
     assert world.ran == []
     # Read as every reader takes the rows (G-387 round 16): the harness's own
     # marks count only on rows read with its flag.
@@ -153,10 +151,13 @@ def test_main_resumes_a_0_5_x_thread_with_one_outcome_per_gated_call(name: str) 
     assert all(approval_decisions(rows).get(approval) is not True for approval in approvals)
 
 
-def outcome_of(name: str) -> str:
-    """What each call of the replaced step reads: the 0.5.x line's own outcome where it
-    stored one."""
-    return SUPERSEDED_RESULT if name.endswith("-resumed") else INTERRUPTED_RESULT
+def outcomes_of(name: str) -> list[str]:
+    """What is stored for each call of the replaced step: the 0.5.x line's own outcome
+    where it stored one. Its row does not say that the harness wrote it, so behind a
+    later step the call gets this version's own too: that it may have run."""
+    if name == "later_step-resumed":
+        return [SUPERSEDED_RESULT, INTERRUPTED_RESULT]
+    return [SUPERSEDED_RESULT if name.endswith("-resumed") else INTERRUPTED_RESULT]
 
 
 def load_again(world: Upgrade) -> Session:
@@ -164,11 +165,11 @@ def load_again(world: Upgrade) -> Session:
 
 
 @pytest.mark.parametrize("name", sorted(FIXTURE["threads"]))
-def test_a_0_5_x_replaced_step_is_never_approvable_and_denied_exactly_once(name: str) -> None:
+def test_a_0_5_x_replaced_step_is_never_approvable_and_ended_exactly_once(name: str) -> None:
     """The PHP 0.26.10 audit's upgrade rule, in the 0.5.x line's own bytes: a
     step that line replaced (by a user row, or by a later step) is never
-    approved on main, before or after a resume, and each of its gated calls has
-    exactly one outcome (counted, never as a set), and nothing runs. A yes given
+    approved on main, before or after a resume, and the outcomes of each of its gated
+    calls are stored once (counted, never as a set), and nothing runs. A yes given
     before the first resume may be taken without an error; it runs nothing."""
     world = Upgrade()
     session = load(world, name)
@@ -186,5 +187,5 @@ def test_a_0_5_x_replaced_step_is_never_approvable_and_denied_exactly_once(name:
         world.runtime.send(load_again(world), "")
 
     found = outcomes(load_again(world))
-    assert found == {"t0": [outcome_of(name)], "t1": [outcome_of(name)]}
+    assert found == {"t0": outcomes_of(name), "t1": outcomes_of(name)}
     assert world.ran == []
