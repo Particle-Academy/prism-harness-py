@@ -14,7 +14,12 @@ from prism_harness.failures import harness_code, named
 from prism_harness.harness import PrismHarness
 from prism_harness.modes import AgentMode
 from prism_harness.run_starts import BLANK_CODEPOINTS, REASONS, StartRefused, is_blank
-from prism_harness.runtime import AgentRuntime, current_turn_run, current_turn_run_id
+from prism_harness.runtime import (
+    FAILURES_TOLD,
+    AgentRuntime,
+    current_turn_run,
+    current_turn_run_id,
+)
 from prism_harness.session import Session
 from prism_harness.subagents import MAX_DEPTH, ChildBinding, RunBudget, RunContext, Subagent
 from prism_harness.tools import HarnessTool
@@ -163,6 +168,8 @@ class SubagentRunner:
         child: Session | None = None
         calls = context.ledger.calls
         run_before: Any = _NOT_READ
+        told: set[str] = set()
+        token = FAILURES_TOLD.set(told)
         try:
             child = self._child(subagent, parent)
             run_before = child.run()
@@ -171,9 +178,15 @@ class SubagentRunner:
             # Tearing down the parent run would discard work it has already
             # done, and "that subagent failed" is something the parent can act
             # on. The error itself is on the child's run and its RunFailed event,
-            # and on an event of that kind when the run did not begin.
+            # and on an event of that kind when the run did not begin. A start that is
+            # undone leaves no run of this call, and its failure is told already.
             outcome, reason = _framed(error)
-            if outcome == "failed" and child is not None and _did_not_begin(child, run_before):
+            if (
+                outcome == "failed"
+                and child is not None
+                and child.key() not in told
+                and _did_not_begin(child, run_before)
+            ):
                 self._runtime._emit(
                     RunFailed(
                         run_id=run_id,
@@ -205,6 +218,8 @@ class SubagentRunner:
                     ),
                 )
             return _refused(subagent.name, run_id, parent_run_id, outcome, reason)
+        finally:
+            FAILURES_TOLD.reset(token)
 
     def _child(self, subagent: Subagent, parent: Session) -> Session:
         # The agent was checked against the parent mode's `agents` when that mode

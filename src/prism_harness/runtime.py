@@ -361,6 +361,10 @@ def current_turn_run(session_key: str | None = None) -> RunContext | None:
 #: How long a second worker waits for that lock before giving up without running anything.
 _RESOLUTION_WAIT_SECONDS = 30
 
+#: The keys of the sessions whose failed run was told of while a subagent starts in
+#: this context, so that its failure is told once.
+FAILURES_TOLD: ContextVar[set[str] | None] = ContextVar("prism_harness_failures_told", default=None)
+
 #: The run leases (by token) of the turns whose approved calls are being carried out
 #: in this context. A turn one of those calls starts on its own session is refused at
 #: once.
@@ -3356,6 +3360,9 @@ class AgentRuntime:
             )
 
     def _emit(self, event: HarnessEvent) -> None:
+        told = FAILURES_TOLD.get()
+        if told is not None and isinstance(event, RunFailed):
+            told.add(event.session_key)
         if self._events is not None:
             self._events.emit(event)
 
