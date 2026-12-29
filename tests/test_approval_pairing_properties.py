@@ -18,11 +18,14 @@ Two ways a step reaches a resume, both through the public seam:
 The oracle below is a small, independent model of the rule, never a call into
 the code under test:
 
-- a live step with more than one call without an id asks nobody and runs
+- a live reply that gives two calls one id that is not empty is refused with
+  ``DUPLICATE_ID``: none of its calls runs, the ungated ones included, nobody is asked,
+  nothing of it is stored, and the next message is answered. No other case is refused;
+- any other live step with more than one call without an id asks nobody and runs
   NONE of its gated calls; each gets ``again``;
-- a step whose call ids repeat (the empty id counts), or whose approval ids
-  repeat, runs NONE of its gated calls, whatever was decided; each gets
-  ``REPEATED``, in a stored step the text of its own no or ``MAY_HAVE_RUN``;
+- a stored step whose call ids repeat (the empty id counts), or whose approval ids
+  repeat, runs NONE of its gated calls, whatever was decided; each gets the text of
+  its own no or ``MAY_HAVE_RUN``;
 - a call with an id of its own that several requests name never runs: it reads
   the reasons of every denial, or that it may have run when an answer gave none,
   or that nobody answered. The other calls of its step follow their own answers;
@@ -99,6 +102,9 @@ from prism_harness import (
     record_approval,
 )
 
+#: The code of a refused reply.
+DUPLICATE_ID = "duplicate_tool_call_id"
+#: Read only in a step that an earlier version stored, which no case here holds.
 REPEATED = "Tool call was not run because another call in this step has the same id"
 REPLACED_BY_LATER_STEP = "Tool call was not run because a later step replaced it"
 NO_DECISION = "No approval response provided"
@@ -764,6 +770,8 @@ class Expected:
     #: The later step's call was ended by a result in its segment.
     later_credited: bool = False
     repeated: bool = False
+    #: The live reply gives two calls one id, so it is refused.
+    refused: bool = False
     #: Nobody is asked: the step ends as it is taken.
     unasked: bool = False
     #: Tokens of the approved calls that a row stored while the first one ran stopped.
@@ -870,6 +878,9 @@ def oracle(case: Case) -> Expected:
     if case.path == "live":
         # The harness issues one request per gated call, under the call's id.
         asked = [c.id for c in case.calls if c.gated]
+        named = [one for one in ids if one != ""]
+        if len(set(named)) != len(named):
+            return Expected(repeated=True, refused=True)
         if ids.count("") > 1:
             gated = [c.token for c in case.calls if c.gated]
             return Expected(outcomes=dict.fromkeys(gated, AGAIN), repeated=True, unasked=True)
@@ -955,10 +966,7 @@ def oracle(case: Case) -> Expected:
             expected.outcomes[call.token] = NO_DECISION
             continue
         if repeated:
-            stored = case.path == "stored"
-            expected.outcomes[call.token] = (
-                refused_because(case, call) or MAY_HAVE_RUN if stored else REPEATED
-            )
+            expected.outcomes[call.token] = refused_because(case, call) or MAY_HAVE_RUN
             continue
         if case.path == "live":
             decision, reason = standing(case, call.token, call.decision, call.reason)
@@ -1695,7 +1703,7 @@ def may_read(case: Case, own: str, where: str, text: str) -> bool:
     if where == "step":
         texts.add(NO_DECISION)
         if case.path == "live":
-            texts |= {REPEATED, REPLACED_BY_LATER_STEP}
+            texts.add(REPLACED_BY_LATER_STEP)
     texts |= {f"prior:{c.token}" for c in calls if c.prior and c.gated and c.id == own}
     if case.insert is not None and case.insert.kind == "tool_result" and where != "earlier":
         forged = case.calls[case.insert.call]
@@ -1881,7 +1889,7 @@ def why_it_changes(
     if ran:
         return None
     if then == MAY_HAVE_RUN and call[0] == stray_id:
-        if was in (REPEATED, REPLACED_BY_LATER_STEP, NO_DECISION):
+        if was in (REPLACED_BY_LATER_STEP, NO_DECISION):
             return IN_DOUBT
         if at is not None and case.calls[at].lossy and was == f"prior:{call[2]}":
             return TWO_RESULTS
@@ -2195,6 +2203,45 @@ def replayed_twice(requests: list[LlmRequest]) -> list[str]:
     return broken
 
 
+def _refused_whole(
+    case: Case,
+    session: Session,
+    runtime: AgentRuntime,
+    ran: list[tuple[str, str]],
+    requests: list[LlmRequest],
+) -> list[str]:
+    """What a reply that gives two calls one id leaves: the turn ends with that error,
+    nothing of the reply runs, asks or is stored, and the next messages are answered."""
+    broken: list[str] = []
+    code = None
+    try:
+        a_send(runtime, session, case.first, "go")
+    except HarnessError as error:
+        code = error.code
+    if code != DUPLICATE_ID:
+        return [f"9: a reply with two calls under one id gave {code}"]
+    rows = [
+        (entry.message["type"], entry.message.get("content"))
+        for entry in session.thread().messages()
+    ]
+    if rows != [("user", "go")]:
+        broken.append(f"9: a refused reply left {rows}")
+    for shape in case.resumes:
+        pending = a_send(runtime, session, shape, "next").pending_approvals
+        if pending:
+            broken.append(f"9: after a refused reply somebody was asked {pending}")
+    if len(requests) != 1 + len(case.resumes):
+        broken.append(f"9: the model was asked {len(requests)} times")
+    kinds = [entry.message["type"] for entry in session.thread().messages()]
+    if kinds != ["user", *["user", "assistant"] * len(case.resumes)] or any(
+        entry.message.get("tool_calls") for entry in session.thread().messages()
+    ):
+        broken.append(f"9: the messages after a refused reply left {kinds}")
+    if ran:
+        broken.append(f"9: a refused reply ran {ran}")
+    return broken
+
+
 def _settled_unasked(
     session: Session,
     ran: list[tuple[str, str]],
@@ -2462,6 +2509,9 @@ def _check(
     gated = [c for c in case.calls if c.gated]
     ungated = [c for c in case.calls if not c.gated]
     broken: list[str] = []
+
+    if expected.refused:
+        return _refused_whole(case, session, runtime, ran, requests)
 
     # Which approval belongs to which call, in this case's own terms.
     approval_of: dict[str, str | None] = {}
@@ -3152,6 +3202,45 @@ def test_the_check_sees_both_sides_of_a_row_stored_while_the_first_call_runs(
         assert any(words in one for one in safe_check(case))
 
 
+#: Live calls, and whether the reply is refused for an id that two of them share.
+REPLIES: dict[str, tuple[bool, tuple[Call, ...]]] = {
+    "two-that-ask": (True, (Call("c", True, "t0", "deny"), Call("c", True, "t1"))),
+    "two-that-ask-nobody": (True, (Call("b", False, "t0"), Call("b", False, "t1"))),
+    "beside-others-and-calls-without-an-id": (
+        True,
+        (
+            Call("a", False, "t0"),
+            Call("b", False, "t1"),
+            Call("b", True, "t2", "approve"),
+            Call("", True, "t3", "approve"),
+            Call("", True, "t3"),
+        ),
+    ),
+    "only-calls-without-an-id": (
+        False,
+        (Call("a", False, "t0"), Call("", True, "t1", "approve"), Call("", True, "t2")),
+    ),
+    "each-its-own": (False, (Call("a", True, "t0", "approve"), Call("b", True, "t1", "deny"))),
+}
+
+
+@pytest.mark.parametrize("name", list(REPLIES))
+def test_the_check_takes_a_refused_reply_only_for_an_id_of_two_calls(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    refused, calls = REPLIES[name]
+    order = tuple(range(sum(c.gated for c in calls)))
+    case = Case(seed=0, path="live", calls=calls, decision_order=order)
+    right = oracle(case)
+    assert right.refused is refused
+    assert safe_check(case) == []
+    # As if the reply had to be taken, or had to be refused.
+    wrong = Expected() if refused else Expected(repeated=True, refused=True)
+    monkeypatch.setitem(globals(), "oracle", lambda _case: wrong)
+    words = "raised HarnessError" if refused else "9: a reply with two calls under one id gave None"
+    assert any(words in one for one in safe_check(case))
+
+
 #: The cases of a shape that the generator reaches too rarely for ``shape_seeds`` to find
 #: a seed: fixed, and played in every run beside the seeds.
 FIXED_CASES: dict[str, Case] = {
@@ -3516,15 +3605,8 @@ def _stopped(k: Case, e: Expected, *, during: str, path: str) -> bool:
     return bool(e.stopped) and k.during == during and k.path == path
 
 
-def _yes_after_a_no(k: Case, e: Expected) -> bool:
-    """A yes recorded after a no to an equal call: each call has its own question."""
-    gated = [c for c in k.calls if c.gated]
-    given = [gated[i] for i in k.decision_order] if k.path == "live" else []
-    return any(
-        no.decision == "deny" and yes.decision == "approve" and yes.token == no.token
-        for at, no in enumerate(given)
-        for yes in given[at + 1 :]
-    )
+#: The one shape of a refused reply: it reaches no other.
+REFUSED = "a reply with two calls under one id"
 
 
 def _shapes() -> dict[str, Shape]:
@@ -3532,6 +3614,7 @@ def _shapes() -> dict[str, Shape]:
     beside its fixed seeds, the first seed that reaches each one, or its case in
     ``FIXED_CASES``, so each is RUN on every push, not only proven reachable."""
     shapes: dict[str, Shape] = {
+        REFUSED: lambda k, e: e.refused,
         "repeated id, gated": lambda k, e: e.repeated and any(c.gated for c in k.calls),
         "a call runs beside one with several requests": lambda k, e: (
             bool(e.runs) and any(c.gated and unclear_answer(k, c) is not None for c in k.calls)
@@ -3558,10 +3641,6 @@ def _shapes() -> dict[str, Shape]:
         "identical duplicate calls": lambda k, e: any(
             c.gated and sum(d.token == c.token for d in k.calls) > 1 for c in k.calls
         ),
-        "identical duplicates, steps spent": lambda k, e: (
-            k.spent
-            and any(c.gated and sum(d.token == c.token for d in k.calls) > 1 for c in k.calls)
-        ),
         "user row while a call runs": lambda k, e: k.during == "user" and bool(e.runs),
         "outcome: denied with the default reason": lambda k, e: (
             DEFAULT_DENIAL in e.outcomes.values()
@@ -3570,7 +3649,6 @@ def _shapes() -> dict[str, Shape]:
         "outcome: several requests for one call": lambda k, e: any(
             c.gated and unclear_answer(k, c) == e.outcomes.get(c.token) for c in k.calls
         ),
-        "outcome: repeated id": lambda k, e: REPEATED in e.outcomes.values(),
         "outcome: replaced": lambda k, e: REPLACED_BY_LATER_STEP in e.outcomes.values(),
         "copy of the paused step, mixed, before the decision": lambda k, e: (
             copied(k) and k.copy == "mixed" and k.copy_when == "before_decision"
@@ -3655,7 +3733,6 @@ def _shapes() -> dict[str, Shape]:
             shapes[f"{during} stops later approved calls, {path}"] = functools.partial(
                 _stopped, during=during, path=path
             )
-    shapes["equal calls, a yes after a no"] = _yes_after_a_no
     for prior in (True, False):
         for strings in (True, False):
             shapes[f"twin across steps, prior={prior}, strings={strings}"] = functools.partial(
@@ -3672,8 +3749,11 @@ def shape_seeds() -> dict[str, int]:
     for seed in range(DEFAULT_BASE_SEED, DEFAULT_BASE_SEED + 20000):
         case = generate(seed)
         expected = oracle(case)
+        if expected.unasked:
+            continue
         for name, reaches in shapes.items():
-            if name not in found and not expected.unasked and reaches(case, expected):
+            own = expected.refused == (name == REFUSED)
+            if name not in found and own and reaches(case, expected):
                 found[name] = seed
         if len(found) == len(shapes):
             break
@@ -3690,5 +3770,5 @@ def test_the_ci_set_runs_every_shape_the_property_claims() -> None:
     ci = set(seeds_for(DEFAULT_BASE_SEED, DEFAULT_EXAMPLES))
     assert set(shape_seeds().values()) <= ci
     outcomes = {text for seed in sorted(ci) for text in oracle(generate(seed)).outcomes.values()}
-    assert {REPEATED, NO_DECISION, DEFAULT_DENIAL, REPLACED_BY_LATER_STEP} <= outcomes
+    assert {NO_DECISION, DEFAULT_DENIAL, REPLACED_BY_LATER_STEP} <= outcomes
     assert any(text.startswith("forged:") for text in outcomes)
