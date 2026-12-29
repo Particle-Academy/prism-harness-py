@@ -697,8 +697,8 @@ def test_a_call_of_a_tool_the_turn_did_not_offer_is_stored_and_its_yes_runs_noth
 
     record_approval(talk.session, asked_last(talk), True)
     talk.send("")
-    unavailable = "Not run: echo is not available to this run."
-    assert read_after(talk) == [MAY_HAVE_RUN, unavailable]
+    not_offered = "Tool call was not run because its tool is not offered"
+    assert read_after(talk) == [MAY_HAVE_RUN, not_offered]
     assert talk.ran == {}
 
 

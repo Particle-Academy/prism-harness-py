@@ -233,4 +233,4 @@ def test_a_step_with_no_record_but_its_names_resumes_within_them() -> None:
     world.runtime("echo", "lookup").send(world.session(), "")
 
     assert world.counts == {}
-    assert world.outcomes() == {"c1": [NOT_OFFERED]}
+    assert world.outcomes() == {"c1": ["Not run: lookup is not available to this run."]}

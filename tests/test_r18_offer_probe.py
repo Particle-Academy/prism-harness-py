@@ -44,6 +44,7 @@ from prism_harness import (
 )
 
 NOT_OFFERED = "Tool call was not run because its tool is not offered"
+MAY_HAVE_RUN = "Tool call has no stored result, it may have run"
 
 MODES = ModeRegistry(
     {
@@ -104,6 +105,11 @@ class _World:
                 for entry in row.get("tool_results", []):
                     found.setdefault(entry["tool_call_id"], []).append(entry["result"])
         return found
+
+    def read(self) -> list[str]:
+        """The results in the last request."""
+        rows = self.requests[-1].messages
+        return [entry["result"] for row in rows for entry in row.get("tool_results") or []]
 
 
 def _host_step(calls: list[dict[str, Any]], asks: dict[str, str]) -> dict[str, Any]:
@@ -361,7 +367,9 @@ def test_a_host_step_of_any_container_shape_records_its_unsupplied_call(
 ) -> None:
     """However a host shapes the step it parks, the park write records the
     call whose tool nothing supplied, and the resume finds that record: the
-    call never runs once its tool is registered and approved."""
+    call never runs once its tool is registered and approved. Beside a question
+    nobody can read nothing is stored for it, and the model reads that the
+    application may have run it."""
     world = _World(store=store)
     world.runtime.send(world.session(), "hi")
     world.session().thread().record(
@@ -378,7 +386,9 @@ def test_a_host_step_of_any_container_shape_records_its_unsupplied_call(
     world.runtime.send(world.session(), "")
 
     assert world.counts == {}
-    assert world.outcomes() == {"c1": [NOT_OFFERED]}
+    unread = shape.startswith("requests-junk")
+    assert world.outcomes() == ({} if unread else {"c1": [NOT_OFFERED]})
+    assert world.read() == [MAY_HAVE_RUN if unread else NOT_OFFERED]
 
 
 @pytest.mark.parametrize("store", ["files", "memory"])

@@ -218,7 +218,7 @@ def test_a_persons_reason_never_reads_as_the_result_of_a_tool_that_ran() -> None
 #: these rows judge the request the client is given.
 NAME = f"sh{chr(0xDCE9)}ut"
 NOT_RUN = {
-    "not-available": f"Not run: {NAME} is not available to this run.",
+    "not-available": "Tool call was not run because its tool is not offered",
     "not-authorized": f"Not run: this call to {NAME} is not authorized.",
     "asks-by-now": f"Not run: {NAME} now needs a person's approval. Call the tool again if it is "
     "still needed, and the person will be asked.",

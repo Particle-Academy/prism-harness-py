@@ -38,7 +38,6 @@ from prism_harness import (
     record_approval,
 )
 
-NOT_OFFERED = "Tool call was not run because its tool is not offered"
 MAY_HAVE_RUN = "Tool call has no stored result, it may have run"
 
 
@@ -158,12 +157,11 @@ def test_w2a_a_model_change_made_while_the_turn_runs_survives_the_lease() -> Non
     assert open_session().model() == "m2"
 
 
-def test_e2_a_listed_tool_nothing_supplies_is_answered_not_offered_and_never_runs() -> None:
+def test_e2_a_listed_tool_nothing_supplies_never_runs_and_may_have_run() -> None:
     """The mode lists every tool ("*"); a host step calls ``ghost``, which no
     source supplies, once with no request and once with a request a person
-    approves. Neither runs. The one a person was asked about is answered "not
-    offered", its one outcome. The application may have run the other itself,
-    and that is what the model reads."""
+    approves. Neither runs. The mode asks nobody about that tool, so the
+    application may have run both itself, and that is what the model reads."""
     session = a_session("guarded")
     counts: dict[str, int] = {}
     requests: list[LlmRequest] = []
@@ -220,8 +218,7 @@ def test_e2_a_listed_tool_nothing_supplies_is_answered_not_offered_and_never_run
         if row.get("type") == "tool_result":
             for entry in row.get("tool_results", []):
                 outcomes.setdefault(entry["tool_call_id"], []).append(entry["result"])
-    assert "h2" not in outcomes  # its own result may still come
-    assert outcomes["h3"] == [NOT_OFFERED]
+    assert not {"h2", "h3"} & set(outcomes)  # their own results may still come
     sent = [
         entry["result"]
         for message in requests[-1].messages
@@ -229,7 +226,7 @@ def test_e2_a_listed_tool_nothing_supplies_is_answered_not_offered_and_never_run
         for entry in message["tool_results"]
         if entry["tool_call_id"] in ("h2", "h3")
     ]
-    assert sent == [MAY_HAVE_RUN, NOT_OFFERED]
+    assert sent == [MAY_HAVE_RUN, MAY_HAVE_RUN]
 
 
 def test_e2_a_tool_the_mode_does_not_list_never_runs_once_its_step_parks() -> None:

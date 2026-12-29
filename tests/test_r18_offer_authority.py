@@ -235,7 +235,7 @@ def test_a_runtime_park_with_no_record_resumes_within_its_recorded_names() -> No
         record_approval(world.session(), approval, True)
     _runtime(counts, "free", "x").send(world.session(), "")
     assert counts.get("x", 0) == 0
-    assert world.outcomes()["c1"] == [NOT_OFFERED]
+    assert world.outcomes()["c1"] == ["Not run: x is not available to this run."]
 
 
 def test_another_runtime_resuming_with_none_registered_never_runs_what_the_park_lacked() -> None:

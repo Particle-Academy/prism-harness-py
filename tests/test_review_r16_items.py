@@ -642,11 +642,11 @@ def test_a_call_whose_start_a_standing_denial_refused_says_what_the_person_said(
     assert outcomes(world.root(), 3) == ["raw"]
 
 
-def test_a_host_steps_unanswered_ungated_call_is_answered_interrupted_by_the_resolution() -> None:
+def test_a_host_steps_unanswered_ungated_call_reads_that_it_may_have_run() -> None:
     """Item 3 (the reference's rule): a HOST step holds an ungated call it
     never answered and a gated one; the gated call is approved and resumed.
-    The resolution records the ungated call's one outcome, "interrupted, it
-    may have run" (the host may have run it), it never runs here, and every
+    The ungated call never runs here. Nothing is stored for it, since its own
+    result may still come, and the model reads that it may have run. Every
     request answers every call."""
     world = Hooked()
     world.text("Hi.")
@@ -668,7 +668,9 @@ def test_a_host_steps_unanswered_ungated_call_is_answered_interrupted_by_the_res
     world.text("Done.")
     world.fresh().runtime.send(world.root(), "")
     assert outcomes(world.root(), 4) == ["echo:4"]
-    assert outcomes(world.root(), 3) == [INTERRUPTED_RESULT]
+    assert outcomes(world.root(), 3) == []
+    sent = [e for m in world.requests[-1].messages for e in m.get("tool_results") or []]
+    assert [e["result"] for e in sent if e["tool_call_id"] == "h1"] == [INTERRUPTED_RESULT]
     assert ("lookup", {"n": 3}) not in world.ran_with
     world.text("Later.")
     world.fresh().runtime.send(world.root(), "Later.")

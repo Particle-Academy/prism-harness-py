@@ -342,9 +342,11 @@ def test_a_repeated_approval_id_across_distinct_calls_fails_closed() -> None:
     world.fresh().runtime.send(world.root(), "")
 
     assert world.ran_with == []
-    # The application recorded the step, so it may have run its calls itself.
-    assert outcomes_of(world.root(), 1) == [INTERRUPTED_RESULT]
-    assert outcomes_of(world.root(), 2) == [INTERRUPTED_RESULT]
+    # The application recorded the step, so it may have run its calls itself: that is
+    # what the model reads, and nothing is stored for them.
+    assert outcomes_of(world.root(), 1) == outcomes_of(world.root(), 2) == []
+    sent = [e for m in world.requests[-1].messages for e in m.get("tool_results") or []]
+    assert [e["result"] for e in sent] == [INTERRUPTED_RESULT] * 2
     decisions = [
         response
         for row in rows(world.root())
