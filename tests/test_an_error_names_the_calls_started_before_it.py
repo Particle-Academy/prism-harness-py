@@ -25,6 +25,13 @@ _ERRORS: dict[str, Callable[[], Exception]] = {
     "a-held-lock": lambda: H.HarnessError.session_lock_owned(5, "running"),
     "a-stored-row-that-cannot-be-read": lambda: H.HarnessError.unmappable_content("a row"),
 }
+#: What the event of a failed turn says: the class and the code, never the error's own words.
+_TOLD = {
+    "an-ordinary-error": "OSError: the run failed.",
+    "an-error-of-the-harness": "HarnessError (run_not_permitted): the run failed.",
+    "a-held-lock": "HarnessError (session_locked): the run failed.",
+    "a-stored-row-that-cannot-be-read": "HarnessError (unmappable_content): the run failed.",
+}
 
 
 def _reply(*calls: tuple[str, str]) -> H.LlmResponse:
@@ -141,7 +148,7 @@ def test_the_error_stays_the_same_and_names_the_calls_beside_it(
     app = _App(tmp_path, _reply(("pay", "c1"), ("ship", "c2")), error, asks=asks, ship=ship)
 
     assert app.turn() is error
-    assert (str(error), error.__cause__, app.failures) == (own, cause, [own])
+    assert (str(error), error.__cause__, app.failures) == (own, cause, [_TOLD[kind]])
     assert _said(error) == _STARTED + "pay [c1], ship [c2]."
     assert _STARTED not in app.kept()
 
@@ -177,7 +184,7 @@ def test_an_error_before_any_call_says_nothing_of_calls(tmp_path: Path, kind: st
     own = str(error)
     app = _App(tmp_path, error)
     assert app.turn() is error
-    assert (_said(error), str(error), app.failures) == ("", own, [own])
+    assert (_said(error), str(error), app.failures) == ("", own, [_TOLD[kind]])
     assert not hasattr(error, "__notes__")
 
 
@@ -253,7 +260,7 @@ def test_a_failed_subagent_is_named_as_the_one_call_it_was(tmp_path: Path) -> No
     assert app.turn() is down
     # The application reads the calls of the subagent in the child's own thread.
     assert _said(down) == _STARTED + "researcher [c1]."
-    assert inner.failures == ["closed"]
+    assert inner.failures == [_TOLD["an-error-of-the-harness"]]
     assert "The [researcher] subagent failed. Calls it made may have run." in app.kept()
     assert "k1" not in app.kept()
 
