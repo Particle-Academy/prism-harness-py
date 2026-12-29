@@ -2585,7 +2585,8 @@ def lost_its_question(step: StoredRow, assistant: Mapping[str, Any]) -> bool:
 def replay_view(entries: Sequence[StoredRow]) -> list[dict[str, Any]]:
     """The thread as it is sent to the model: :func:`thread_view`, in which each
     call has one result, in the row right after its step, and an id no other
-    call has. A call whose result is not known reads that it may have run. A call whose
+    call has. The result names the tool its call names, whatever was stored with it. A
+    call whose result is not known reads that it may have run. A call whose
     arguments cannot be used is sent as :func:`as_stored_call` says, never with an empty
     set nobody gave. Nothing of it is stored."""
     view = thread_view([entry.message for entry in entries], entries)
@@ -2654,9 +2655,8 @@ def replay_view(entries: Sequence[StoredRow]) -> list[dict[str, Any]]:
                 result_id = call["result_id"]
             elif result_id is not None and is_empty(result_id):
                 result_id = call["id"]
-            answered.append(
-                (order, {**entry, "tool_call_id": call["id"], "tool_call_result_id": result_id})
-            )
+            named = {"tool_call_id": call["id"], "tool_name": call["name"]}
+            answered.append((order, {**entry, **named, "tool_call_result_id": result_id}))
         # In the order the results were stored, those of no stored result last. A step
         # whose calls share an id, or where one has none, keeps the order of its calls.
         ids = [call["id"] for call in stored["tool_calls"]]
