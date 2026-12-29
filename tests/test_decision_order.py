@@ -32,8 +32,7 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
-from prism_harness.resume_rows import pending_approval_ids
-from prism_harness.thread_rows import tool_result_row
+from prism_harness.thread_rows import takes_decision, tool_result_row
 
 MODES = ModeRegistry(
     {
@@ -124,7 +123,7 @@ def test_two_concurrent_decisions_on_one_id_are_serialised(
     monkeypatch: pytest.MonkeyPatch, first: bool, second: bool
 ) -> None:
     """Two decisions on one id at once, in a FORCED order: the first holds the
-    session lock at its pending check until the second is waiting on it. The
+    thread's lock at its check until the second is waiting on it. The
     second is judged on what the first wrote: refused, unless it is a deny
     after an approve, which is recorded and revokes it (denial wins). Either
     way the call runs only when the one standing decision approves it.
@@ -134,18 +133,17 @@ def test_two_concurrent_decisions_on_one_id_are_serialised(
     double decision.)"""
     rig = Rig()
     approval = rig.pause()
-    original = pending_approval_ids
     entered = threading.Event()
     release = threading.Event()
 
-    def held(rows: Sequence[Any]) -> list[str]:
-        pending = original(rows)
+    def held(entries: Sequence[Any], approval_id: str, approved: bool) -> bool:
+        taken = takes_decision(entries, approval_id, approved)
         if not entered.is_set():
             entered.set()
             release.wait(5)
-        return pending
+        return taken
 
-    monkeypatch.setattr("prism_harness.runtime.pending_approval_ids", held)
+    monkeypatch.setattr("prism_harness.runtime.takes_decision", held)
     outcomes: list[tuple[bool, str]] = []
 
     def decide(approved: bool) -> None:
@@ -160,7 +158,7 @@ def test_two_concurrent_decisions_on_one_id_are_serialised(
     assert entered.wait(5)
     two = threading.Thread(target=decide, args=(second,))
     two.start()
-    # The second is now waiting on the session lock (or about to): let the
+    # The second is now waiting on the thread's lock (or about to): let the
     # first write.
     release.set()
     one.join(10)
@@ -173,7 +171,7 @@ def test_two_concurrent_decisions_on_one_id_are_serialised(
     ]
     assert [d["approved"] for d in rig.decisions()] == ([True, False] if revokes else [first])
 
-    monkeypatch.setattr("prism_harness.runtime.pending_approval_ids", original)
+    monkeypatch.setattr("prism_harness.runtime.takes_decision", takes_decision)
     rig.agent.send(rig.session, "")
     assert rig.ran == (["x"] if first and second else [])
 

@@ -36,7 +36,7 @@ def _start(session: Any, run_id: str) -> dict[str, Any]:
     return handle
 
 
-def _between_read_and_write(session: Any, other_write: Any) -> list[bool]:
+def _between_read_and_write(session: Any, other_write: Any) -> list[threading.Thread]:
     """Hook the session's state store: the first read of its state key runs
     ``other_write`` on another worker's thread, then the read returns what it
     read before (so the caller writes from a stale read unless it re-reads
@@ -44,13 +44,13 @@ def _between_read_and_write(session: Any, other_write: Any) -> list[bool]:
     store = session._ephemeral
     key = session._ephemeral_key()
     real_get = store.get
-    fired: list[bool] = []
+    fired: list[threading.Thread] = []
 
     def get(asked: str) -> Any:
         found = real_get(asked)
         if asked == key and not fired:
-            fired.append(True)
             worker = threading.Thread(target=other_write)
+            fired.append(worker)
             worker.start()
             worker.join(0.5)  # it lands now unless the caller holds the lock
         return found
@@ -59,12 +59,20 @@ def _between_read_and_write(session: Any, other_write: Any) -> list[bool]:
     return fired
 
 
+def _landed(fired: list[threading.Thread]) -> None:
+    """The other worker's write is done: it may have waited for the lock."""
+    [worker] = fired
+    worker.join(10)
+    assert not worker.is_alive()
+
+
 def test_undoing_a_failed_start_keeps_a_mode_another_worker_set() -> None:
     first, open_session = _sessions()
     handle = _start(first, "run-1")
     fired = _between_read_and_write(first, lambda: open_session().using_mode("other-mode"))
     first.undo_child_start("run-1", handle)
     assert fired, "the interleaving never fired"
+    _landed(fired)
     state = open_session().state()
     assert state.get("mode") == "other-mode"
 
@@ -74,6 +82,7 @@ def test_a_provisional_mode_takes_its_prior_from_the_state_it_changes() -> None:
     fired = _between_read_and_write(first, lambda: open_session().using_mode("chat"))
     _start(first, "run-1")
     assert fired, "the interleaving never fired"
+    _landed(fired)
     state = open_session().state()
     # The other worker's mode is never lost: under the state lock it lands
     # after the start's provisional write (a host's mode write confirms, so

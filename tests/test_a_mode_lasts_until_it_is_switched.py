@@ -5,6 +5,7 @@ switched or forgotten. The tools count their own runs.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import Context
 from pathlib import Path
 from typing import Any
 
@@ -177,8 +178,16 @@ def test_a_switch_during_a_run_is_the_mode_that_is_kept(app: _App) -> None:
 
 def test_the_copy_at_the_start_of_a_run_does_not_undo_a_switch(app: _App) -> None:
     app.memory.put(f"{app.session().key()}:ephemeral", {"mode": "free"})
-    app.files.before_the_lock = lambda: app.session().using_mode("careful")
+    switched: list[str | None] = []
+
+    def switch() -> None:
+        # Another worker, which holds none of this run's locks.
+        Context().run(lambda: app.session().using_mode("careful"))
+        switched.append(app.session().mode())
+
+    app.files.before_the_lock = switch
     app.send("hello", default="free")
+    assert switched == ["careful"]
     app.lose()
 
     assert app.session().mode() == "careful"

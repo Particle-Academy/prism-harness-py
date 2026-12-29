@@ -2,12 +2,14 @@
 session. Judged on what ran, who was asked, and the mode the next turn uses.
 
 The other worker acts right before a chosen write: at once when nobody holds the mode's
-lock, else as soon as the lock is free. No threads and no waiting.
+lock, else as soon as the lock is free. It acts in a context of its own, as another process
+does, which holds none of this run's locks. No threads and no waiting.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import Context
 from pathlib import Path
 from typing import Any
 
@@ -35,13 +37,16 @@ class _Store(H.FileSessionStore):
     def __init__(self, folder: Path) -> None:
         super().__init__(str(folder))
         self.refuses = False
+        #: What the other worker did without an error.
+        self.done: list[object] = []
         self._inside: list[str] = []
         self._act: Callable[[], object] | None = None
         self._when: Callable[[dict[str, Any]], bool] = lambda _state: False
         self._later: Callable[[], object] | None = None
 
     def meanwhile(self, act: Callable[[], object], when: Callable[[dict[str, Any]], bool]) -> None:
-        self._act, self._when = act, when
+        self._act = lambda: self.done.append(Context().run(act))
+        self._when = when
 
     def put(self, key: str, payload: dict[str, Any], ttl_seconds: float | None = None) -> None:
         act = self._act
@@ -177,6 +182,7 @@ def test_a_switch_at_the_start_of_a_run_stands(app: _App, to: str, asked: list[s
     app.store.meanwhile(lambda: app.session().using_mode(to), _run_is("running"))
     questions = app.send("go", calls=True)
 
+    assert (len(app.store.done), app.session().mode()) == (1, to)
     assert (app.ran, [one.tool for one in questions], app.next_mode()) == ([], asked, to)
 
 
@@ -185,6 +191,7 @@ def test_a_switch_at_the_end_of_a_run_stands(app: _App, to: str, asked: list[str
     app.store.meanwhile(lambda: app.session().using_mode(to), _run_is("completed"))
     app.send("hello")
 
+    assert (len(app.store.done), app.session().mode()) == (1, to)
     assert app.pay() == ([], asked, to)
 
 
@@ -199,6 +206,7 @@ def test_a_switch_at_the_end_of_a_failed_run_stands(app: _App, to: str, asked: l
     with pytest.raises(RuntimeError):
         app.send("hello")
 
+    assert (len(app.store.done), app.session().mode()) == (1, to)
     assert app.pay() == ([], asked, to)
 
 
