@@ -9,11 +9,11 @@ asked for still waits.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Generator, Mapping, Sequence
 from contextvars import ContextVar
 from typing import Any, Protocol
 
+from prism_harness.scope import as_scope
 from prism_harness.stores.base import SessionStore
 
 __all__ = [
@@ -77,8 +77,8 @@ def plan_key(session_key: str) -> str:
     return f"{session_key}:plan"
 
 
-@contextmanager
-def advancing(session_key: str, plan_id: str, step_id: str) -> Iterator[None]:
+@as_scope
+def advancing(session_key: str, plan_id: str, step_id: str) -> Generator[None, None, None]:
     """The turn advance() runs for the step it claimed, and only that one."""
     token = _CLAIMED.set([{"session": session_key, "plan": plan_id, "step": step_id}])
     try:
@@ -92,8 +92,8 @@ def claimed_steps(session_key: str) -> PlanSteps:
     return [step for step in _CLAIMED.get() if step["session"] == session_key]
 
 
-@contextmanager
-def working_for(steps: PlanSteps) -> Iterator[None]:
+@as_scope
+def working_for(steps: PlanSteps) -> Generator[None, None, None]:
     """Everything asked, and every subagent started, in here is for these plan steps."""
     works, claimed = _WORKS_FOR.set(steps), _CLAIMED.set(())
     try:

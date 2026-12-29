@@ -7,8 +7,7 @@ import os
 import secrets
 import socket
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass
@@ -19,6 +18,7 @@ from prism_harness.address import ParticipantRef, SessionAddress
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
 from prism_harness.errors import HarnessError
 from prism_harness.plan_steps import read_steps
+from prism_harness.scope import as_scope
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
 from prism_harness.thread import _CONCURRENT, _LEASES, Thread, _put_fenced, _under_lease
@@ -1285,8 +1285,10 @@ class Session:
     def fail_run(self, run_id: str, failure: str) -> Session:
         return self._finish_run(run_id, "failed", {"failure": failure})
 
-    @contextmanager
-    def run_lease(self, ttl_seconds: float, new_message: bool = False) -> Iterator[None]:
+    @as_scope
+    def run_lease(
+        self, ttl_seconds: float, new_message: bool = False
+    ) -> Generator[None, None, None]:
         """Hold this session's RUN LEASE for a live turn (G-387 round 18,
         A10): ``<sessionKey>:lease`` = ``{"token", "run_id", "holder",
         "expires_at"}`` in the lock store, the key the G-414 fence and the
@@ -1618,8 +1620,8 @@ def _nothing_entered() -> None:
     """The leave of an own-run view that was never entered."""
 
 
-@contextmanager
-def outside_any_start() -> Iterator[None]:
+@as_scope
+def outside_any_start() -> Generator[None, None, None]:
     """An entry point that is not a runner start's own run: a host turn, a
     resume, a decision. Every reader in it keeps the provisional rule, even
     on the Session object a start's run is using (G-387 round 11).

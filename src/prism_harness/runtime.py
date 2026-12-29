@@ -6,8 +6,8 @@ import json
 import logging
 import math
 import uuid
-from collections.abc import Callable, Container, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext, suppress
+from collections.abc import Callable, Container, Generator, Mapping, Sequence
+from contextlib import nullcontext, suppress
 from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
@@ -79,6 +79,7 @@ from prism_harness.resume_rows import (
 from prism_harness.run_budgets import allowance, fail_closed, steps_used
 from prism_harness.run_starts import StartRefused, gate
 from prism_harness.run_trees import RunTrees, kept_refs, saved_refs
+from prism_harness.scope import as_scope
 from prism_harness.session import (
     _TURN_LEASES,
     CHILD_TURN_LIVE,
@@ -2796,7 +2797,7 @@ class AgentRuntime:
         known = call if _digestible(call.arguments) else replace(call, arguments={})
         self._tool_decision(kind, session, run_id, known, tool, decided_by)
 
-    @contextmanager
+    @as_scope
     def _as_the_run_that_asked(
         self,
         session: Session,
@@ -2805,7 +2806,7 @@ class AgentRuntime:
         run_id: str,
         stored: Sequence[Mapping[str, Any]],
         read: Sequence[ThreadMessage],
-    ) -> Iterator[None]:
+    ) -> Generator[None, None, None]:
         """What runs in here spends from the budget of the paused run: the steps it
         had left, its run tree and its plan's shared budget, held and settled as a
         turn without a message does. The turn with the new message keeps its own, and
