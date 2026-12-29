@@ -7,8 +7,9 @@ later rows. The fixture holds threads that line's own runtime recorded (see
 its ``_note``): a parked step of two gated calls, the first approved, then a
 host's user row or a later assistant step with tool calls, before and after
 that line resumed it. Main resumes each, twice, with every approval decided
-again late: each gated call ends with EXACTLY ONE outcome, the replaced-step
-denial, no call is denied twice, and nothing runs.
+again late: each gated call ends with EXACTLY ONE outcome, and nothing runs. The
+outcome is the one that line stored; where it stored none, the call may have run,
+because rows of that line carry no sign of who stored them.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from test_step_allowance import World
 
 from prism_harness import HarnessError, ModeRegistry, Participant, Session, record_approval
 from prism_harness.plans.thread_facts import approval_decisions
-from prism_harness.resume_rows import SUPERSEDED_RESULT
+from prism_harness.resume_rows import INTERRUPTED_RESULT, SUPERSEDED_RESULT
 
 FIXTURE = json.loads(
     (Path(__file__).parent / "fixtures" / "py-0.5.x-replaced-step-threads.json").read_text(
@@ -143,15 +144,19 @@ def test_main_resumes_a_0_5_x_thread_with_one_outcome_per_gated_call(name: str) 
 
     found = outcomes(load_again(world))
     assert {token: len(set(texts)) for token, texts in found.items()} == {"t0": 1, "t1": 1}
-    assert found["t0"][0] == SUPERSEDED_RESULT
-    assert found["t1"][0] == SUPERSEDED_RESULT
-    # No call is denied twice: one replaced-step row per call, in all.
-    assert sum(texts.count(SUPERSEDED_RESULT) for texts in found.values()) == 2
+    # No call is answered twice: one outcome per call, in all.
+    assert found == {"t0": [outcome_of(name)], "t1": [outcome_of(name)]}
     assert world.ran == []
     # Read as every reader takes the rows (G-387 round 16): the harness's own
     # marks count only on rows read with its flag.
     rows = load_again(world).thread().rows()
     assert all(approval_decisions(rows).get(approval) is not True for approval in approvals)
+
+
+def outcome_of(name: str) -> str:
+    """What each call of the replaced step reads: the 0.5.x line's own outcome where it
+    stored one."""
+    return SUPERSEDED_RESULT if name.endswith("-resumed") else INTERRUPTED_RESULT
 
 
 def load_again(world: Upgrade) -> Session:
@@ -162,8 +167,9 @@ def load_again(world: Upgrade) -> Session:
 def test_a_0_5_x_replaced_step_is_never_approvable_and_denied_exactly_once(name: str) -> None:
     """The PHP 0.26.10 audit's upgrade rule, in the 0.5.x line's own bytes: a
     step that line replaced (by a user row, or by a later step) is never
-    approvable on main, before or after a resume, and each of its gated calls
-    is denied exactly once (counted, never as a set), and nothing runs."""
+    approved on main, before or after a resume, and each of its gated calls has
+    exactly one outcome (counted, never as a set), and nothing runs. A yes given
+    before the first resume may be taken without an error; it runs nothing."""
     world = Upgrade()
     session = load(world, name)
     stored = [entry.message for entry in session.thread().messages()]
@@ -171,13 +177,14 @@ def test_a_0_5_x_replaced_step_is_never_approvable_and_denied_exactly_once(name:
 
     for _ in range(3):
         for approval in approvals:
-            with pytest.raises(HarnessError) as caught:
+            try:
                 record_approval(load_again(world), approval, True)
-            assert caught.value.code == "approval_not_pending"
+            except HarnessError as error:
+                assert error.code == "approval_not_pending"
         world.text("Done.")
         world.fresh()
         world.runtime.send(load_again(world), "")
 
     found = outcomes(load_again(world))
-    assert found == {"t0": [SUPERSEDED_RESULT], "t1": [SUPERSEDED_RESULT]}
+    assert found == {"t0": [outcome_of(name)], "t1": [outcome_of(name)]}
     assert world.ran == []

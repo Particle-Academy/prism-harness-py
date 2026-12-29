@@ -34,7 +34,12 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
-from prism_harness.resume_rows import SUPERSEDED, SUPERSEDED_RESULT, pending_approval_ids
+from prism_harness.resume_rows import (
+    REPLACED_STEP,
+    SUPERSEDED,
+    SUPERSEDED_RESULT,
+    pending_approval_ids,
+)
 from prism_harness.stores.file import FileSessionStore
 
 
@@ -210,11 +215,22 @@ def test_a_host_row_recorded_inside_the_runtimes_write_window_is_outside(
         for request in row.get("tool_approval_requests") or []
     ]
     assert len(approvals) == 1
-    assert [row[SUPERSEDED] for row in stored if SUPERSEDED in row] == [{"approval_ids": approvals}]
+    assert not any(REPLACED_STEP in row or SUPERSEDED in row for row in stored)
     assert pending_approval_ids(stored) == []
-    with pytest.raises(HarnessError) as caught:
-        record_approval(world.fresh().root(), approvals[0], True)
-    assert caught.value.code == "approval_not_pending"
+    # An answer is taken without an error and runs nothing. The next turn stores the outcome.
+    record_approval(world.fresh().root(), approvals[0], True)
+    for _ in range(2):
+        world.text("Done.")
+        world.fresh().runtime.send(world.root(), "")
+        stored = rows(world.fresh().root())
+        assert [
+            entry["result"]
+            for row in stored
+            if row.get("type") == "tool_result"
+            for entry in row["tool_results"]
+            if entry["tool_call_id"] == "c1"
+        ] == ["Tool call was not run because a later step replaced it"]
+        assert world.ran.count("echo") == 0
 
 
 # -- item 8: a new message's denials stand when its turn fails --------------------

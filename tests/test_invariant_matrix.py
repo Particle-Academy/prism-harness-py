@@ -59,8 +59,7 @@ denial, because the start's task row already ended every call of the step.
 And THE RESOLUTION MATRIX at the end of this file: a superseding row, a new
 message or a decision, from the same worker (inside the approved tool) or
 another, before, DURING and after the resolver runs an approved call. Every
-gated call ends with exactly one outcome; a row that would supersede a step
-the resolver has claimed is refused ``session_locked`` with nothing written.
+gated call ends with exactly one outcome.
 
 Every future fix must keep this green.
 """
@@ -81,6 +80,7 @@ from test_run_starts_r9 import fail_the_undo, start
 from test_step_allowance import World, rewrite_paused_row
 from test_step_allowance_r2 import drop_child_field
 from test_step_allowance_r6 import dead_approval_child
+from written_by_0_5_5 import a_step, in_place_of_the_step, write
 
 from prism_harness import (
     HarnessError,
@@ -104,6 +104,7 @@ from prism_harness.plans.service import Plans
 from prism_harness.plans.thread_facts import approval_decisions
 from prism_harness.resume_rows import ended_approval_ids, paused_approval_row, pending_approval_ids
 from prism_harness.session import outside_any_start
+from prism_harness.thread_rows import assistant_row
 
 
 @pytest.fixture(autouse=True)
@@ -541,12 +542,17 @@ def read(
 
 
 def _parked_on(world: World, *calls: tuple[str, str, dict[str, Any]]) -> list[str]:
-    """The worker child, started by the runner, parks on the step given."""
+    """The worker child, started by the runner, parks on the step given.
+
+    Two calls under one id are a step only version 0.5.5 stored: the child parks on
+    one call, and that version's step takes its place."""
+    repeated = len({call_id for call_id, _, _ in calls}) < len(calls)
+    first = (("c1", "echo", {"n": 1}),) if repeated else calls
     world.queue.append(
         LlmResponse(
             text="",
             finish_reason="tool_calls",
-            tool_calls=[LlmToolCall(call_id, name, args) for call_id, name, args in calls],
+            tool_calls=[LlmToolCall(call_id, name, args) for call_id, name, args in first],
         )
     )
     parent = world.root()
@@ -554,6 +560,9 @@ def _parked_on(world: World, *calls: tuple[str, str, dict[str, Any]]) -> list[st
     SubagentRunner(world.harness, world.runtime).run(
         subagent, parent, RunContext.root("root", RunBudget(8)), "root", "go"
     )
+    if repeated:
+        in_place_of_the_step(world.fresh().child("worker"), [LlmToolCall(*each) for each in calls])
+        world.fresh()
     return pending_approval_ids(
         [entry.message for entry in world.child("worker").thread().messages()]
     )
@@ -586,7 +595,8 @@ def _scenario(name: str) -> tuple[World, str | None, list[str]]:
         world.child("worker").using_mode("free")
     elif name == "mixed":
         ending = _parked_on(world, ("dup", "echo", {"n": 1}), ("dup", "lookup", {"n": 9}))
-        assert len(ending) == 1 and world.ran == ["lookup"]
+        assert len(ending) == 1
+        assert world.ran == []  # the lookup ran in the turn version 0.5.5 stored
         approval = ending[0]
         # A person answers while the approval is answerable.
         record_approval(world.fresh().child("worker"), approval, True)
@@ -938,9 +948,9 @@ def test_two_starts_onto_one_child_in_one_parent_step_run_in_turn() -> None:
 # whether its approval reads as replaced, the decision standing for it, and
 # what ran. ``-`` is a cell no caller can reach without deadlocking itself:
 # the worker holding the session lock waiting on that same lock (a decision,
-# which keeps the decision guard). Since round 15 NO row and no new message
-# waits on, or is refused by, a resolution in progress: a started call is
-# answered-in-progress, and keeps its one real result.
+# which keeps the decision guard). Since round 15 NO row waits on, or is
+# refused by, a resolution in progress: a started call is answered-in-progress,
+# and keeps its one real result. A new message meanwhile is refused.
 
 RESOLUTION_PHASES = ("parked", "resolving", "resolved")
 RESOLUTION_SIDES = ("same", "other")
@@ -979,8 +989,6 @@ def _cell(acted: str, outcomes: list[str], replaced: bool, decided: bool | None)
 #: Expected, written before the fix.
 _SUPERSEDED_CELL = _cell("recorded", _REPLACED, True, None)
 _RAN_CELL = _cell("recorded", _RAN, False, True)
-_LATE_DECISION = _cell("approval_not_pending", _RAN, False, True)
-_REPLACED_DECISION = _cell("approval_not_pending", _REPLACED, True, None)
 
 RESOLUTION_EXPECTED: dict[tuple[str, str, str], dict[str, Any] | None] = {}
 for _side in RESOLUTION_SIDES:
@@ -989,8 +997,12 @@ for _side in RESOLUTION_SIDES:
         # Recorded at once, never refused: the running call keeps its result.
         RESOLUTION_EXPECTED[("resolving", _side, _action)] = _RAN_CELL
         RESOLUTION_EXPECTED[("resolved", _side, _action)] = _RAN_CELL
-    RESOLUTION_EXPECTED[("parked", _side, "new_message")] = _SUPERSEDED_CELL
-    RESOLUTION_EXPECTED[("resolving", _side, "new_message")] = _RAN_CELL
+    # The approved call is carried out first, then the message is sent.
+    RESOLUTION_EXPECTED[("parked", _side, "new_message")] = _RAN_CELL
+    # While the call runs the message is refused and nothing of it is stored.
+    RESOLUTION_EXPECTED[("resolving", _side, "new_message")] = _cell(
+        "session_locked" if _side == "same" else "run_live", _RAN, False, True
+    )
     RESOLUTION_EXPECTED[("resolved", _side, "new_message")] = _RAN_CELL
     # Z2: the user row after a forged ended mark still denies the open call.
     # A host row's mark is never honoured (G-387 round 16, ONE TRUST
@@ -1017,14 +1029,12 @@ for _side in RESOLUTION_SIDES:
     RESOLUTION_EXPECTED[("parked", _side, "raw_deny")] = _cell("recorded", ["raw"], False, False)
     RESOLUTION_EXPECTED[("resolving", _side, "raw_deny")] = _RAN_CELL
     RESOLUTION_EXPECTED[("resolved", _side, "raw_deny")] = _RAN_CELL
-    # The approval was decided before the action: a second decision is refused.
-    RESOLUTION_EXPECTED[("parked", _side, "decision")] = _cell(
-        "approval_not_pending", _RAN, False, True
-    )
-    RESOLUTION_EXPECTED[("resolved", _side, "decision")] = _LATE_DECISION
+    # The same yes again says nothing new: no error, nothing stored, no second run.
+    RESOLUTION_EXPECTED[("parked", _side, "decision")] = _RAN_CELL
+    RESOLUTION_EXPECTED[("resolved", _side, "decision")] = _RAN_CELL
 # Another worker's decision WAITS for the resolver (the decision guard keeps
-# the session lock), then finds the step settled: late.
-RESOLUTION_EXPECTED[("resolving", "other", "decision")] = _LATE_DECISION
+# the session lock), then finds the same yes stored.
+RESOLUTION_EXPECTED[("resolving", "other", "decision")] = _RAN_CELL
 RESOLUTION_EXPECTED[("resolving", "same", "decision")] = None
 
 _ROWS: dict[str, dict[str, Any]] = {
@@ -1182,7 +1192,7 @@ def _resolution(phase: str, side: str, action: str) -> dict[str, Any]:
             patch.setattr(Session, "lock", lock)
             worker.start()
             assert reached.wait(60)
-        if phase != "resolving":
+        if phase != "resolving" or action == "new_message":
             worker.join(60)
         acted.append("pending")
         world.waiting = (worker, found)  # type: ignore[attr-defined]
@@ -1298,17 +1308,24 @@ def _placement_expected(phase: str, gating: str, action: str) -> dict[str, Any] 
             "stopped": None,
             "outcomes": {
                 "u1": [_REPLACED[0]] if replaced else ["lookup:1"],
-                "c2": [_REPLACED[0]] if replaced else [],
+                # Asked, so it gets its outcome when the next turn begins.
+                "c2": [],
             },
             "ran": [] if replaced else [("lookup", 1)],
             "reported_dead": [],
             "sent": [],
         }
     ran_tool = "echo" if gating == "approved" else "lookup"
-    parks = action == "nested_park" or action.startswith("host_step")
+    # A turn from inside a call that a person approved is refused; the tool does not
+    # catch that, so the error is what its call reads.
+    refused = gating == "approved" and action.startswith("nested")
+    parks = not refused and (action == "nested_park" or action.startswith("host_step"))
+    outcome = (
+        f"The tool failed: {HarnessError.session_locked('', 0)}" if refused else f"{ran_tool}:1"
+    )
     return {
         "stopped": "parked_elsewhere" if parks else None,
-        "outcomes": {"c1": [f"{ran_tool}:1"]},
+        "outcomes": {"c1": [outcome]},
         "ran": [(ran_tool, 1)],
         "reported_dead": [],
         "sent": [],
@@ -1489,9 +1506,9 @@ def _r18_g418_copy() -> dict[str, Any]:
 
 def _r18_a3() -> dict[str, Any]:
     world = _r18_world()
-    say(world, ("x", "lookup", {"n": 1}), ("x", "lookup", {"n": 2}))
-    world.text("Done.")
-    world.runtime.send(world.root(), "Go")
+    calls = [LlmToolCall("x", "lookup", {"n": n}) for n in (1, 2)]
+    a_step(world.root(), calls, asks=(), offered=("echo", "lookup"), prompt="Go")
+    write(world.root(), assistant_row("Done.", []))
     world.root().thread().record(
         [
             {
@@ -1637,8 +1654,9 @@ def _r18_lease_lapsed() -> dict[str, Any]:
 R18_CELLS: dict[str, tuple[Callable[[], dict[str, Any]], list[tuple[str, Any]] | None]] = {
     # G-418: an exact host copy after the decision; the call ran once.
     "g418_exact_copy": (_r18_g418_copy, [("echo", 0)]),
-    # A3: a host result row after a step of two same-id calls.
-    "a3_one_assignment": (_r18_a3, [("lookup", {"n": 1}), ("lookup", {"n": 2})]),
+    # A3: a host result row after a step of two same-id calls, both carried out
+    # in the turn that version 0.5.5 stored.
+    "a3_one_assignment": (_r18_a3, []),
     # A17/A18: a newer step approved while the run's ungated call ran.
     "a17_a18_newer_decided": (_r18_newer_approved, [("lookup", {"n": 2}), ("echo", {"n": 9})]),
     # A19: a call answered while an earlier call of its batch ran.
