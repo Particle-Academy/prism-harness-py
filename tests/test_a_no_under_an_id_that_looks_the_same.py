@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 from test_runtime import a_session, guarded_runtime, once
+from written_by_0_5_5 import APPLICATION, write
 
 from prism_harness import LlmRequest, LlmToolCall, Session, record_approval
 
@@ -88,10 +89,13 @@ def test_a_no_that_names_no_question_stops_the_waiting_call() -> None:
 
 
 def beside_a_yes(
-    row: Callable[[str], dict[str, Any]], before: dict[str, Any] | None = None
+    row: Callable[[str], dict[str, Any]],
+    before: dict[str, Any] | None = None,
+    by_0_5_5: bool = False,
 ) -> tuple[dict[str, int], str]:
-    """One approved call with this row stored behind its yes: what ran, and what the
-    model reads in both requests that follow."""
+    """One approved call with this row stored behind its yes, by the application or as
+    version 0.5.5 stored it: what ran, and what the model reads in both requests that
+    follow."""
     session, counts, requests = a_session("guarded"), dict[str, int](), list[LlmRequest]()
     if before is not None:
         session.thread().record([before])
@@ -99,7 +103,10 @@ def beside_a_yes(
     runtime = guarded_runtime(client, counts)
     [pending] = runtime.send(session, "go").pending_approvals
     record_approval(session, pending.id, True)
-    session.thread().record([row(pending.id)])
+    if by_0_5_5:
+        write(session, row(pending.id), by=APPLICATION, run_id=None)
+    else:
+        session.thread().record([row(pending.id)])
     runtime.send(session, "")
     runtime.send(session, "next")
     first, second = (
@@ -132,7 +139,6 @@ AN_ANSWER: dict[str, Any] = {
         pytest.param(lambda own: an_answer(own.upper()), id="another-case"),
         pytest.param(lambda own: an_answer(own[:-1]), id="cut-off"),
         pytest.param(lambda own: an_answer("no"), id="another-text"),
-        pytest.param(lambda own: an_answer(5), id="a-number"),
         pytest.param(lambda own: an_answer(f"apr_{0:032x}"), id="of-another-conversation"),
         pytest.param(lambda own: {**SYSTEM, "approval_id": "", "approved": None}, id="no-id"),
         pytest.param(
@@ -151,6 +157,12 @@ AN_ANSWER: dict[str, Any] = {
 )
 def test_the_model_reads_that_it_is_not_clear(row: Callable[[str], dict[str, Any]]) -> None:
     counts, text = beside_a_yes(row)
+    assert counts == {}
+    assert UNREADABLE in text
+
+
+def test_so_it_does_beside_a_number_that_version_0_5_5_stored() -> None:
+    counts, text = beside_a_yes(lambda _: an_answer(5), by_0_5_5=True)
     assert counts == {}
     assert UNREADABLE in text
 

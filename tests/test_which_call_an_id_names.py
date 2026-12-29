@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 from test_runtime import GUARDED, a_session
+from written_by_0_5_5 import APPLICATION, write
 
 from prism_harness import (
     AgentRuntime,
@@ -127,6 +128,10 @@ class _Chat:
 
     def record(self, *rows: Row) -> None:
         self.session.thread().record(list(rows))
+
+    def of_0_5_5(self, *rows: Row) -> None:
+        """The application's rows as version 0.5.5 stored them, an id also as a number."""
+        write(self.session, *rows, by=APPLICATION, run_id=None)
 
     def record_meanwhile(self) -> None:
         """What the application stores while a tool runs."""
@@ -777,7 +782,7 @@ def test_two_questions_whose_ids_can_be_one_number_start_nothing(
 ) -> None:
     chat = _Chat()
     asks = ((first, "c1"), (second, "c2"))
-    chat.record(USER, _step(("c1", None, 1), ("c2", None, 2), asks=asks))
+    chat.of_0_5_5(USER, _step(("c1", None, 1), ("c2", None, 2), asks=asks))
     assert [chat.decide(each, True) for each in answers] == [None, None]
     chat.goes_on([], [NO_RESULT, NO_RESULT])
 
@@ -785,14 +790,16 @@ def test_two_questions_whose_ids_can_be_one_number_start_nothing(
 def test_a_yes_that_comes_back_in_the_form_of_the_other_number_starts_nothing() -> None:
     chat = _Chat()
     asks = (("5", "c1"), (5.0, "c2"))
-    chat.harness(USER, _step(("c1", None, 1), ("c2", None, 2), asks=asks))
-    chat.record(_answer(5, True))
+    offered = {"harness_tool_names": ["echo", "shout"]}
+    step = {**_step(("c1", None, 1), ("c2", None, 2), asks=asks), **offered}
+    write(chat.session, USER, step, run_id="run-1")
+    chat.of_0_5_5(_answer(5, True))
     chat.goes_on([], [UNCLEAR, NOBODY])
 
 
 def test_nor_does_one_whose_id_can_be_the_number_of_an_earlier_question() -> None:
     chat = _Chat()
-    chat.record(USER, _step(("c1", None, 1), asks=((5.0, "c1"),)), _result("c1"))
+    chat.of_0_5_5(USER, _step(("c1", None, 1), asks=((5.0, "c1"),)), _result("c1"))
     chat.record(_step(("c2", None, 2), asks=(("5", "c2"),)))
     assert chat.decide("5", True) is None
     chat.goes_on([], [STORED, NO_RESULT])
@@ -801,12 +808,12 @@ def test_nor_does_one_whose_id_can_be_the_number_of_an_earlier_question() -> Non
 def test_control_whole_numbers_and_one_number_alone_run_on_their_own_yes() -> None:
     chat = _Chat()
     asks = ((BIG, "c1"), (BIG - 1, "c2"))
-    chat.record(USER, _step(("c1", None, 1), ("c2", None, 2), asks=asks))
+    chat.of_0_5_5(USER, _step(("c1", None, 1), ("c2", None, 2), asks=asks))
     assert [chat.decide(str(each), True) for each in (BIG, BIG - 1)] == [None, None]
     chat.goes_on([1, 2], ["ran 1", "ran 2"])
 
     alone = _Chat()
-    alone.record(USER, _step(("c1", None, 1), asks=((7.0, "c1"),)))
+    alone.of_0_5_5(USER, _step(("c1", None, 1), asks=((7.0, "c1"),)))
     assert alone.decide("7.0", True) is None
     alone.goes_on([1], ["ran 1"])
 
