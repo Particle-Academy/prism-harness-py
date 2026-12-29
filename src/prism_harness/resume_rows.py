@@ -25,12 +25,9 @@ from prism_harness.thread_rows import (
     UNUSABLE_ARGUMENTS_RECORD,
     StoredRow,
     ToolCallInput,
-    _paired,
-    _thread_steps,
     as_stored_call,
     assistant_row,
     is_marked,
-    started_calls,
     tool_result_entry,
     tool_result_row,
 )
@@ -365,21 +362,21 @@ def without_copied_calls(rows: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[
 
 
 def without_calls_asked_again(entries: Sequence[StoredRow]) -> list[dict[str, Any]]:
-    """The stored rows, without each call of the application's that asks a finished call
+    """The stored rows, without each call of the application's that asks an earlier call
     again. Nothing stored changes.
 
-    Such a call has the id, the tool and the arguments of a call in an earlier row that
-    had a result when this row was stored, or that has started, and it comes with a
-    question of its own. It is no new call: an answer to that question starts nothing. The
-    question goes with it, also one in a row of its own. With another number of questions
-    than calls under the id, nothing says which call each is about, so all of them go.
+    Such a call has the id, the tool and the arguments of a call in an earlier row, done
+    or still open, and it comes with a question of its own. It is no new call: an answer
+    to that question starts nothing, and an earlier question still waits for its own. The
+    new question goes with it, also one in a row of its own. With another number of
+    questions than calls under the id, nothing says which call each is about, so all go.
 
     A call with another tool or other arguments is another call, also under the same id. A
     row the harness recorded holds no copy, and a call that brings no new question stays.
     """
     rows = [entry.message for entry in entries]
-    started: set[tuple[int, str, str]] | None = None
-    seen: set[str] = set()
+    #: The calls of the earlier rows.
+    seen: set[tuple[str, str, str]] = set()
     #: The approval ids of the questions that stay.
     asked: set[str] = set()
     for at, entry in enumerate(entries):
@@ -390,45 +387,23 @@ def without_calls_asked_again(entries: Sequence[StoredRow]) -> list[dict[str, An
         if row.get("type") != "assistant":
             continue
         calls = _dicts(row.get("tool_calls"))
-        ids = {call["id"] for call in calls if _copy_key(call) is not None}
-        if not entry.harness and not ids.isdisjoint(seen):
-            started = started_calls(entries) if started is None else started
-            finished = _finished_calls(entries[:at], started)
-            _drop_asked_again(rows, at, finished, asked)
-        seen |= ids
+        keys = {key for call in calls if (key := _copy_key(call)) is not None}
+        if not entry.harness and not keys.isdisjoint(seen):
+            _drop_asked_again(rows, at, seen, asked)
+        seen |= keys
         asked |= {
             _text(one.get("approval_id")) for one in _dicts(rows[at].get("tool_approval_requests"))
         }
     return rows
 
 
-def _finished_calls(
-    entries: Sequence[StoredRow], started: Collection[tuple[int, str, str]]
-) -> set[tuple[str, str, str]]:
-    """The calls of these rows that have a result in them, or are among ``started``."""
-    steps, _ = _thread_steps(entries)
-    stored = [
-        calls
-        for entry in entries
-        if entry.message.get("type") == "assistant"
-        and (calls := _dicts(entry.message.get("tool_calls")))
-    ]
-    return {
-        key
-        for (position, _, _), results, calls in zip(steps, _paired(steps), stored, strict=True)
-        for index, call in enumerate(calls)
-        if (key := _copy_key(call)) is not None
-        and (index in results or (position, key[0], key[1]) in started)
-    }
-
-
 def _drop_asked_again(
     rows: list[dict[str, Any]],
     at: int,
-    finished: Collection[tuple[str, str, str]],
+    earlier: Collection[tuple[str, str, str]],
     asked: Collection[str],
 ) -> None:
-    """Take the calls of the row at ``at`` that are among ``finished`` and have a question
+    """Take the calls of the row at ``at`` that are among ``earlier`` and have a question
     not yet ``asked`` out of ``rows``, with their questions."""
     row = rows[at]
     calls = _dicts(row.get("tool_calls"))
@@ -450,7 +425,7 @@ def _drop_asked_again(
     for call_id in dict.fromkeys(key[0] for call in calls if (key := _copy_key(call))):
         own = [call for call in calls if call.get("id") == call_id]
         about = [question for question in questions if question[3] == call_id]
-        copies = [_copy_key(call) in finished for call in own]
+        copies = [_copy_key(call) in earlier for call in own]
         new = [approval not in asked for _, _, approval, _ in about]
         if len(own) == len(about):
             told = [copy and is_new for copy, is_new in zip(copies, new, strict=True)]

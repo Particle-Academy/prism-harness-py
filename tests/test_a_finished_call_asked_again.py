@@ -1,6 +1,6 @@
-"""An application stores a call that already has its result once more, with a new question.
+"""An application stores a call once more, with a new question.
 
-The id, the tool and the arguments are the same, so it is no new call. A yes to the new
+The first one is done or still waits. The id, the tool and the arguments are the same, so it is no new call. A yes to the new
 question is refused, one the application stored itself starts nothing, and the call is sent
 once. Another tool or other arguments under the id make another call, which waits for its
 own yes. The model is scripted, and the tools count their own runs.
@@ -77,8 +77,11 @@ class _Chat:
     def record(self, *rows: dict[str, Any]) -> None:
         self.session.thread().record(list(rows))
 
-    def paris_ran(self) -> None:
+    def paris_waits(self) -> None:
         self.record({"type": "user", "content": "Weather in Paris?"}, a_step([PARIS], "apr_1"))
+
+    def paris_ran(self) -> None:
+        self.paris_waits()
         record_approval(self.session, "apr_1", True)
         self.runtime.send(self.session, "")
         assert self.counts == {"echo": 1}
@@ -128,6 +131,37 @@ def test_an_answer_to_the_new_question_starts_nothing(question: str, message: bo
     assert chat.pending() == []
     chat.refuses(approval)
     chat.record(a_stored_yes(approval))
+    chat.goes_on()
+
+    assert chat.counts == {"echo": 1}
+    assert chat.cities_sent() == ["Paris"]
+
+
+@pytest.mark.parametrize("question", sorted(QUESTIONS))
+@pytest.mark.parametrize("stored", [False, True], ids=["refused", "stored-by-the-application"])
+@pytest.mark.parametrize("copy_first", [False, True], ids=["first-call-first", "copy-first"])
+def test_a_copy_of_a_waiting_call_leaves_its_question_open_and_starts_nothing(
+    question: str, stored: bool, copy_first: bool
+) -> None:
+    approval, rows = QUESTIONS[question]
+    chat = _Chat()
+    chat.paris_waits()
+    chat.record(*rows)
+
+    def yes_to_the_copy() -> None:
+        chat.refuses(approval)
+        if stored:
+            chat.record(a_stored_yes(approval))
+
+    assert chat.pending() == ["apr_1"]
+    if copy_first:
+        yes_to_the_copy()
+        assert chat.pending() == ["apr_1"]
+    record_approval(chat.session, "apr_1", True)
+    chat.runtime.send(chat.session, "")
+    assert chat.counts == {"echo": 1}
+    if not copy_first:
+        yes_to_the_copy()
     chat.goes_on()
 
     assert chat.counts == {"echo": 1}
