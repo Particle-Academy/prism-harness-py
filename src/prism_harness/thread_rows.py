@@ -541,6 +541,13 @@ def approval_tool_scope(
     return list(dict.fromkeys(names)), True
 
 
+def _cannot_be_used(call: Mapping[str, Any]) -> bool:
+    """Whether a stored call's arguments are flagged as unusable, or are no map of named
+    values."""
+    flagged = call.get("arguments_malformed") is True
+    return flagged or usable_arguments(call.get("arguments")) is None
+
+
 def unusable_stored_calls(rows: Sequence[Mapping[str, Any]]) -> set[str]:
     """The ids of stored calls whose arguments cannot be used.
 
@@ -2578,8 +2585,9 @@ def lost_its_question(step: StoredRow, assistant: Mapping[str, Any]) -> bool:
 def replay_view(entries: Sequence[StoredRow]) -> list[dict[str, Any]]:
     """The thread as it is sent to the model: :func:`thread_view`, in which each
     call has one result, in the row right after its step, and an id no other
-    call has. A call whose result is not known reads that it may have run.
-    Nothing of it is stored."""
+    call has. A call whose result is not known reads that it may have run. A call whose
+    arguments cannot be used is sent as :func:`as_stored_call` says, never with an empty
+    set nobody gave. Nothing of it is stored."""
     view = thread_view([entry.message for entry in entries], entries)
     steps, _ = _thread_steps(entries)
     read, refused = _results_read(entries, steps)
@@ -2656,6 +2664,18 @@ def replay_view(entries: Sequence[StoredRow]) -> list[dict[str, Any]]:
             answered.sort(key=lambda one: one[0])
         after = sent[at + 1]
         after["tool_results"] = [*(entry for _, entry in answered), *after["tool_results"]]
+    # Last, so that every pairing above reads such arguments as none.
+    as_given = [
+        given
+        for entry in entries
+        if entry.message.get("type") == "assistant"
+        and (given := _dicts(entry.message.get("tool_calls")))
+    ]
+    for given, at in zip(as_given, placed, strict=True):
+        sent[at]["tool_calls"] = [
+            as_stored_call(call) if _cannot_be_used(own) else call
+            for call, own in zip(sent[at]["tool_calls"], given, strict=True)
+        ]
     reasons = [no["reason"] or "" for no in _standing_decisions(entries).values()]
     broken = [reason for reason in reasons if _has_lone_surrogate(reason)]
     for row in (each for each in sent if each.get("type") == "tool_result"):
