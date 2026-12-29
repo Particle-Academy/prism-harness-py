@@ -192,6 +192,18 @@ class SubagentRunner:
                     outcome="failed",
                     text=f"The [{subagent.name}] subagent failed. Calls it made may have run.",
                 )
+            if isinstance(error, StartRefused) and context.ledger.calls > calls:
+                # Stopped while it carried out the answers to its earlier questions.
+                return SubagentResult(
+                    subagent=subagent.name,
+                    run_id=run_id,
+                    parent_run_id=parent_run_id,
+                    outcome=outcome,
+                    text=(
+                        f"The [{subagent.name}] subagent did not start its task: {reason}. "
+                        "Calls it made may have run."
+                    ),
+                )
             return _refused(subagent.name, run_id, parent_run_id, outcome, reason)
 
     def _child(self, subagent: Subagent, parent: Session) -> Session:

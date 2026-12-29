@@ -379,12 +379,13 @@
   result's text (a tool may return any text) and never by a tool call id
   (providers reuse them across turns), so a person's approval of a call that
   ran, or of a later call under a reused id, always stands.
-- A decision a person recorded that a resume could still act on (an approved
-  or denied call with no result yet, on a child whose approvals are
-  answerable) refuses a runner start exactly like a pending one
-  (`child_waiting`, `denied`, nothing written), at the start gate and again
-  under the child write's lock: a model cannot void a person's decision by
-  delegating. The host resumes the child to act on it.
+- A subagent that is called again while a person can still answer one of its
+  questions is not started (`child_waiting`, `denied`, nothing written), at the
+  start gate and again under the child write's lock. Once every question is
+  answered, the start carries the answers out first: an approved call runs, a
+  denied one reads the reason, and then the subagent reads its new task. A start
+  that is cancelled or out of time before that stores no task, and the answers
+  stay.
 - A failed run's cleanup (undoing a start, failing the run, `RunFailed`, the
   plan and count bookkeeping) runs first and step by step, and an exception's
   attributes are read only guarded: a host exception that never ran

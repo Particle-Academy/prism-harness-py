@@ -742,6 +742,10 @@ stay for a later `send()`. The same is true of a message sent beside another run
 of the session that is still live. It is refused with the code `run_live` while
 that run's step has an open call.
 
+A subagent that is called again while one of its own questions is open is not
+started. Once a person has answered every question, the next start carries the
+answers out first, and then the subagent reads its new task.
+
 What a subagent uses that such an approved call starts is taken from the run that
 asked for the approval, also when the call is carried out beside a new message:
 from the steps that run had left, and from the shared budget of its plan. The turn

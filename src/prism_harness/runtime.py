@@ -1159,12 +1159,15 @@ class AgentRuntime:
 
             # Decisions recorded since the run stopped are acted on FIRST, before
             # a new prompt is recorded, so the results land after the calls they
-            # answer rather than after the new turn. Never by a runner start: it
-            # acts on no recorded decision, and its task row ends every call
-            # still pending on the child, as not run. Nor by a message sent
-            # beside another run that is still live: it carries nothing out, and
-            # its row is refused while that run's step has an open call.
-            if started is None and not (prompt != "" and _CONCURRENT.get().get(thread.key)):
+            # answer rather than after the new turn. By a runner start only when
+            # every question of the child was answered as it began: its task row
+            # ends every call that is still open. Never by a message sent beside
+            # another run that is still live: it carries nothing out, and its row
+            # is refused while that run's step has an open call.
+            answered = started is not None and bool(started["answers"])
+            if (started is None or answered) and not (
+                prompt != "" and _CONCURRENT.get().get(thread.key)
+            ):
                 # Beside a new message, a subagent an approved call starts still
                 # spends from the budget of the run that asked for it.
                 asked_before = (
@@ -1202,6 +1205,17 @@ class AgentRuntime:
                 )
             ):
                 thread.record([_user_row(prompt, attachments)], run_id, _HARNESS_RECORDING)
+
+            if (
+                answered
+                and run.ledger._stopped(run.budget)
+                and self._unresolved(thread._entries(), mode) is not None
+            ):
+                # Stopped before it carried an answer out: its task would end the
+                # call, so it is not stored either, and the answer stays.
+                if run.ledger.cancelled:
+                    raise StartRefused("cancelled", "cancelled")
+                raise StartRefused("time", "exhausted")
 
             ended: list[ToolCallInput] = []
             if prompt != "" and started is not None:
@@ -1375,7 +1389,7 @@ class AgentRuntime:
         first = _allowance(facts, False)
         now, ttl = self._plans.now(), self.lock_ttl(session)
         pending = "none"
-        if _awaiting(stored):
+        if pending_approval_ids(stored):
             pending = "answerable" if _decidable(session, stored) else "unanswerable"
         if self._plans._ledger_for(session, prompt, context, "runner", mode.name) is not None:
             # Only the plan's own step run under a runner context routes to a
@@ -1412,13 +1426,25 @@ class AgentRuntime:
             raise StartRefused(str(found["refused"]), str(found["outcome"]))
         steps = int(found["start"]["steps"])
 
+        # Whether a person has answered every question the child waits on and nothing
+        # has carried the answers out yet: this start does so before its task.
+        answers = False
+
         def recheck() -> None:
             # Under (b)'s lock: the child's pending approvals re-read with the
             # gate's answerability rule, so an approval a person can answer,
-            # parked since the gate read, refuses the start.
+            # parked since the gate read, refuses the start. Read before this
+            # start's own records replace the child's: what the child was started
+            # under says whether an answer to it still counts.
+            nonlocal answers
             rows = session.thread().rows()
-            if _awaiting(rows) and _decidable(session, rows):
+            waiting = bool(pending_approval_ids(rows))
+            if not waiting and not decided_unresolved_ids(rows):
+                return
+            decidable = _decidable(session, rows)
+            if waiting and decidable:
                 raise StartRefused("child_waiting", "denied")
+            answers = decidable
 
         # (a) the tree hold: refused (nothing stored) when a race since the
         # read shrank the grant.
@@ -1457,6 +1483,7 @@ class AgentRuntime:
             "tree_left": tree_left,
             "base": base,
             "written": written,
+            "answers": answers,
         }
 
     def _undo_start(
@@ -3392,8 +3419,7 @@ def _plain_text(value: Any) -> Any:
 def _awaiting(rows: Sequence[Mapping[str, Any]]) -> bool:
     """Whether the session waits on a person's approval a resume would act
     on: one still undecided, or one decided whose call has no result yet
-    (G-387 round 10). Either refuses a runner start while it is answerable,
-    so a delegation never voids a decision a person recorded."""
+    (G-387 round 10)."""
     return bool(pending_approval_ids(rows)) or bool(decided_unresolved_ids(rows))
 
 
