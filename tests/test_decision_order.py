@@ -124,15 +124,17 @@ def test_two_concurrent_decisions_on_one_id_are_serialised(
 ) -> None:
     """Two decisions on one id at once, in a FORCED order: the first holds the
     thread's lock at its check until the second is waiting on it. The
-    second is judged on what the first wrote: refused, unless it is a deny
-    after an approve, which is recorded and revokes it (denial wins). Either
-    way the call runs only when the one standing decision approves it.
+    second is judged on what the first wrote: an approve after a deny is refused, a deny
+    after an approve is recorded and revokes it (denial wins), and the same answer again
+    is taken and stores nothing. Either way the call runs only when the one standing
+    decision approves it.
 
     (The order used to be left to the scheduler, and the test assumed the deny
     went first; a runner where the approve won read the revoking deny as a
     double decision.)"""
     rig = Rig()
     approval = rig.pause()
+    before = len(rig.session.thread().messages())
     entered = threading.Event()
     release = threading.Event()
 
@@ -149,7 +151,7 @@ def test_two_concurrent_decisions_on_one_id_are_serialised(
     def decide(approved: bool) -> None:
         try:
             record_approval(rig.session, approval, approved, None if approved else "no")
-            outcomes.append((approved, "recorded"))
+            outcomes.append((approved, "taken"))
         except HarnessError as error:
             outcomes.append((approved, error.code))
 
@@ -166,9 +168,10 @@ def test_two_concurrent_decisions_on_one_id_are_serialised(
 
     revokes = first is True and second is False
     assert outcomes == [
-        (first, "recorded"),
-        (second, "recorded" if revokes else "approval_not_pending"),
+        (first, "taken"),
+        (second, "approval_not_pending" if second and not first else "taken"),
     ]
+    assert len(rig.session.thread().messages()) == before + (2 if revokes else 1)
     assert [d["approved"] for d in rig.decisions()] == ([True, False] if revokes else [first])
 
     monkeypatch.setattr("prism_harness.runtime.takes_decision", takes_decision)

@@ -47,7 +47,6 @@ from test_step_allowance_r6 import dead_approval_child
 
 from prism_harness import (
     AgentRuntime,
-    HarnessError,
     HarnessEvent,
     HarnessEvents,
     LlmResponse,
@@ -124,10 +123,14 @@ def say(world: World, *calls: tuple[str, str, dict[str, Any]]) -> None:
     )
 
 
-def not_answerable_again(world: World, approval: str) -> None:
-    with pytest.raises(HarnessError) as caught:
-        record_approval(world.fresh().child("worker"), approval, True)
-    assert caught.value.code == "approval_not_pending"
+def the_same_yes_changes_nothing(world: World, approval: str) -> None:
+    """The yes this call ran on, given again: no error, nothing stored, nothing run."""
+    before = [entry.message for entry in world.fresh().child("worker").thread().messages()]
+    ran = list(world.ran)
+    record_approval(world.fresh().child("worker"), approval, True)
+    after = [entry.message for entry in world.fresh().child("worker").thread().messages()]
+    assert after == before
+    assert world.ran == ran
 
 
 # -- 1. ended only by the harness-only field -------------------------------------
@@ -147,7 +150,7 @@ def test_a_tool_returning_the_ended_text_keeps_its_approval_on_a_resume() -> Non
     assert approval_decisions(rows).get(approval) is True
     assert approval not in ended_approval_ids(rows)
     assert pending_approval_ids(rows) == []
-    not_answerable_again(world, approval)
+    the_same_yes_changes_nothing(world, approval)
 
 
 @pytest.mark.parametrize("path", ["direct", "tool"])
@@ -167,7 +170,7 @@ def test_a_tool_returning_the_ended_text_keeps_its_approval_after_a_start(path: 
     assert approval_decisions(rows).get(approval) is True
     assert approval not in ended_approval_ids(rows)
     assert world.pending(world.fresh().child("worker")) == []
-    not_answerable_again(world, approval)
+    the_same_yes_changes_nothing(world, approval)
 
 
 def forged_results(approval: str) -> dict[str, object]:
@@ -310,7 +313,7 @@ def test_z1_a_reused_id_after_a_start_ended_a_call_stays_answerable() -> None:
     assert approval_decisions(rows).get(approval) is True
     assert approval not in ended_approval_ids(rows)
     assert ended in ended_approval_ids(rows)
-    not_answerable_again(world, approval)
+    the_same_yes_changes_nothing(world, approval)
 
 
 def test_z2_a_call_a_start_ended_reads_ended_whatever_ran_under_its_id() -> None:

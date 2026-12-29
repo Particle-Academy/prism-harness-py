@@ -356,9 +356,18 @@ def test_a_start_ends_each_call_with_its_own_approval_id(decided: bool) -> None:
     assert marked == [{"approval_ids": approvals}]
     assert ended_approval_ids(stored) == set(approvals)
     assert world.ran_with == []
+    before = [entry.message for entry in world.fresh().child("worker").thread().messages()]
     for approval in approvals:
-        with pytest.raises(HarnessError):
+        if decided and approval == approvals[1]:
+            # It has this yes already: no error, and nothing is stored.
             record_approval(world.fresh().child("worker"), approval, True)
+            continue
+        with pytest.raises(HarnessError) as caught:
+            record_approval(world.fresh().child("worker"), approval, True)
+        assert caught.value.code == "approval_not_pending"
+    after = [entry.message for entry in world.fresh().child("worker").thread().messages()]
+    assert after == before
+    assert world.ran_with == []
 
 
 def test_a_start_ends_unique_calls_with_their_own_approval_ids() -> None:

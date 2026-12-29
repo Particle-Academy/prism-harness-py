@@ -112,9 +112,16 @@ def test_a_replaced_step_mark_is_read_by_thread_position(name: str) -> None:
     world.text("Done.")
     world.fresh()
     world.runtime.send(load_again(world), "")
+    before = [entry.message for entry in load_again(world).thread().messages()]
     for approval in approvals:
-        with pytest.raises(HarnessError):
+        if name == "user-resumed" and approval == approvals[0]:
+            # It holds this yes already: no error, and nothing is stored.
             record_approval(load_again(world), approval, True)
+            continue
+        with pytest.raises(HarnessError) as caught:
+            record_approval(load_again(world), approval, True)
+        assert caught.value.code == "approval_not_pending"
+    assert [entry.message for entry in load_again(world).thread().messages()] == before
 
     # One denial per gated call, never a second written by main.
     assert denials_for_the_parked_step(load_again(world)) == 2

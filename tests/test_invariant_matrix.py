@@ -384,11 +384,15 @@ def _refs(value: object) -> dict[str, Any] | None:
 
 
 def _decision(session: Session, approval: str | None) -> str:
+    """A yes: refused, ``recorded``, or ``accepted`` where the same yes stands already and
+    the stored rows are equal before and after it."""
+    before = [entry.message for entry in session.thread().messages()]
     try:
         record_approval(session, approval or "apr_none", True)
     except HarnessError as error:
         return str(error.code)
-    return "recorded"
+    after = [entry.message for entry in session.thread().messages()]
+    return "accepted" if after == before else "recorded"
 
 
 def _resume(world: World, session: Session) -> str:
@@ -765,8 +769,11 @@ def observed(scenario: str, outcome: str) -> dict[str, Any]:
         "E": {
             "approval": ((), approval is not None),
             "paused": False,
-            "decision": "approval_not_pending",
-            "decision_same": "approval_not_pending",
+            # In the ``mixed`` scenario a person said yes before the start.
+            **dict.fromkeys(
+                ("decision", "decision_same"),
+                "accepted" if scenario == "mixed" else "approval_not_pending",
+            ),
             # The exact bytes the store holds: the reference shape, the
             # ended approvals in call order.
             "mark": ['{"approval_ids": [' + ", ".join(f'"{each}"' for each in ending) + "]}"]

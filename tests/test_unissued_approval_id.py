@@ -172,14 +172,14 @@ def test_the_real_id_works_exactly_as_before() -> None:
     assert len(rig.requests) == 2
 
 
-def test_refuses_a_repeat_of_an_id_already_answered() -> None:
+def test_a_repeat_of_the_yes_a_call_ran_on_changes_nothing() -> None:
     rig = gated()
     first = rig.agent.send(rig.session, "go")
     record_approval(rig.session, first.pending_approvals[0].id, True)
     rig.agent.send(rig.session, "")
     before = rig.rows()
 
-    refused(rig.session, first.pending_approvals[0].id)
+    record_approval(rig.session, first.pending_approvals[0].id, True)
 
     assert len(rig.requests) == 2
     assert rig.rows() == before

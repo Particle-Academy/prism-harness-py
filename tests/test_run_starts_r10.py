@@ -564,9 +564,11 @@ def test_a_call_a_start_ended_never_reads_as_approved() -> None:
     assert "Not run" in str(rows)
     assert approval not in approval_decisions(rows)
     assert world.pending(world.child("worker")) == []
-    with pytest.raises(HarnessError) as caught:
-        record_approval(world.fresh().child("worker"), approval, True)
-    assert caught.value.code == "approval_not_pending"
+    # The same yes again raises nothing, stores nothing and runs nothing.
+    before = [entry.message for entry in world.fresh().child("worker").thread().messages()]
+    record_approval(world.fresh().child("worker"), approval, True)
+    after = [entry.message for entry in world.fresh().child("worker").thread().messages()]
+    assert after == before
     assert "echo" not in world.ran
 
 

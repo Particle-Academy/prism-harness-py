@@ -45,7 +45,6 @@ from test_step_allowance import World, rewrite_paused_row
 from test_step_allowance_r6 import dead_approval_child
 
 from prism_harness import (
-    HarnessError,
     RunBudget,
     RunContext,
     Session,
@@ -125,10 +124,12 @@ def test_a_start_ends_a_gated_call_that_shares_its_id_with_an_ungated_one(order:
     assert marks(world) == [{"approval_ids": [approval]}]
     assert approval in ended_approval_ids(stored)
     assert approval_decisions(stored).get(approval) is not True
+    # The same yes again raises nothing, stores nothing and runs nothing.
+    before = [entry.message for entry in world.fresh().child("worker").thread().messages()]
+    record_approval(world.fresh().child("worker"), approval, True)
+    after = [entry.message for entry in world.fresh().child("worker").thread().messages()]
+    assert after == before
     assert ("echo", {"n": 1}) not in world.ran_with
-    with pytest.raises(HarnessError) as caught:
-        record_approval(world.fresh().child("worker"), approval, True)
-    assert caught.value.code == "approval_not_pending"
 
 
 @pytest.mark.parametrize("order", ORDERS)
@@ -472,9 +473,10 @@ def test_a_start_that_fails_after_its_task_row_keeps_its_records() -> None:
 # -- new channels ------------------------------------------------------------------
 
 
-def test_a_repeated_id_among_the_requests_alone_records_denials() -> None:
+def test_a_decision_for_a_call_with_two_questions_is_stored_as_given() -> None:
     """A stored step whose calls are unique but whose requests both name one
-    call (written by another writer): every decision on it is a denial."""
+    call (written by another writer): the decision is stored as the person gave it. Only
+    the call with two questions stops."""
     world = Recording()
     approvals = child_parked_on(world, ("a", "echo", {"n": 1}), ("b", "echo", {"n": 2}))
 
@@ -486,8 +488,9 @@ def test_a_repeated_id_among_the_requests_alone_records_denials() -> None:
     record_approval(world.fresh().child("worker"), approvals[0], True)
 
     assert stored_decisions(world) == [
-        {"approval_id": approvals[0], "approved": False, "reason": REPEATED}
+        {"approval_id": approvals[0], "approved": True, "reason": None}
     ]
+    assert world.ran_with == []
 
 
 def test_a_start_whose_task_row_is_written_hands_its_tree_hold_over() -> None:
