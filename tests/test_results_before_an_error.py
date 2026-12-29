@@ -109,8 +109,8 @@ def test_a_store_that_fails_between_two_calls(tmp_path: Path) -> None:
     with pytest.raises(OSError, match="read 1 failed"):
         case.runtime.send(case.session, "go")
     read = case.read()
-    assert read["c1"] == "echoed:x" and read["c2"].endswith("it may have run")
     assert case.ran == 1
+    assert read == {"c1": "echoed:x", "c2": "Not run: the call could not be started."}
 
 
 def test_a_store_that_fails_between_two_approved_calls(tmp_path: Path) -> None:

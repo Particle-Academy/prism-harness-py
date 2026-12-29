@@ -101,6 +101,9 @@
   running when you cancel the plan goes on; cancel the ledger of its `RunContext`
   to stop it. A plan with a shared budget takes no `RunContext`, so its running
   turn cannot be stopped from outside.
+- When a call ends the run with an error, the calls behind it in the same reply
+  read "Not run: the call could not be started." A call that a person approved, or
+  that still waits for a person, gets no result: its approval stays.
 - A subagent that an approved call starts beside a new message spends from the run
   that asked for the approval: from the steps that run had left, and from the
   shared budget of its plan. The turn with the new message keeps its own budget.

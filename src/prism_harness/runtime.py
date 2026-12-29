@@ -2064,6 +2064,8 @@ class AgentRuntime:
                     results.append(tool_result_entry(call, _RUN_STOPPED))
                     continue
 
+                # How far this call came: its start was tried, and stored.
+                tried = began = False
                 try:
                     # Read right before the call: an earlier call of this step may
                     # have taken long enough for the mode to be switched.
@@ -2130,21 +2132,12 @@ class AgentRuntime:
                     # that ran and whose result then failed to be stored reads
                     # that it may have run, and one that a later step or message
                     # replaced, or that has a result already, never runs.
+                    begun = sum((one.id, one.name) == (call.id, call.name) for one in began_now)
+                    tried = True
                     try:
-                        begun = sum((one.id, one.name) == (call.id, call.name) for one in began_now)
                         unstarted = self._start_ungated(thread, run_id, step_position, call, begun)
                     except Exception:
                         called.pop()
-                        # No start is stored, so neither this call nor one behind
-                        # it ran. Each reads that, unless it waits for a person.
-                        results += [
-                            tool_result_entry(
-                                other,
-                                not_run.get(at, NOT_STARTED_RESULT),
-                            )
-                            for at, other in enumerate(calls)
-                            if at >= place and other not in asked
-                        ]
                         raise
                     if unstarted is not None:
                         called.pop()
@@ -2162,17 +2155,33 @@ class AgentRuntime:
                         )
                     began_now.append(call)
                     underway.append(call)
+                    began = True
                     results.append(self._invoke(tool, call, arguments))
                 except Exception:
-                    if results:
-                        # The calls before this one are done, and their results are kept
-                        # where the store takes them. This error is the one raised.
-                        with suppress(Exception):
-                            thread.record(
-                                [{**tool_result_row(results), **answers}],
-                                run_id,
-                                _HARNESS_RECORDING,
-                            )
+                    # The calls before this one are done, and their results are kept
+                    # where the store takes them. The calls behind it were never tried:
+                    # each reads that it did not start, unless it waits for a person.
+                    # This error is the one raised.
+                    behind = [
+                        tool_result_entry(other, not_run.get(at, NOT_STARTED_RESULT))
+                        for at, other in enumerate(calls)
+                        if at > place and other not in asked
+                    ]
+                    with suppress(Exception):
+                        thread._append(
+                            partial(
+                                _outcomes_at_an_error,
+                                results=results,
+                                failed=None if began else call,
+                                starts=sum(_same_name(one, call) for one in began_now)
+                                if tried
+                                else None,
+                                behind=behind,
+                                position=step_position,
+                            ),
+                            run_id,
+                            _BY_HARNESS,
+                        )
                     raise
 
             if results:
@@ -3305,6 +3314,37 @@ def _row_at(
 ) -> list[dict[str, Any]]:
     """The row at thread ``position``, alone, as every reader takes it."""
     return [row for row, entry in zip(rows, held, strict=True) if entry.position == position]
+
+
+def _same_name(one: ToolCallInput, other: ToolCallInput) -> bool:
+    return (one.id, one.name) == (other.id, other.name)
+
+
+def _outcomes_at_an_error(
+    entries: list[ThreadMessage],
+    results: list[dict[str, Any]],
+    failed: ToolCallInput | None,
+    starts: int | None,
+    behind: list[dict[str, Any]],
+    position: int,
+) -> list[dict[str, Any]]:
+    """The row a step's calls get when one of them ends the run with an error.
+
+    ``failed`` is that call where its tool was not invoked. It reads that it did not
+    start only where the stored rows show no start of it: a write that raised may
+    have been stored, and the call then keeps the start without a result. ``starts``:
+    how many calls told as it is this run started before it; None where its own start
+    was not tried."""
+    # Read without the starts, which name a call by id and tool only. A call that got a
+    # result meanwhile keeps that one.
+    still_open = open_calls([e for e in entries if e.message.get(STARTED_KEY) is None], position)
+    told = list(results)
+    if failed is not None and (
+        starts is None or sum(_starts(entry, position, failed) for entry in entries) == starts
+    ):
+        told.append(tool_result_entry(failed, NOT_STARTED_RESULT))
+    told += [e for e in behind if (e["tool_call_id"], e["tool_name"], None) in still_open]
+    return [{**tool_result_row(told), ANSWERS_STEP: {"position": position}}] if told else []
 
 
 def _approved_waiting(entries: list[ThreadMessage]) -> bool:

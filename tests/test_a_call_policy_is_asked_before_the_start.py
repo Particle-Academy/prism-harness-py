@@ -256,14 +256,15 @@ def test_an_error_of_the_policy_about_a_free_call_ends_the_run(free: _App, kind:
 
     assert free.turn("go") is error
     assert (free.ran, free.asked) == (["pay"], ["pay", "ship"])
-    assert free.results() == {"pay": "pay done"}
+    not_started = "Not run: the call could not be started."
+    read = {"pay": "pay done", "ship": not_started, "mail": not_started}
+    assert free.results() == read
 
     free.says = lambda _name: True
     assert free.turn("next") is None
     # No later run starts them, and the model may call them again.
     assert (free.ran, free.asked) == (["pay"], ["pay", "ship"])
-    not_known = "Tool call has no stored result, it may have run"
-    assert free.read() == {"pay": "pay done", "ship": not_known, "mail": not_known}
+    assert free.read() == read
     assert not free.leaked()
 
 
@@ -309,7 +310,8 @@ def test_a_free_call_the_policy_refuses_ends_the_run(free: _App) -> None:
     assert isinstance(error, H.HarnessError)
     assert error.code == "call_not_authorized"
     assert (free.ran, free.asked) == (["pay"], ["pay", "ship"])
-    assert free.results() == {"pay": "pay done"}
+    not_started = "Not run: the call could not be started."
+    assert free.results() == {"pay": "pay done", "ship": not_started, "mail": not_started}
 
 
 def test_control_each_allowed_call_is_asked_about_once_and_runs_once(
@@ -385,6 +387,9 @@ def test_a_wrapper_class_that_keeps_handle_is_asked_before_the_start(
     goes_on = answer == "yes" or (answer == "no" and asks)
     ran = [name for name in _NAMES if name != "ship" or answer == "yes"] if goes_on else ["pay"]
     results = {name: _DONE[name] for name in ran}
+    if not goes_on and not asks:
+        for name in ("ship", "mail"):
+            results[name] = "Not run: the call could not be started."
     if answer == "raises":
         assert ended is error
     elif goes_on:
@@ -394,7 +399,7 @@ def test_a_wrapper_class_that_keeps_handle_is_asked_before_the_start(
     else:
         assert isinstance(ended, H.HarnessError)
         assert ended.code == "call_not_authorized"
-    assert (app.ran, app.started()) == (ran, ran if asks else [])
+    assert (app.ran, app.started()) == (ran, ran)
     assert app.asked_inside == (_NAMES if goes_on else ["pay", "ship"])
     assert app.asked == (app.asked_inside if outside else [])
     assert app.results() == results

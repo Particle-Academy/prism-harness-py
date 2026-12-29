@@ -29,6 +29,7 @@ MODES = ModeRegistry(
 ALWAYS = range(1, 99)
 MODE_READ, REFUSED = "use 1 failed", "call_not_authorized"
 KEPT, NOT_KNOWN = "paid 1", "it may have run"
+NOT_STARTED = "Not run: the call could not be started."
 
 
 class Store(FileSessionStore):
@@ -128,4 +129,6 @@ def test_the_first_error_is_raised_and_no_finished_call_runs_again(
     if mode == "asking":  # The call that was not reached keeps its yes.
         assert (ran, read["c2"]) == ([1, 2], "paid 2")
     else:
-        assert ran == [1] and read["c2"].endswith(NOT_KNOWN)
+        # Told only where its start was not tried and the store took that text.
+        not_started = second == "pay" and first == KEPT
+        assert ran == [1] and read["c2"].endswith(NOT_STARTED if not_started else NOT_KNOWN)
