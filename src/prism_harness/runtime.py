@@ -3740,9 +3740,10 @@ def record_approval(
     the same number, counts for that question.
 
     ``approved`` must be a ``bool`` and ``reason`` a string or None: any other value,
-    also ``1`` or ``"yes"``, raises ``TypeError``. An ``approval_id`` that is not
-    exactly a ``str``, or a reason that reads otherwise than it is stored, is refused
-    with ``inconsistent_host_value``. Nothing is recorded then.
+    also ``1`` or ``"yes"``, raises ``TypeError``. An ``approval_id`` that is no text
+    was never asked: it is refused with ``approval_not_pending``. A subclass of ``str``
+    as the id, or a reason that reads otherwise than it is stored, is refused with
+    ``inconsistent_host_value``. Nothing is recorded then.
 
     ANY DENY IS FINAL. Approving an approval that already has a deny is refused
     with ``approval_not_pending`` and records nothing. A deny sent again records
@@ -3761,6 +3762,9 @@ def record_approval(
         raise TypeError("approved must be a bool")
     if reason is not None and not isinstance(reason, str):
         raise TypeError("reason must be a string or None")
+    if not isinstance(approval_id, str):
+        # Its type only: what such a value says about itself is not repeated.
+        raise HarnessError.approval_not_asked(type(approval_id).__name__)
     approval_id = exact_text(approval_id, DECISION)
     reason = None if reason is None else checked_form(reason, DECISION)
 

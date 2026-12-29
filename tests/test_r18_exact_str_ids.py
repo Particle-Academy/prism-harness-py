@@ -7,6 +7,10 @@ emitted. The fields: a tool call's id, name, result id and reasoning id; an
 approval request's approval id and tool call id; a tool result's tool call
 id, tool name and result id; a decision's approval id.
 
+Two exceptions. A model client's call id that is a number, true or false counts as its
+JSON text. A decision whose approval id is no text at all is refused with
+``approval_not_pending``.
+
 A ``str`` subclass is refused even when it overrides nothing: it can
 override ``__eq__``, ``__hash__`` or ``__str__`` to present one value while
 serialising another, and only ``type(value) is str`` rules that out.
@@ -105,11 +109,11 @@ class World:
         return copy.deepcopy(thread._store.get(thread._key))
 
 
-def _refused(world: World, act: Any) -> None:
+def _refused(world: World, act: Any, code: str = "inconsistent_host_value") -> None:
     before = world.document()
     with pytest.raises(HarnessError) as refused:
         act()
-    assert harness_code(refused.value) == "inconsistent_host_value"
+    assert harness_code(refused.value) == code
     assert world.document() == before
     assert world.counts == {}
 
@@ -178,8 +182,15 @@ def test_a_host_decision_row_approval_id_must_be_an_exact_str(bad: str) -> None:
     _refused(world, lambda: world.session().thread().record([row]))
 
 
-@pytest.mark.parametrize("bad", list(BAD))
-@pytest.mark.parametrize("field", ["id", "name", "result_id", "reasoning_id"])
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        (field, bad)
+        for field in ("id", "name", "result_id", "reasoning_id")
+        for bad in BAD
+        if (field, bad) not in (("id", "int"), ("id", "bool"))
+    ],
+)
 def test_a_model_client_tool_call_id_field_must_be_an_exact_str(field: str, bad: str) -> None:
     values: dict[str, Any] = {
         "id": "c1",
@@ -201,6 +212,29 @@ def test_a_model_client_tool_call_id_field_must_be_an_exact_str(field: str, bad:
     assert not any(row.get("type") == "assistant" for row in stored)
 
 
+@pytest.mark.parametrize(("bad", "text"), [("int", "5"), ("bool", "true")])
+def test_a_model_client_call_id_that_is_no_text_counts_as_its_json_text(
+    bad: str, text: str
+) -> None:
+    calls = [LlmToolCall(BAD[bad], "x", {})]
+    world = World([LlmResponse(text="", finish_reason="tool_calls", tool_calls=calls)])
+
+    [question] = world.runtime.send(world.session(), "go").pending_approvals
+    assert world.counts == {}
+    record_approval(world.session(), question.id, True)
+    world.runtime.send(world.session(), "")
+    assert world.counts == {"x": 1}
+    world.runtime.send(world.session(), "")
+    world.runtime.send(world.session(), "next")
+
+    assert world.counts == {"x": 1}
+    stored = [entry["message"] for entry in world.document()["messages"]]
+    assert [c["id"] for row in stored for c in row.get("tool_calls") or []] == [text]
+    assert [
+        result["tool_call_id"] for row in stored for result in row.get("tool_results") or []
+    ] == [text]
+
+
 @pytest.mark.parametrize("bad", list(BAD))
 @pytest.mark.parametrize("path", ["record_approval", "decide"])
 def test_a_decision_approval_id_must_be_an_exact_str(path: str, bad: str) -> None:
@@ -216,7 +250,8 @@ def test_a_decision_approval_id_must_be_an_exact_str(path: str, bad: str) -> Non
         else:
             world.runtime.decide(world.session(), BAD[bad], True)
 
-    _refused(world, decide)
+    is_text = isinstance(BAD[bad], str)
+    _refused(world, decide, "inconsistent_host_value" if is_text else "approval_not_pending")
 
 
 def test_exact_str_ids_are_accepted() -> None:

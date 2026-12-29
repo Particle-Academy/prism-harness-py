@@ -78,7 +78,11 @@
   `tool_approval_response` field, in a row, from a model client, or passed to
   `record_approval` or `AgentRuntime.decide`) must be exactly a `str`.
   Bytes, a number, a bool, another object or any `str` subclass is refused
-  with `inconsistent_host_value` before anything is written.
+  with `inconsistent_host_value` before anything is written. Two exceptions:
+  a call id from a model client that is a number, true or false counts as its
+  JSON text, and an approval id passed to `record_approval` or
+  `AgentRuntime.decide` that is no text at all is refused with
+  `approval_not_pending`.
   `record_approval` and `AgentRuntime.decide` take `approved` as a `bool` and
   `reason` as a string or None, and raise `TypeError` otherwise.
 

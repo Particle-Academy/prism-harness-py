@@ -815,6 +815,10 @@ call's id, name, result id and reasoning id, an approval id, a tool call
 id, a tool name, a result id), in a row, from a model client or in a
 decision, must be exactly a `str`: anything else, a `str` subclass
 included, raises `inconsistent_host_value` before anything is written.
+There are two exceptions. A call id from a model client that is a number, true
+or false counts as its JSON text. A decision whose approval id is no text
+at all is refused with `approval_not_pending`, as every decision nobody asked
+for is.
 Rows a host writes that
 carry decisions are history only: a decision takes effect through
 `record_approval` alone. A tool's return value that cannot be serialised, or
