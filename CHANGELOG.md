@@ -79,8 +79,8 @@
   `record_approval` or `AgentRuntime.decide`) must be exactly a `str`.
   Bytes, a number, a bool, another object or any `str` subclass is refused
   with `inconsistent_host_value` before anything is written.
-  `AgentRuntime.decide` takes `approved` as a `bool` and `reason` as a string
-  or None, and raises `TypeError` otherwise.
+  `record_approval` and `AgentRuntime.decide` take `approved` as a `bool` and
+  `reason` as a string or None, and raise `TypeError` otherwise.
 
 - A tool handler's return value whose own reads disagree with what it
   serialises to is recorded with the `inconsistent_host_value` message, and

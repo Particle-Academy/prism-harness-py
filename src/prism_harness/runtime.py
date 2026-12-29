@@ -487,16 +487,7 @@ class AgentRuntime:
         Nothing runs until the next resume (``send(session, "")``). Who may decide is the
         application's decision: authorize before calling.
         """
-        if type(approved) is not bool:
-            raise TypeError("approved must be a bool")
-        if reason is not None and not isinstance(reason, str):
-            raise TypeError("reason must be a string or None")
-        record_approval(
-            session,
-            exact_text(approval_id, DECISION),
-            approved,
-            None if reason is None else checked_form(reason, DECISION),
-        )
+        record_approval(session, approval_id, approved, reason)
         self._plans.decided(session)
 
     def lock_ttl(self, session: Session) -> int:
@@ -2098,11 +2089,7 @@ class AgentRuntime:
                     given_as = as_sent[place]
                     told = None if given_as is None else replace(call, arguments=given_as)
                     arguments = None if told is None else _for_the_tool(told)
-                    if (
-                        told is None
-                        or arguments is None
-                        or not agrees(arguments, call.arguments)
-                    ):
+                    if told is None or arguments is None or not agrees(arguments, call.arguments):
                         results.append(tool_result_entry(call, _not_copied(call.name)))
                         continue
 
@@ -3650,7 +3637,10 @@ def record_approval(
     only by spaces or invisible characters at its ends, or is written as another form of
     the same number, counts for that question.
 
-    ONLY ``True`` APPROVES. Any other value, also ``1`` or ``"yes"``, is a deny.
+    ``approved`` must be a ``bool`` and ``reason`` a string or None: any other value,
+    also ``1`` or ``"yes"``, raises ``TypeError``. An ``approval_id`` that is not
+    exactly a ``str``, or a reason that reads otherwise than it is stored, is refused
+    with ``inconsistent_host_value``. Nothing is recorded then.
 
     ANY DENY IS FINAL. Approving an approval that already has a deny is refused
     with ``approval_not_pending`` and records nothing. A deny sent again records
@@ -3665,7 +3655,12 @@ def record_approval(
     ``approval_not_pending`` and records nothing. Deny it with a reason instead.
     """
 
-    approved = approved is True
+    if type(approved) is not bool:
+        raise TypeError("approved must be a bool")
+    if reason is not None and not isinstance(reason, str):
+        raise TypeError("reason must be a string or None")
+    approval_id = exact_text(approval_id, DECISION)
+    reason = None if reason is None else checked_form(reason, DECISION)
 
     def decision(entries: list[ThreadMessage]) -> dict[str, Any] | None:
         taken: list[str] = []

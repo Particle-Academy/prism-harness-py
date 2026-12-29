@@ -628,7 +628,8 @@ that call, the model usually reads that it may have run, and `record_approval()`
 usually refuses the approval. Who may approve is your application's decision:
 authorize before calling `record_approval()`.
 
-Only `True` approves; any other value is a denial. A denial is final.
+`approved` is `True` or `False`: any other value raises a `TypeError`, and nothing is
+recorded. A denial is final.
 `record_approval()` raises a `HarnessError` with the code `approval_not_pending`
 and records nothing for an approval that was denied before, for a first approval
 that comes after the call already has a result, and for a denial that comes too
