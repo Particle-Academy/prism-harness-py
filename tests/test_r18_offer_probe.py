@@ -397,7 +397,8 @@ def test_a_host_step_of_any_container_shape_with_no_offer_to_ask_runs_once_appro
     shape: str, store: str
 ) -> None:
     """Beside a question nobody can read it is not clear whether the call may run: it
-    does not, and the model reads that the application may have run it."""
+    does not, and the model reads that the application may have run it. That is stored
+    once, when the model has gone on and the step is over."""
     world = _World(register=False, store=store)
     world.session().thread().record(
         [
@@ -415,10 +416,10 @@ def test_a_host_step_of_any_container_shape_with_no_offer_to_ask_runs_once_appro
 
     assert approved_calls(world.session()) == [("echo", {})]
     unread = shape.startswith("requests-junk")
-    for _ in range(2):
+    for unread_stored in ({}, {"c1": [MAY_HAVE_RUN]}, {"c1": [MAY_HAVE_RUN]}):
         world.runtime.send(world.session(), "")
         assert world.counts == ({} if unread else {"echo": 1})
-        assert world.outcomes() == ({} if unread else {"c1": ["echo:"]})
+        assert world.outcomes() == (unread_stored if unread else {"c1": ["echo:"]})
         assert world.read() == [MAY_HAVE_RUN if unread else "echo:"]
 
 
