@@ -81,7 +81,6 @@ from prism_harness.run_starts import StartRefused, gate
 from prism_harness.run_trees import RunTrees, kept_refs, saved_refs
 from prism_harness.scope import as_scope
 from prism_harness.session import (
-    _TURN_LEASES,
     CHILD_TURN_LIVE,
     Session,
     outside_any_start,
