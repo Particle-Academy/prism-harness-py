@@ -1794,9 +1794,10 @@ class AgentRuntime:
 
             run.ledger.record_steps(1)
             run.ledger.record_cost(response.cost_usd, run.agent)
-            # The client's calls, copied once to plain data: every check, the
-            # run and the write use only the copy.
-            response = _plain_response(
+            # The client's calls, copied once to plain data: every check and the
+            # write use only that copy. A call that needs nobody hands its tool the
+            # arguments as they were sent, from a second copy made here too.
+            response, copies = _plain_response(
                 replace(
                     response, tool_calls=[_with_an_id(call) for call in response.tool_calls or ()]
                 )
@@ -1852,6 +1853,7 @@ class AgentRuntime:
             # about a call is recorded with that digest, and one that could not
             # be would fail the call's approval on every later send().
             calls = [_call_input(call) for call in received]
+            as_sent = [copies[id(call)] for call in received]
             # The step sealed ONCE, as it will be stored (as_ran): every
             # decision below is made on this row and this row is what is
             # written, so a call it records as unusable (its own arguments,
@@ -2093,13 +2095,19 @@ class AgentRuntime:
                         results.append(tool_result_entry(call, _needs_a_person(call.name)))
                         continue
 
-                    arguments = _for_the_tool(call)
-                    if arguments is None:
+                    given_as = as_sent[place]
+                    told = None if given_as is None else replace(call, arguments=given_as)
+                    arguments = None if told is None else _for_the_tool(told)
+                    if (
+                        told is None
+                        or arguments is None
+                        or not agrees(arguments, call.arguments)
+                    ):
                         results.append(tool_result_entry(call, _not_copied(call.name)))
                         continue
 
                     called.append(call.name)
-                    tool, allowed = _ask_the_policy(available, call, answered.get(place))
+                    tool, allowed = _ask_the_policy(available, told, answered.get(place))
                     if tool is None:
                         raise HarnessError.tool_not_available(
                             call.name, [candidate.name for candidate in offered]
@@ -3420,13 +3428,19 @@ def _denies(work: _Unresolved | None) -> bool:
     )
 
 
-def _plain_response(response: LlmResponse) -> LlmResponse:
+def _plain_response(
+    response: LlmResponse,
+) -> tuple[LlmResponse, dict[int, dict[str, Any] | None]]:
     """``response`` with each tool call copied once to plain data, as a store
-    keeps it: arguments no store can hold are the unusable marker (the call
-    asks nobody and runs nothing)."""
+    keeps it: arguments no store can hold, or that are no map of named values as
+    they were sent, are the unusable marker (the call asks nobody and runs
+    nothing). Beside it, by the ``id()`` of each of those calls, a copy of its
+    arguments as they were sent, a tuple still a tuple, or None when a value
+    cannot be copied."""
     if not response.tool_calls:
-        return response
+        return response, {}
     calls: list[LlmToolCall] = []
+    copies: dict[int, dict[str, Any] | None] = {}
     for call in response.tool_calls:
         try:
             arguments = stored_form(call.arguments)
@@ -3435,6 +3449,9 @@ def _plain_response(response: LlmResponse) -> LlmResponse:
         else:
             if not agrees(call.arguments, arguments):
                 raise HarnessError.inconsistent_host_value(TOOL_CALL)
+        named = usable_arguments(call.arguments)
+        if named is None:
+            arguments = UNUSABLE_ARGUMENTS_RECORD
         summary = entry_form(call.reasoning_summary)
         if not agrees(call.reasoning_summary, summary):
             raise HarnessError.inconsistent_host_value(TOOL_CALL)
@@ -3449,7 +3466,8 @@ def _plain_response(response: LlmResponse) -> LlmResponse:
                 reasoning_summary=summary,
             )
         )
-    return replace(response, tool_calls=calls)
+        copies[id(calls[-1])] = None if named is None else _copied(named)
+    return replace(response, tool_calls=calls), copies
 
 
 def _sealed_step(response: LlmResponse, calls: Sequence[ToolCallInput]) -> dict[str, Any]:
@@ -3809,8 +3827,12 @@ def _for_the_tool(call: ToolCallInput) -> dict[str, Any] | None:
     """A copy of the call's arguments, lists and objects inside them too: a tool
     that changes what it was given must not change what is stored with its result.
     Made before the call starts. None when a value cannot be copied."""
+    return _copied(call.arguments)
+
+
+def _copied(arguments: Mapping[str, Any]) -> dict[str, Any] | None:
     try:
-        return deepcopy(dict(call.arguments))
+        return deepcopy(dict(arguments))
     except Exception:  # noqa: BLE001 - a value of the application's client
         return None
 
