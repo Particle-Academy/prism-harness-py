@@ -46,13 +46,17 @@ def answer(world: World, approval: str, approved: bool, reason: str | None = Non
 
 
 def told(world: World) -> list[str]:
-    """What the conversation of the subagent holds, in order: its outcomes and tasks."""
+    """What the conversation of the subagent holds, in order: its outcomes and tasks.
+    An outcome that a later row of the step repeats counts once."""
     found: list[str] = []
+    seen: list[dict[str, Any]] = []
     for entry in world.fresh().child("worker").thread().messages():
         row = entry.message
         if row["type"] == "user":
             found.append(str(row["content"]))
-        found.extend(str(result["result"]) for result in row.get("tool_results") or [])
+        new = [result for result in row.get("tool_results") or [] if result not in seen]
+        seen += new
+        found.extend(str(result["result"]) for result in new)
     return found
 
 

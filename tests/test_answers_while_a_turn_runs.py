@@ -103,10 +103,13 @@ class _Office:
         return [mark["tool_name"] for mark in marks if mark]
 
     def results(self) -> dict[str, list[str]]:
-        found: dict[str, list[str]] = {}
+        """The results by tool, each once: a later row of the step repeats the earlier ones."""
+        entries: list[dict[str, Any]] = []
         for row in self.rows():
-            for entry in row.get("tool_results") or []:
-                found.setdefault(entry["tool_name"], []).append(entry["result"])
+            entries += [e for e in row.get("tool_results") or [] if e not in entries]
+        found: dict[str, list[str]] = {}
+        for entry in entries:
+            found.setdefault(entry["tool_name"], []).append(entry["result"])
         return found
 
     def approved(self) -> None:
