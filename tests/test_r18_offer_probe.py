@@ -396,6 +396,8 @@ def test_a_host_step_of_any_container_shape_records_its_unsupplied_call(
 def test_a_host_step_of_any_container_shape_with_no_offer_to_ask_runs_once_approved(
     shape: str, store: str
 ) -> None:
+    """Beside a question nobody can read it is not clear whether the call may run: it
+    does not, and the model reads that the application may have run it."""
     world = _World(register=False, store=store)
     world.session().thread().record(
         [
@@ -412,10 +414,12 @@ def test_a_host_step_of_any_container_shape_with_no_offer_to_ask_runs_once_appro
     record_approval(world.session(), "apr_c1", True)
 
     assert approved_calls(world.session()) == [("echo", {})]
+    unread = shape.startswith("requests-junk")
     for _ in range(2):
         world.runtime.send(world.session(), "")
-        assert world.counts == {"echo": 1}
-        assert world.outcomes() == {"c1": ["echo:"]}
+        assert world.counts == ({} if unread else {"echo": 1})
+        assert world.outcomes() == ({} if unread else {"c1": ["echo:"]})
+        assert world.read() == [MAY_HAVE_RUN if unread else "echo:"]
 
 
 def test_a_later_exact_copy_of_the_step_never_stands_in_for_its_record() -> None:

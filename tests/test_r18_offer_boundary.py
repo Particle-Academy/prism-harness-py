@@ -332,11 +332,10 @@ def test_a_decision_that_is_not_a_plain_bool_is_refused_and_nothing_is_written(
 
 
 @pytest.mark.parametrize("approve", [True, False])
-def test_junk_beside_a_hosts_requests_lets_no_call_run_without_a_person(approve: bool) -> None:
-    """A host step whose requests carry an entry that is not an object reads
-    its stored offer as absent: the requested tools stay offered and gated by
-    a person. Only the call a person approved runs; an unasked gated call
-    and an unapproved one never do."""
+def test_junk_beside_a_hosts_requests_lets_no_call_run(approve: bool) -> None:
+    """Beside an entry that is not an object it is not clear which answer belongs to
+    which call: none of the step runs, not the one a person approved, not an unasked
+    gated one and not an unapproved one."""
     counts: dict[str, int] = {}
     runtime = _runtime(counts, [], "free", "x", "echo")
     harness = _harness("file", runtime)
@@ -363,5 +362,4 @@ def test_junk_beside_a_hosts_requests_lets_no_call_run_without_a_person(approve:
 
     runtime.send(_session(harness), "")
 
-    assert counts.get("echo", 0) == 0
-    assert counts.get("x", 0) == (1 if approve else 0)
+    assert counts.get("echo", 0) == counts.get("x", 0) == 0

@@ -137,7 +137,8 @@ def stored_park(world: World, *calls: tuple[str, str, dict[str, Any]]) -> tuple[
 
 
 def approved_calls(session: Session) -> list[tuple[str, dict[str, Any]]]:
-    """The calls the stored yeses are for: each question with a yes, and its call."""
+    """The calls the stored yeses are for: each question with a yes, and its call. An entry
+    among the questions that is no object is none."""
     stored = stored_messages(session)
     yes = {
         response["approval_id"]
@@ -150,7 +151,9 @@ def approved_calls(session: Session) -> list[tuple[str, dict[str, Any]]]:
         for row in stored
         for request in row.get("tool_approval_requests") or []
         for call in row["tool_calls"]
-        if request["approval_id"] in yes and call["id"] == request["tool_call_id"]
+        if isinstance(request, dict)
+        and request["approval_id"] in yes
+        and call["id"] == request["tool_call_id"]
     ]
 
 
