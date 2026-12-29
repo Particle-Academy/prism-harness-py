@@ -1394,6 +1394,18 @@ class Session:
                     "A run lease could not be released; it lapses at its expiry."
                 )
 
+    def _inside_its_own_turn(self) -> bool:
+        """Whether a turn on this session is running in this context. A session of
+        the same key in another store is another session: its turns are its own."""
+        lease = _TURN_LEASES.get().get(self.key())
+        if lease is None:
+            return False
+        if lease.session._lock_store is self._lock_store:
+            return True
+        # Two objects may read one store: the turn's own lease is there then.
+        current = self._lock_store.get(f"{self.key()}:lease")
+        return isinstance(current, dict) and current.get("token") == lease.token
+
     def _renew_run_lease(self, lease: _TurnLease) -> None:
         store = self._lock_store
         key = f"{self.key()}:lease"

@@ -781,7 +781,7 @@ class AgentRuntime:
         if isinstance(prompt, str):
             prompt = stored_form(prompt)
         # A turn a tool starts on the session its own run is on.
-        nested = session.key() in _TURN_LEASES.get()
+        nested = session._inside_its_own_turn()
         with outside_any_start(), session.run_lease(self.lock_ttl(session), prompt != ""):
             if nested and (
                 session.key() in _CARRYING_OUT.get()
