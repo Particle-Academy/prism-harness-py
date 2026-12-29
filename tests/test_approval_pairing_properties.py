@@ -2383,34 +2383,43 @@ def _check(
 
     if case.path == "live":
         first = a_send(runtime, session, case.first, "go")
-        if [name for name, _ in ran] != [UNGATED] * len(ungated) or sorted(
-            t for _, t in ran
-        ) != sorted(c.token for c in ungated):
+        # A row stored while the first ungated call runs replaces the step: the
+        # ungated calls behind it do not start, and the turn lists no question.
+        instead = during_ungated(case)
+        took = ungated[:1] if instead else ungated
+        if ran != [(UNGATED, c.token) for c in took]:
             broken.append(f"6: the first step ran {ran}, not exactly the ungated calls")
         pending = first.pending_approvals
         if expected.unasked:
-            return broken + _settled_unasked(session, ran, gated, len(ungated), pending)
-        if [(p.tool_call_id, p.arguments.get("token")) for p in pending] != [
-            (c.id, c.token) for c in gated
-        ]:
-            broken.append(
-                "6: pending approvals "
-                f"{[(p.tool_call_id, p.arguments) for p in pending]} do not name the gated calls"
-            )
+            return broken + _settled_unasked(session, ran, gated, len(took), pending)
+        questions = [(p.id, p.tool_call_id) for p in pending]
+        if instead and gated:
+            if pending or first.finish_reason != "replaced":
+                broken.append(f"6: a replaced step ended {first.finish_reason}, asking {pending}")
+            questions = [
+                (request["approval_id"], request["tool_call_id"])
+                for entry in session.thread().messages()
+                for request in entry.message.get("tool_approval_requests") or []
+            ]
+        elif [p.arguments.get("token") for p in pending] != [c.token for c in gated]:
+            broken.append(f"6: pending approvals {pending} do not name the gated calls")
             return broken
-        if len({p.id for p in pending}) != len(pending):
+        if [call_id for _, call_id in questions] != [c.id for c in gated]:
+            broken.append(f"6: the questions {questions} do not name the gated calls")
+            return broken
+        if len(dict(questions)) != len(questions):
             broken.append("2: two pending approvals share an approval id")
-        if first.tool_calls != [UNGATED] * len(ungated):
+        if first.tool_calls != [UNGATED] * len(took):
             broken.append(f"6: the first step reported tool_calls {first.tool_calls}")
-        for call, p in zip(gated, pending, strict=True):
-            approval_of[call.token] = p.id
+        for call, (own_id, _) in zip(gated, questions, strict=True):
+            approval_of[call.token] = own_id
         insert_between(session, case, "before_decision")
         for index in case.decision_order:
             call = gated[index]
             if call.decision == "none":
                 continue
             # Equal calls share a token, but each has an approval id of its own.
-            approval: str | None = pending[index].id
+            approval: str | None = questions[index][0]
             assert approval is not None
             if call.decision == "approve":
                 broken += first_approve(session, approval, call.reason)

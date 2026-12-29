@@ -79,8 +79,15 @@ def test_a_user_row_recorded_during_the_parked_step_write_under_the_run_id_super
         return written
 
     monkeypatch.setattr(Thread, "record", record)
-    approval = runtime.send(session, "go").pending_approvals[0].id
+    replaced = runtime.send(session, "go")
     monkeypatch.setattr(Thread, "record", native)
+    # The turn that asked lists no question that the message replaced.
+    assert (replaced.finish_reason, replaced.pending_approvals) == ("replaced", [])
+    [approval] = [
+        request["approval_id"]
+        for m in session.thread().messages()
+        for request in m.message.get("tool_approval_requests") or []
+    ]
     record_approval(session, approval, True)
     for _ in range(3):
         runtime.send(session, "")
