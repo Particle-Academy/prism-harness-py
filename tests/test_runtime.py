@@ -7,7 +7,8 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -158,6 +159,15 @@ def test_failed_model_step_reason_is_bounded_for_dynamic_callers() -> None:
 def refuses_approval(session: Session, approval_id: str) -> None:
     """An approve is refused with ``approval_not_pending`` and stores nothing."""
     refuses_decision(session, approval_id, True)
+
+
+@contextmanager
+def stopped_by_a_step_that_waits() -> Iterator[None]:
+    """The run takes no further model step: a newer step waits for a person."""
+    with pytest.raises(HarnessError) as stopped:
+        yield
+    assert stopped.value.code == "run_not_permitted"
+    assert "parked_elsewhere" in str(stopped.value)
 
 
 def refuses_decision(session: Session, approval_id: str, approved: bool) -> None:

@@ -15,7 +15,13 @@ from contextlib import nullcontext
 from typing import Any
 
 import pytest
-from test_runtime import a_session, once, refuses_approval, refuses_decision
+from test_runtime import (
+    a_session,
+    once,
+    refuses_approval,
+    refuses_decision,
+    stopped_by_a_step_that_waits,
+)
 
 from prism_harness import (
     AgentRuntime,
@@ -327,10 +333,9 @@ def test_a_result_that_does_not_name_the_tool_leaves_each_step_its_own_results(
     session.thread().record([{"type": "tool_result", "tool_results": [result]}])
 
     record_approval(session, approval, True)
-    runtime.send(session, "")
+    with stopped_by_a_step_that_waits():
+        runtime.send(session, "")
     assert tool.runs == 1
-    # The run stored the results of the first step behind the later one, so the later step
-    # counts as its own too: the answer it ended with did not replace that step.
     record_approval(session, "apr_r", True)
     for _ in range(2):
         runtime.send(session, "")
@@ -353,7 +358,7 @@ def test_a_result_that_does_not_name_the_tool_leaves_each_step_its_own_results(
         for request in seen[1:]
     ]
     first = ["stored:P", "echo:Q"]
-    assert read == [[first, [MAY_HAVE_RUN]], [first, ["echo:R"]], [first, ["echo:R"]]]
+    assert read == [[first, ["echo:R"]], [first, ["echo:R"]]]
 
 
 NOBODY_ANSWERED = "No approval response provided"
@@ -421,13 +426,14 @@ def after_an_early_approval(
     [approval] = [each.id for each in runtime.send(session, "go").pending_approvals]
     session.thread().record([a_decision("apr_r", True)])
     record_approval(session, approval, True)
-    runtime.send(session, "")
+    with stopped_by_a_step_that_waits() if steps > 1 else nullcontext():
+        runtime.send(session, "")
     assert tool.runs == 1
     return session, runtime, tool, seen, approval
 
 
-#: The run that resumes ends at its step limit, or with an answer.
-ENDS = pytest.mark.parametrize("steps", [1, 8], ids=["step-limit", "answer"])
+#: The run that resumes ends at its step limit, or before its next model step.
+ENDS = pytest.mark.parametrize("steps", [1, 8], ids=["step-limit", "steps-left"])
 
 
 @ENDS

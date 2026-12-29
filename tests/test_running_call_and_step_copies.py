@@ -21,7 +21,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from test_runtime import CountingTool
+from test_runtime import CountingTool, stopped_by_a_step_that_waits
 
 from prism_harness import (
     AgentRuntime,
@@ -155,7 +155,8 @@ def test_a_call_running_past_the_lock_ttl_keeps_the_lock_and_its_one_outcome(
 
     approval = runtime.send(session, "go").pending_approvals[0].id
     record_approval(session, approval, True)
-    runtime.send(session, "")
+    with stopped_by_a_step_that_waits():
+        runtime.send(session, "")
     for _ in range(3):
         runtime.send(session, "")
 

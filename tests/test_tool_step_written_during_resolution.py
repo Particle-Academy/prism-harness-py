@@ -16,7 +16,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from test_runtime import CountingTool, a_session
+from test_runtime import CountingTool, a_session, stopped_by_a_step_that_waits
 
 from prism_harness import (
     AgentRuntime,
@@ -111,7 +111,8 @@ def test_the_call_that_ran_keeps_its_result_and_the_later_call_its_own(
 
     approval = runtime.send(session, "go").pending_approvals[0].id
     record_approval(session, approval, True)
-    runtime.send(session, "")
+    with stopped_by_a_step_that_waits():
+        runtime.send(session, "")
     if later_decided:
         record_approval(session, "apr_later", True)
     for _ in range(3):

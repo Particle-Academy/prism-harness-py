@@ -17,10 +17,17 @@ Entered at the public seam; the model is scripted.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any
 
 import pytest
-from test_runtime import CountingTool, a_session, once, refuses_approval
+from test_runtime import (
+    CountingTool,
+    a_session,
+    once,
+    refuses_approval,
+    stopped_by_a_step_that_waits,
+)
 from written_by_0_5_5 import a_step
 
 from prism_harness import (
@@ -365,11 +372,13 @@ def test_the_answer_of_another_run_behind_a_step_with_two_approved_calls(
 
     shout = WhileItRuns(counts, another_run_asks_a_person)
     runtime = a_runtime(client, counts, 4, shout)
-    runtime.send(session, "go")
+    with stopped_by_a_step_that_waits() if result_first else nullcontext():
+        runtime.send(session, "go")
 
     rows = session.thread().messages()
     [step] = [row for row in rows if row.message.get("tool_approval_requests")]
-    assert (rows[-1].message["type"], rows[-1].message["content"]) == ("assistant", "Done.")
+    if not result_first:
+        assert (rows[-1].message["type"], rows[-1].message["content"]) == ("assistant", "Done.")
     assert None not in (step.run_id, rows[-1].run_id)
     assert rows[-1].run_id != step.run_id
     assert "echo" not in counts
