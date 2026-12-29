@@ -1,18 +1,15 @@
-"""A step parked with no offer record the harness can verify can only be
-denied on resume.
+"""A step parked with no offer record, as an earlier version stored it.
 
-Approving such a step is refused ``offer_probe_required`` (nothing written,
-nothing run), and so is a step with no decision or only approvals. When at
-least one of its calls is denied, the resume records the outcomes and moves
-on:
+What was supplied then is not known, so each call follows its own decision:
 
-- no handler runs, in any mix of decisions: an approved sibling gets a
-  not-run outcome, never its handler;
-- every open call of the step gets exactly one outcome, in ONE write, and the
-  step is closed: it never later resumes into an approval;
-- the write is fenced by the run's lease: a holder whose lease was taken
-  writes nothing;
-- the events are ToolDenied only; ToolApproved never fires for the step.
+- an approved call runs once; a denied one, and one without an answer, never;
+- every decided or unanswered call gets exactly one outcome, all in ONE write,
+  and the step is closed: it never later resumes into an approval;
+- an ungated call of the step may have been run by the application, and that is
+  what the model reads;
+- the write of the outcomes is fenced by the run's lease: a holder whose lease
+  was taken writes none;
+- ToolApproved fires for the calls that run, ToolDenied for the others.
 """
 
 from __future__ import annotations
@@ -22,6 +19,7 @@ import tempfile
 from typing import Any
 
 import pytest
+from test_repeated_call_ids_in_a_step import approved_calls
 from test_runtime import CountingTool
 
 from prism_harness import (
@@ -39,7 +37,7 @@ from prism_harness import (
 )
 from prism_harness.failures import harness_code
 
-UNVERIFIABLE = "Tool call was not run because its step has no offer record the harness can verify"
+MAY_HAVE_RUN = "Tool call has no stored result, it may have run"
 NO_RESPONSE = "No approval response provided"
 MODES = ModeRegistry(
     {
@@ -145,49 +143,61 @@ MIXES: dict[str, dict[str, bool | None]] = {
 }
 
 
-def _expected(decision: bool | None) -> str:
+def _expected(tool: str, decision: bool | None) -> str:
     if decision is None:
         return NO_RESPONSE
-    return "no" if decision is False else UNVERIFIABLE
+    return f"{tool}:" if decision else "no"
+
+
+def _each_follows_its_own_decision(world: World, decisions: dict[str, bool | None]) -> None:
+    tools = {"a1": "x", "a2": "y"}
+    world.park()
+    world.decide(decisions)
+    approved = [tools[each] for each, decision in decisions.items() if decision]
+    assert approved_calls(world.session()) == [(tool, {}) for tool in approved]
+
+    for turn in (1, 2):
+        response = world.runtime().send(world.session(), "")
+
+        assert world.counts == dict.fromkeys(approved, 1)
+        assert world.outcomes() == {
+            "c1": [_expected("x", decisions["a1"])],
+            "c2": [_expected("y", decisions["a2"])],
+        }
+        assert response.pending_approvals == []
+        assert len(world.requests) == turn  # moved on: one model step
 
 
 @pytest.mark.parametrize("mix", list(MIXES))
-def test_a_denial_closes_the_step_with_no_handler_run_and_the_run_moves_on(mix: str) -> None:
-    world = World()
-    world.park()
-    world.decide(MIXES[mix])
-
-    response = world.runtime().send(world.session(), "")
-
-    assert world.counts == {}
-    assert world.outcomes() == {
-        "c1": [_expected(MIXES[mix]["a1"])],
-        "c2": [_expected(MIXES[mix]["a2"])],
-    }
-    assert response.pending_approvals == []
-    assert len(world.requests) == 1  # moved on: one model step
+def test_a_denial_closes_the_step_and_only_an_approved_call_runs(mix: str) -> None:
+    _each_follows_its_own_decision(World(), MIXES[mix])
 
 
-def test_an_ungated_open_call_gets_its_one_outcome_in_the_same_write() -> None:
+def test_an_ungated_open_call_may_have_run_and_the_others_get_their_outcome_in_one_write() -> None:
     world = World()
     world.park(ungated=True)
     world.decide({"a1": False, "a2": True})
+    assert approved_calls(world.session()) == [("y", {})]
     before = len(world.document()["messages"])
 
     world.runtime().send(world.session(), "")
 
-    assert world.counts == {}
-    outcomes = world.outcomes()
-    assert sorted(outcomes) == ["c1", "c2", "c3"]
-    assert all(len(results) == 1 for results in outcomes.values())
+    assert world.counts == {"y": 1}
+    assert world.outcomes() == {"c1": ["no"], "c2": ["y:"]}
+    told = {
+        entry["tool_call_id"]: entry["result"]
+        for row in world.requests[-1].messages
+        for entry in row.get("tool_results") or []
+    }
+    assert told == {"c1": "no", "c2": "y:", "c3": MAY_HAVE_RUN}
     rows = [entry["message"] for entry in world.document()["messages"][before:]]
     answering = [row for row in rows if row.get("type") == "tool_result"]
-    assert len(answering) == 1  # one write holds every outcome
-    assert {entry["tool_call_id"] for entry in answering[0]["tool_results"]} == {
-        "c1",
-        "c2",
-        "c3",
-    }
+    # The start of the approved call, then one write with every outcome.
+    assert [len(row["tool_results"]) for row in answering] == [0, 2]
+
+    world.runtime().send(world.session(), "")
+    assert world.counts == {"y": 1}
+    assert world.outcomes() == {"c1": ["no"], "c2": ["y:"]}
 
 
 def test_the_closed_step_never_later_resumes_into_an_approval() -> None:
@@ -214,24 +224,13 @@ def test_the_closed_step_never_later_resumes_into_an_approval() -> None:
     [{"a1": True, "a2": True}, {"a1": None, "a2": None}, {"a1": True, "a2": None}],
     ids=["approve-only", "undecided", "approve-undecided"],
 )
-def test_a_step_with_no_denial_is_still_refused_and_writes_nothing(
+def test_a_step_with_no_denial_runs_its_approved_calls_only(
     decisions: dict[str, bool | None],
 ) -> None:
-    world = World()
-    world.park()
-    world.decide(decisions)
-    before = world.document()
-
-    with pytest.raises(HarnessError) as refused:
-        world.runtime().send(world.session(), "")
-
-    assert harness_code(refused.value) == "offer_probe_required"
-    assert world.document()["messages"] == before["messages"]
-    assert world.counts == {}
-    assert world.requests == []
+    _each_follows_its_own_decision(World(), decisions)
 
 
-def test_a_holder_whose_lease_was_taken_writes_no_denial() -> None:
+def test_a_holder_whose_lease_was_taken_writes_no_outcome() -> None:
     world = World()
     world.park()
     world.decide({"a1": False, "a2": True})
@@ -270,18 +269,23 @@ def test_a_holder_whose_lease_was_taken_writes_no_denial() -> None:
 
     assert fired
     assert harness_code(lost.value) == "session_lock_lost"
-    assert world.document()["messages"] == before["messages"]
-    assert world.counts == {}
+    # The approved call ran before that write. Its start is stored, and no outcome is.
+    assert approved_calls(world.session()) == [("y", {})]
+    assert world.counts == {"y": 1}
+    assert world.document()["messages"][: len(before["messages"])] == before["messages"]
+    [start] = world.document()["messages"][len(before["messages"]) :]
+    assert start["message"]["harness_started"]["tool_call_id"] == "c2"
+    assert world.outcomes() == {}
     assert world.requests == []
 
 
-def test_the_events_are_tool_denied_only() -> None:
+def test_the_events_name_each_call_by_its_own_decision() -> None:
     world = World()
     world.park()
     world.decide({"a1": False, "a2": True})
 
     world.runtime().send(world.session(), "")
 
-    assert world.named("ToolApproved") == []
-    denied = world.named("ToolDenied")
-    assert sorted(getattr(event, "tool", "") for event in denied) == ["x", "y"]
+    assert world.counts == {"y": 1}
+    assert [getattr(event, "tool", "") for event in world.named("ToolApproved")] == ["y"]
+    assert [getattr(event, "tool", "") for event in world.named("ToolDenied")] == ["x"]

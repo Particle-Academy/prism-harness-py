@@ -1,20 +1,15 @@
-"""A resume acts only on the step it judged, judged again under the lock.
+"""A resume acts on the step it reads under the lock.
 
-A resume reads the thread once without the session lock to decide whether
-the paused step can be approved or only denied, then takes the lock to
-answer it. Anything another writer records in between must not let a call
-run on a judgement made about different rows:
+A resume reads the thread once without the session lock, then takes the lock to
+answer the paused step. Another writer can record a new step in between:
 
-- the step answered under the lock must be the very step that was judged;
-  when it is not, the resume is refused with nothing written and nothing
-  run;
-- the judgement itself (can only be denied, the recorded offer, the record
-  of calls no source supplied) is made again from the rows read under the
-  lock, and that is the one the answer acts on.
+- the step read under the lock is the one that is answered, by its own decisions
+  and its own record of the calls no source supplied;
+- only a tool offered to both steps can run;
+- no call runs without a person's yes to exactly that call, and none twice.
 
-Both directions are pinned: a step that could be approved when read and
-can only be denied under the lock, and the reverse. A singular decision
-row's approval id is held to the same exact-``str`` rule as its siblings.
+A singular decision row's approval id is held to the same exact-``str`` rule as
+its siblings.
 """
 
 from __future__ import annotations
@@ -24,6 +19,7 @@ from typing import Any
 import pytest
 from test_r18_exact_str_ids import BAD
 from test_r18_legacy_deny_only import World
+from test_repeated_call_ids_in_a_step import approved_calls
 
 from prism_harness import (
     AgentRuntime,
@@ -81,9 +77,8 @@ def _new_step(session: Any, approved: bool, *, denied_sibling: bool = False) -> 
 
 def _parked(world: World, *, record: bool) -> None:
     """Step A: one gated call x, parked through a harness WITH a runtime (it
-    carries the record of the calls no source supplied, so it can be
-    approved) or, without ``record``, by an earlier version (no record: it
-    can only be denied)."""
+    carries the record of the calls no source supplied) or, without ``record``,
+    by an earlier version."""
     world.session().thread().record(
         [
             {"type": "user", "content": "go"},
@@ -105,62 +100,64 @@ def _parked(world: World, *, record: bool) -> None:
         thread._store.put(thread._key, document)
 
 
-def _resume_is_refused_with_nothing_written(
+def _resume_with_a_write_before_the_lock(
     world: World, monkeypatch: pytest.MonkeyPatch, write: Any
 ) -> None:
     real = AgentRuntime._resolve_approvals
-    after: list[Any] = []
+    after: list[bool] = []
 
     def racing(self: AgentRuntime, *args: Any, **kwargs: Any) -> Any:
         if not after:
+            after.append(True)
             write()
-            after.append(world.document())
         return real(self, *args, **kwargs)
 
     monkeypatch.setattr(AgentRuntime, "_resolve_approvals", racing)
-
-    with pytest.raises(HarnessError) as refused:
-        world.runtime().send(world.session(), "")
-
+    world.runtime().send(world.session(), "")
     assert after, "the interleaving never happened"
-    assert harness_code(refused.value) == "offer_probe_required"
-    assert world.counts == {}
-    assert world.named("ToolApproved") == []
-    assert world.document() == after[0]
 
 
-def test_a_step_that_can_only_be_denied_once_the_lock_is_held_never_runs_an_approval(
+def test_an_approved_step_stored_before_the_lock_is_carried_out_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Read without the lock: step A, with its record, denied, so the resume
-    # may answer it. Before the lock: a host with no runtime parks step B,
-    # with no record, and approves it.
+    # Read without the lock: step A, denied. Before the lock: a host with no
+    # runtime parks step B, for the same tool, and a person approves it.
     world = World()
     _parked(world, record=True)
     record_approval(world.session(), "a1", False, "no")
 
-    _resume_is_refused_with_nothing_written(
+    _resume_with_a_write_before_the_lock(
         world, monkeypatch, lambda: _new_step(_host_session(world), True)
     )
-    assert "c9" not in world.outcomes()
+    assert approved_calls(world.session()) == [("x", {})]
+    assert world.counts == {"x": 1}
+    assert world.outcomes()["c9"] == ["x:"]
+
+    world.runtime().send(world.session(), "")
+    assert world.counts == {"x": 1}
+    assert world.outcomes()["c9"] == ["x:"]
 
 
-def test_a_step_judged_deny_only_is_never_answered_as_a_different_step_under_the_lock(
+def test_a_step_stored_before_the_lock_runs_no_denied_call_and_none_twice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Read without the lock: step A, with no record, denied, so it can only
-    # be denied. Before the lock: step B, parked with its record, one call
-    # approved and one denied. The answer is for the step that was judged,
-    # and B is not it: none of B's calls is closed on A's judgement.
+    # Read without the lock: step A, with no record, denied. Before the lock:
+    # step B, one call approved and one denied.
     world = World()
     _parked(world, record=False)
     record_approval(world.session(), "a1", False, "no")
 
-    _resume_is_refused_with_nothing_written(
+    _resume_with_a_write_before_the_lock(
         world, monkeypatch, lambda: _new_step(world.session(), True, denied_sibling=True)
     )
-    assert "c9" not in world.outcomes()
-    assert "c8" not in world.outcomes()
+    assert approved_calls(world.session()) == [("x", {})]
+    assert world.counts in ({}, {"x": 1})
+
+    for _ in range(2):
+        world.runtime().send(world.session(), "")
+        assert world.counts in ({}, {"x": 1})
+        assert world.outcomes()["c8"] == ["no"]
+        assert len(world.outcomes()["c9"]) == 1
 
 
 def test_without_an_interleaving_write_the_judged_step_is_answered() -> None:
@@ -262,19 +259,20 @@ def test_a_host_step_parked_while_the_resolver_waits_for_the_lock_never_runs(
         monkeypatch, lambda: _host_step_b(_host_session(world), user=user)
     )
 
-    code = _send(world)
-
-    assert fired
-    assert code == "offer_probe_required"
-    assert world.counts == {}
+    # The approval of step B is a row the application stored itself, for a step it
+    # stored too: such a row runs nothing. The yes to step A came to a replaced call.
+    for _ in range(2):
+        _send(world)
+        assert fired
+        assert world.counts == {}
     assert world.named("ToolApproved") == []
 
 
-def test_an_undecided_step_parked_while_the_resolver_waits_is_left_for_its_person(
+def test_an_undecided_step_parked_while_the_resolver_waits_runs_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A waiting resume never closes a step it did not judge, before its
-    # person has decided anything on it.
+    # The waiting resume answers the step it reads under the lock: nobody had
+    # decided anything about it.
     world = World()
     _parked(world, record=True)
     record_approval(world.session(), "a1", True)
@@ -296,12 +294,11 @@ def test_an_undecided_step_parked_while_the_resolver_waits_is_left_for_its_perso
 
     fired = _when_the_resolver_waits_for_the_lock(monkeypatch, park_b)
 
-    code = _send(world)
-
-    assert fired
-    assert code == "offer_probe_required"
-    assert world.counts == {}
-    assert "c9" not in world.outcomes()
+    for _ in range(2):
+        assert _send(world) is None
+        assert fired
+        assert world.counts == {}
+        assert world.outcomes()["c9"] == ["No approval response provided"]
 
 
 def test_a_resume_that_finds_its_step_already_answered_is_not_refused(
