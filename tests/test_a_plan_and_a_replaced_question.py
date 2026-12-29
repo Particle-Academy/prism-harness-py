@@ -50,6 +50,22 @@ def test_a_step_does_not_go_on_with_a_yes_to_a_replaced_call(yes: str) -> None:
     assert the_plan(trip).status == "blocked"
 
 
+def test_a_step_does_not_go_on_once_the_replaced_call_has_its_outcome() -> None:
+    trip = Trip()
+    record_approval(trip.session, trip.asks(2), True)
+    a_row_of_the_application(trip)
+    # The next message stores the call's outcome before the plan is read.
+    assert trip.goes_on()[-1] == REPLACED
+    assert outcomes(trip.session) == [REPLACED]
+
+    trip.advance()
+
+    assert trip.ran == []
+    assert outcomes(trip.session) == [REPLACED]
+    plan = the_plan(trip)
+    assert (plan.status, plan.blocked_reason) == ("blocked", "approval_withdrawn")
+
+
 def test_a_persons_step_is_not_done_by_a_yes_to_a_replaced_question() -> None:
     trip = Trip()
     trip.active(2)

@@ -3773,9 +3773,10 @@ def replaced_steps(
 
 
 def replaced_approvals(messages: Sequence[StoredRow]) -> set[str]:
-    """The approvals of every SUPERSEDED step whose call has neither started nor a
-    result of its own: no answer to one of them runs anything any more, also before
-    :func:`replaced_steps` has stored what the call reads."""
+    """The approvals of every SUPERSEDED step whose call has not started and has no
+    result of its own, or only the text that a later step replaced it: no answer to one
+    of them runs anything any more, also before :func:`replaced_steps` has stored what
+    the call reads."""
     steps, superseded = _thread_steps(messages)
     paired = _paired(steps)
     started = started_calls(messages)
@@ -3784,7 +3785,8 @@ def replaced_approvals(messages: Sequence[StoredRow]) -> set[str]:
         for step, (position, assistant, _) in enumerate(steps)
         if superseded[step]
         for index, approval_id in asked_calls(assistant, paired[step]).items()
-        if index not in paired[step]
+        if paired[step].get(index, {}).get("result", REPLACED_BY_LATER_STEP)
+        == REPLACED_BY_LATER_STEP
         and (
             position,
             assistant["tool_calls"][index]["id"],
