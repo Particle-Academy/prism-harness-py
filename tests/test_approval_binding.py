@@ -105,7 +105,8 @@ def test_a_host_step_gets_its_binding_computed_never_taken_as_given() -> None:
 def test_a_parked_call_rewritten_after_the_park_never_runs(field: str) -> None:
     """A store writer changes the parked call (its arguments, or its tool)
     under the same id: the binding no longer matches, so the call is denied
-    with one outcome, whenever the person approves."""
+    with one outcome, whenever the person approves. Another tool than the one asked
+    about is told as one that is not offered."""
     world = Recording()
     _, approvals = park(world, ("c1", "echo", {"n": 1}))
 
@@ -126,7 +127,11 @@ def test_a_parked_call_rewritten_after_the_park_never_runs(field: str) -> None:
         if row.get("type") == "tool_result"
         for entry in row.get("tool_results") or []
     ]
-    assert results == [NOT_THE_APPROVED_CALL]
+    assert results == [
+        "Tool call was not run because its tool is not offered"
+        if field == "name"
+        else NOT_THE_APPROVED_CALL
+    ]
 
 
 @pytest.mark.parametrize("when", ["before_the_approval", "after_the_approval"])
