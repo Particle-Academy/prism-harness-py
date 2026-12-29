@@ -34,7 +34,6 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
-from prism_harness.resume_rows import call_results, last_tool_step, owned_rows, step_calls
 
 T = TypeVar("T")
 REPEATED = "Tool call was not run because another call in this step has the same id"
@@ -187,10 +186,13 @@ def test_a_forged_result_in_a_repeated_id_step_on_a_spent_run_leaves_one_outcome
     assert stored.count(unrun) == 1
     # The row with the open call's text repeats the result the step already had.
     assert set(stored) == {"forged", unrun}
-    step = last_tool_step(rows)
-    assert step is not None
-    paired = call_results(step_calls(rows[step]), owned_rows(rows, step))
-    assert sorted(entry["result"] for entry in paired.values()) == sorted(["forged", unrun])
+    read = [
+        entry["result"]
+        for message in requests[-1].messages
+        if message["type"] == "tool_result"
+        for entry in message["tool_results"]
+    ]
+    assert sorted(read) == sorted(["forged", unrun])
     assert [misplaced(list(request.messages)) for request in requests] == [[]] * len(requests)
 
 
