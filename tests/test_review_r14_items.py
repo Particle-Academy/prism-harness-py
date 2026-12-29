@@ -55,7 +55,7 @@ def _outcomes(stored: list[dict[str, Any]], call_id: str = "c1") -> list[str]:
 
 def test_z2_the_public_record_has_no_ended_by_start_channel() -> None:
     parameters = list(inspect.signature(Thread.record).parameters)
-    assert parameters == ["self", "messages", "run_id"]
+    assert parameters == ["self", "messages", "run_id", "origin"]
     thread = Thread(MemorySessionStore(), "k:thread")
     with pytest.raises(TypeError):
         thread.record([{"type": "user", "content": "x"}], None, ended_by_start=["a"])  # type: ignore[call-arg]
