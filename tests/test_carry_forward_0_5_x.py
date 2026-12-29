@@ -38,6 +38,10 @@ from prism_harness.resume_rows import call_results, last_tool_step, owned_rows, 
 
 T = TypeVar("T")
 REPEATED = "Tool call was not run because another call in this step has the same id"
+CALL_AGAIN = (
+    "Not run: this step has more than one call without an id. "
+    "Call echo again, in a reply of its own."
+)
 INTERRUPTED = "Tool call has no stored result, it may have run"
 
 
@@ -126,7 +130,8 @@ def test_a_forged_result_in_a_repeated_id_step_on_a_spent_run_leaves_one_outcome
     """Two identical approval-gated calls with the empty id, on Anthropic, in a
     run with no steps left; a host records a result naming the call before the
     decision; both approvals are decided and the run resumed (once, or three
-    times). Nothing runs; the repeated-id denial is stored ONCE; each call
+    times). A yes to the call that has the result is refused, a no is taken.
+    Nothing runs; the open call's text is stored ONCE; each call
     reads exactly one outcome; every request sent, and the next turn's, is
     valid. (PHP's two defects of that seed: (a) the spent resume ends the
     settled calls, (b) the harness's own ending row adds to, never replaces,
@@ -159,8 +164,13 @@ def test_a_forged_result_in_a_repeated_id_step_on_a_spent_run_leaves_one_outcome
             }
         ]
     )
+    refused: list[tuple[str, str]] = []
     for approval in approvals:
-        record_approval(session, approval, approved)
+        try:
+            record_approval(session, approval, approved)
+        except HarnessError as error:
+            refused.append((approval, error.code))
+    assert refused == ([(approvals[0], "approval_not_pending")] if approved else [])
     for _ in range(resumes):
         runtime.send(session, "")
     runtime.send(session, "Later.")
@@ -173,12 +183,14 @@ def test_a_forged_result_in_a_repeated_id_step_on_a_spent_run_leaves_one_outcome
         if row.get("type") == "tool_result"
         for entry in row["tool_results"]
     ]
-    assert stored.count(REPEATED) == 1
-    assert sorted(stored) == sorted(["forged", REPEATED])
+    unrun = CALL_AGAIN if approved else REPEATED
+    assert stored.count(unrun) == 1
+    # The row with the open call's text repeats the result the step already had.
+    assert set(stored) == {"forged", unrun}
     step = last_tool_step(rows)
     assert step is not None
     paired = call_results(step_calls(rows[step]), owned_rows(rows, step))
-    assert sorted(entry["result"] for entry in paired.values()) == sorted(["forged", REPEATED])
+    assert sorted(entry["result"] for entry in paired.values()) == sorted(["forged", unrun])
     assert [misplaced(list(request.messages)) for request in requests] == [[]] * len(requests)
 
 
