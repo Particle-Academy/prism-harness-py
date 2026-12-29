@@ -229,6 +229,13 @@ def thread_view(
     entries = _stored(rows, stored)
     marks = _valid_marks(entries)
     interrupted = _open_started(entries)
+    # The ids of the provider items the harness's own rows hold: each goes out once.
+    items = {
+        one
+        for row, entry in zip(rows, entries, strict=True)
+        if entry.harness and row.get("type") == "assistant"
+        for one in _message_item_ids(row.get("additional_content"))
+    }
 
     for index, row in enumerate(rows):
         normalised = _normalise(row, view)
@@ -252,6 +259,15 @@ def thread_view(
             # the row's own; otherwise the row is sent as its text and tool
             # calls.
             normalised["additional_content"] = {}
+
+        if normalised["type"] == "assistant" and not entries[index].harness:
+            # A copy of a reply holds the reply's own items, and a provider refuses a
+            # request with one of them twice: the copy is sent as its text and tool calls.
+            own = _message_item_ids(normalised["additional_content"])
+            if items.isdisjoint(own):
+                items.update(own)
+            else:
+                normalised["additional_content"] = {}
 
         if (
             normalised["type"] == "assistant"
@@ -387,6 +403,19 @@ def _own_content(row: Mapping[str, Any]) -> bool:
         return False
     items = extra.get("output_items")
     return items is None or _own_items(items, row["content"], calls, _openai_text, _openai_tool)
+
+
+def _message_item_ids(content: object) -> set[str]:
+    """The ids of the OpenAI message items a row holds. A tool item goes by its call."""
+    held = content.get("output_items") if isinstance(content, dict) else None
+    return {
+        item["id"]
+        for item in (held if isinstance(held, list) else [])
+        if isinstance(item, dict)
+        and item.get("type") == "message"
+        and isinstance(item.get("id"), str)
+        and item["id"] != ""
+    }
 
 
 def _own_items(
