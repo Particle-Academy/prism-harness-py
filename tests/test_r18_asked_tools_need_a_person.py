@@ -4,8 +4,9 @@ whole resumed run (G-387 round 18, A2; the PHP reference's rule).
 A host step (``thread().record``, so no offer the runtime stored) asks a
 person about a call to ``shout``, a tool the mode does NOT gate. The person
 denies it. The resumed run's continuation then calls ``shout`` again: it must
-not run without a person. It parks on a new approval for that call, and
-approving it runs it once. Entered at the real seam.
+not run without a person. The step has no trusted offer and no yes, so the run
+offers no tool at all: the reply that calls one is refused, and the
+conversation goes on. Entered at the real seam.
 """
 
 from __future__ import annotations
@@ -16,21 +17,23 @@ from test_runtime import GUARDED, CountingTool, a_session
 
 from prism_harness import (
     AgentRuntime,
+    HarnessError,
     LlmRequest,
     LlmResponse,
     LlmToolCall,
     ToolRegistry,
     record_approval,
 )
+from prism_harness.resume_rows import INTERRUPTED_RESULT
 
 
 @pytest.mark.parametrize("decision", ["denied", "unanswered"])
 def test_a_denied_host_requested_tool_never_runs_in_the_continuation_without_a_person(
     decision: str,
 ) -> None:
-    """F3 (the PHP shape): the denied or unanswered tool STAYS OFFERED,
-    person-gated, so the resolution answers its request; the continuation's
-    call to it parks and never runs without a person."""
+    """The denied or unanswered call gets its one outcome, the continuation
+    is offered no tool, and its call to the tool never runs: that reply is
+    refused, and the next message goes on."""
     session = a_session("guarded")
     counts: dict[str, int] = {}
     requests: list[LlmRequest] = []
@@ -66,11 +69,11 @@ def test_a_denied_host_requested_tool_never_runs_in_the_continuation_without_a_p
     if decision == "denied":
         record_approval(session, "apr_h", False, "no")
 
-    parked = runtime.send(session, "")
+    with pytest.raises(HarnessError) as refused:
+        runtime.send(session, "")
 
+    assert refused.value.code == "tool_not_available"
     assert counts == {}
-    assert parked.finish_reason == "awaiting_approval"
-    assert [(p.tool, p.tool_call_id) for p in parked.pending_approvals] == [("shout", "c9")]
     results = [
         entry["result"]
         for row in session.thread().rows()
@@ -78,14 +81,13 @@ def test_a_denied_host_requested_tool_never_runs_in_the_continuation_without_a_p
         for entry in row["tool_results"]
         if entry["tool_call_id"] == "h1"
     ]
-    # Its one outcome: the person's denial (its reason), or no response.
-    assert results == (["no"] if decision == "denied" else ["No approval response provided"])
-    # Offered (the requested tool stays in the offer), never runnable alone.
-    assert "shout" in [tool.name for tool in requests[1].tools]
+    # Its one outcome: the person's denial (its reason), or, as the mode asks
+    # nobody about this tool, that the application may have run it.
+    assert results == (["no"] if decision == "denied" else [INTERRUPTED_RESULT])
+    assert list(requests[1].tools) == []
 
-    record_approval(session, parked.pending_approvals[0].id, True)
-    runtime.send(session, "")
+    assert runtime.send(session, "Something else.").text == "Done."
 
-    assert counts == {"shout": 1}
+    assert counts == {}
     for request in requests:
         assert misplaced(list(request.messages)) == []
