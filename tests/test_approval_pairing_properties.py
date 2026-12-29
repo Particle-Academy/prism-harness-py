@@ -63,8 +63,9 @@ call ran even when ids repeat.
 ``PRISM_PROPERTY_EXAMPLES`` sets the example count, ``PRISM_PROPERTY_BASE_SEED``
 the first seed of the sequence, and ``PRISM_PROPERTY_SEED`` replays one seed.
 Each, when set, must be a whole number >= 1; anything else is refused.
-A failure prints the seed and the smallest failing case found by dropping
-calls and requests. No third-party generator: the PRNG is the standard
+Every seed is run. A failure prints each kind of broken rule with all its seeds, and
+for the first five kinds the smallest failing case found by dropping calls and
+requests. No third-party generator: the PRNG is the standard
 library's ``random.Random``, seeded per example.
 """
 
@@ -2855,7 +2856,41 @@ def names_no_call(case: Case) -> bool:
     return any(r.tool_call_id not in ids for r in case.requests)
 
 
-def shrink(case: Case) -> tuple[Case, list[str]]:
+def broken_kind(text: str) -> str:
+    """The kind of a broken rule: what ``check`` says without the values of its case."""
+    rule, _, said = text.partition(": ")
+    said = re.sub(r"[\[{(].*[\]})]", "...", said, flags=re.DOTALL)
+    said = re.sub(r"(?<!\w)'[^']*'", "...", said)
+    said = re.sub(r"\b(?:apr|old)_\S+|\S*\d\S*", "...", said)
+    return f"{rule}: {said}"
+
+
+#: For how many kinds of broken rule a run shrinks a case.
+KINDS_SHRUNK = 5
+
+
+def report_of(failed: dict[str, tuple[list[int], list[str]]]) -> str:
+    """Each kind of broken rule with its seeds, and a case for the first ones. ``failed``
+    holds the seeds of each kind, and all that the first of them broke."""
+    parts: list[str] = []
+    for number, (kind, (found, there)) in enumerate(failed.items()):
+        lines = [f"broken rule: {kind}", f"seeds ({len(found)}): {', '.join(map(str, found))}"]
+        if number < KINDS_SHRUNK:
+            case = generate(found[0])
+            smallest, why = shrink(case, kind)
+            lines += [
+                f"seed {found[0]} breaks it (replay with PRISM_PROPERTY_SEED={found[0]}).",
+                f"generated case: {case.describe()}",
+                f"broken there: {'; '.join(there)}",
+                f"smallest failing case: {smallest.describe()}",
+                f"broken: {'; '.join(why)}",
+            ]
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts)
+
+
+def shrink(case: Case, kind: str) -> tuple[Case, list[str]]:
+    """The smallest case that still breaks the rule in this way."""
     broken = safe_check(case)
     progress = True
     while progress:
@@ -2871,7 +2906,7 @@ def shrink(case: Case) -> tuple[Case, list[str]]:
             if not candidate.calls or names_no_call(candidate) or unclear:
                 continue
             found = safe_check(candidate)
-            if found:
+            if kind in map(broken_kind, found):
                 case, broken, progress = candidate, found, True
                 break
     return case, broken
@@ -3496,22 +3531,17 @@ def test_every_generated_step_obeys_the_approval_pairing_rule() -> None:
     for name, fixed in FIXED_CASES.items():
         assert safe_check(fixed) == [], name
     gave_way = 0
+    # Every seed is run: the first failure hides no other.
+    failed: dict[str, tuple[list[int], list[str]]] = {}
     for seed in examined:
         case = generate(seed)
         used = LOOSE["used"]
         broken = safe_check(case)
         gave_way += LOOSE["used"] > used
-        if broken:
-            smallest, why = shrink(case)
-            pytest.fail(
-                f"seed {seed} breaks the approval pairing rule "
-                f"(replay with PRISM_PROPERTY_SEED={seed}).\n"
-                f"generated case: {case.describe()}\n"
-                f"broken there: {'; '.join(broken)}\n"
-                f"smallest failing case: {smallest.describe()}\n"
-                "broken: " + "; ".join(why),
-                pytrace=False,
-            )
+        for kind in dict.fromkeys(map(broken_kind, broken)):
+            failed.setdefault(kind, ([], broken))[0].append(seed)
+    if failed:
+        pytest.fail(report_of(failed), pytrace=False)
     print("let through:", {kind: ALLOWED[kind] for kind in LET_THROUGH})
     share = 100 * LOOSE["unclear"] / max(LOOSE["calls"], 1)
     print(
