@@ -23,7 +23,7 @@ import pytest
 from test_repeated_call_ids_in_a_step import Recording, park, rows
 from test_step_allowance import rewrite_paused_row
 
-from prism_harness import HarnessError, record_approval
+from prism_harness import record_approval
 from prism_harness.resume_rows import (
     CALL_BINDING,
     NOT_THE_APPROVED_CALL,
@@ -134,8 +134,8 @@ def test_a_parked_call_rewritten_after_the_park_never_runs(field: str) -> None:
 def test_a_copy_altering_the_args_under_the_kept_request_never_runs(when: str, held: str) -> None:
     """A host records a copy of the parked step that keeps the request but
     changes the arguments under the same call id (alone, or beside the
-    original call), before or after the approval: neither call runs, and
-    the approval is never accepted for the copy."""
+    original call), before or after the approval: neither call runs. The approval is
+    taken, and it is about the parked call alone, which the copy replaced."""
     world = Recording()
     _, approvals = park(world, ("c1", "echo", {"n": 1}))
     parked = next(row for row in rows(world.root()) if row["type"] == "assistant")
@@ -149,9 +149,7 @@ def test_a_copy_altering_the_args_under_the_kept_request_never_runs(when: str, h
     world.fresh().root().thread().record([altered])
     assert pending_approval_ids(rows(world.root())) == []
     if when == "before_the_approval":
-        with pytest.raises(HarnessError) as caught:
-            record_approval(world.fresh().root(), approvals[0], True)
-        assert caught.value.code == "approval_not_pending"
+        record_approval(world.fresh().root(), approvals[0], True)
     resume(world)
 
     assert world.ran_with == []
