@@ -749,7 +749,9 @@ answers out first, and then the subagent reads its new task.
 What a subagent uses that such an approved call starts is taken from the run that
 asked for the approval, also when the call is carried out beside a new message:
 from the steps that run had left, and from the shared budget of its plan. The turn
-with the new message keeps its own budget.
+with the new message keeps its own budget. When that turn is an `advance()` of a
+plan with a shared budget, it holds the plan's budget itself: the subagent then
+spends from that turn, and takes no more steps than the run that asked had left.
 
 A tool can send a message on the session its own run is on. That is refused at
 once with the code `session_locked`, and nothing is stored, while an approved

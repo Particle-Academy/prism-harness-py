@@ -2814,37 +2814,51 @@ class AgentRuntime:
         """What runs in here spends from the budget of the paused run: the steps it
         had left, its run tree and its plan's shared budget, held and settled as a
         turn without a message does. The turn with the new message keeps its own, and
-        a cancel of either is one of both. The borrowed budget has no time limit."""
+        a cancel of either is one of both. The borrowed budget has no time limit.
+
+        A turn that already holds the plan's shared budget, as one of the plan's own
+        steps does, takes no second hold of it: what runs in here spends from that
+        turn, and takes no more steps than the paused run had left."""
         paused = paused_approval_row(stored)
         if paused is None:
             yield
             return
         asker, ttl = str(uuid.uuid4()), self.lock_ttl(session)
         member = self._trees.membership_of(session, asker, None, "")
-        asking = self._bounded_run(session, RunContext.root(run_id, RunBudget(mode.max_steps)))
-        asking = replace(asking, depth=member["depth"], binding=run.binding)
-        # What a call reads as the running turn is this one: a cancel through it
-        # stops the turn, before the next call and before the next model step.
-        asking.ledger._cancelled_with(run.ledger)
-        if asking.agent is not None and "harness_agent_spend" in paused:
-            asking.ledger.carry_agent_spend(
-                asking.agent, *carried_agent_spend(paused["harness_agent_spend"])
-            )
+        held = self._plans.ledger_of(run_id) is not None
+        if held:
+            asking = replace(run, depth=member["depth"])
+        else:
+            asking = self._bounded_run(session, RunContext.root(run_id, RunBudget(mode.max_steps)))
+            asking = replace(asking, depth=member["depth"], binding=run.binding)
+            # What a call reads as the running turn is this one: a cancel through it
+            # stops the turn, before the next call and before the next model step.
+            asking.ledger._cancelled_with(run.ledger)
+            if asking.agent is not None and "harness_agent_spend" in paused:
+                asking.ledger.carry_agent_spend(
+                    asking.agent, *carried_agent_spend(paused["harness_agent_spend"])
+                )
         self._trees.record(session, asker, member, asking)
         try:
             facts, forged = self._allowance_facts(
                 session, mode, "none", None, "", stored, None, read
             )
             first = _allowance(facts, forged)
-            asking.ledger.record_steps(first["used"])
+            if not held:
+                asking.ledger.record_steps(first["used"])
             begin_steps = asking.ledger.steps
             asking, tree_left = self._trees.root_run(
                 session, asker, asking, member, ttl, first["own_left"]
             )
             left = first["own_left"] if tree_left is None else min(first["own_left"], tree_left)
-            asking, plan_left = self._plans.plan_turn(
-                session, asker, asking, None, ttl, "", "none", left
-            )
+            plan_left: int | None
+            if held:
+                self._plans.spends_with(asker, run_id)
+                plan_left = max(0, run.budget.max_steps - begin_steps)
+            else:
+                asking, plan_left = self._plans.plan_turn(
+                    session, asker, asking, None, ttl, "", "none", left
+                )
             facts = {**facts, "tree_left": tree_left, "plan_left": plan_left}
             allowed = _allowance(facts, forged)
             asking = replace(

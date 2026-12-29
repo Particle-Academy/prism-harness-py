@@ -93,6 +93,8 @@ class Plans:
         self._budget = budget.settings(self._config.get("budget"))
         #: Turns spending from a shared plan budget, by run id, until they settle.
         self._budget_turns: dict[str, dict[str, Any]] = {}
+        #: Runs that spend from the hold of another one, by run id, until they settle.
+        self._spends_with: dict[str, str] = {}
         #: Sessions whose advance() is running the turn of the step it claimed.
         self._advancing: dict[str, int] = {}
         self._index_store = index_store
@@ -376,8 +378,13 @@ class Plans:
     def ledger_of(self, run_id: str) -> dict[str, str] | None:
         """The shared plan ledger a run spends from, as the session key the plan
         belongs to and the plan id; None when it spends from none."""
-        turn = self._budget_turns.get(run_id)
+        turn = self._budget_turns.get(self._spends_with.get(run_id, run_id))
         return None if turn is None else {"session": turn["ledger"], "plan": turn["plan"]}
+
+    def spends_with(self, run_id: str, holder: str) -> None:
+        """What ``run_id`` spends is counted by the hold of the turn ``holder``, which
+        settles it. A subagent it starts belongs to the same plan budget."""
+        self._spends_with[run_id] = holder
 
     def active_ledger(self) -> dict[str, str] | None:
         """The shared plan ledger of the plan turn running in this context, for a
@@ -511,6 +518,7 @@ class Plans:
 
     def settle_run(self, session: Session, run_id: str) -> None:
         """The same for a run named by its id."""
+        self._spends_with.pop(run_id, None)
         turn = self._budget_turns.get(run_id)
         if turn is None or turn["session"] != session.key():
             return
