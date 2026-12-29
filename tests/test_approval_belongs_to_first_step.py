@@ -1,12 +1,14 @@
 """An approval belongs to the step that FIRST asked for it.
 
-A host may record a copy of the paused step that keeps its approval requests:
-an exact copy, one whose tool calls are not all objects, or one holding a NEW
-call under the old call's id. A later row that repeats an approval id asks for
-nothing, so a decision for that approval never runs a call of the copy: the
-copy's calls have no request of their own, and the paused step, replaced by
-the copy, runs nothing either. Entered at the public seam; the model is
-scripted.
+A host may record the paused step again with its approval requests. A later row
+that repeats an approval id asks for nothing, so a decision for that approval
+never runs a call of the later row.
+
+The same call once more, with its id, tool and arguments, is a copy and no row.
+The paused step still waits, and its own yes runs its call once. A NEW call under
+the old call's id is another step: it replaces the paused one, which then runs
+nothing, and the new call has no question of its own. Entered at the public seam;
+the model is scripted.
 """
 
 from __future__ import annotations
@@ -103,7 +105,7 @@ def resume(session: Session, runtime: AgentRuntime, times: int) -> None:
     [(1, False), (6, False), (6, True)],
     ids=["steps-spent", "steps-left", "model-fails-after"],
 )
-def test_a_copy_keeping_the_approval_request_runs_nothing_under_that_approval(
+def test_only_the_paused_step_runs_on_its_approval_and_only_while_no_new_call_replaced_it(
     shape: str, when: str, resend: bool, max_steps: int, model_fails: bool
 ) -> None:
     session = a_session("guarded")
@@ -127,18 +129,18 @@ def test_a_copy_keeping_the_approval_request_runs_nothing_under_that_approval(
         record_approval(session, approval, True)
     resume(session, runtime, 3)
 
-    # The approval was the paused step's; the copy's calls have none. Only a
-    # paused call resumed before the copy existed has run, once.
-    assert ran == (["OLD"] if when == "after-result" else [])
+    # The approval is the paused step's. Behind an exact copy that step still waits, so
+    # its own yes runs its call. In every other shape a new call replaced it, and only a
+    # call that ran before has run. Each runs once.
+    runs = when == "after-result" or shape == "exact"
+    assert ran == (["OLD"] if runs else [])
     results = [
         e["result"]
         for m in session.thread().messages()
         if m.message["type"] == "tool_result"
         for e in m.message["tool_results"]
     ]
-    assert [t for t in results if t.startswith("ran:")] == (
-        ["ran:OLD"] if when == "after-result" else []
-    )
+    assert [t for t in results if t.startswith("ran:")] == (["ran:OLD"] if runs else [])
 
 
 @pytest.mark.parametrize("answer", [True, False, None], ids=["yes", "no", "no-answer"])
@@ -169,7 +171,6 @@ def test_a_call_only_the_copy_holds_may_have_run_once_the_conversation_went_on(
 
 
 _REPLACED = "Tool call was not run because a later step replaced it"
-_NO_ANSWER = "No approval response provided"
 _MAY_HAVE_RUN = "Tool call has no stored result, it may have run"
 
 
@@ -189,9 +190,9 @@ def outcomes(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
 @pytest.mark.parametrize(
     "calls",
     [lambda own: own, lambda own: ["x", *own, None, 1]],
-    ids=["exact", "mixed"],
+    ids=["the-copy-alone", "the-copy-beside-entries-that-are-no-call"],
 )
-def test_a_copy_of_a_waiting_call_has_one_stored_outcome_that_says_it_did_not_run(
+def test_behind_a_copy_of_a_waiting_call_its_own_yes_runs_it_once_and_it_has_one_outcome(
     calls: Any, max_steps: int, model_fails: bool, keeps_request: bool, order: str
 ) -> None:
     session = a_session("guarded")
@@ -209,13 +210,13 @@ def test_a_copy_of_a_waiting_call_has_one_stored_outcome_that_says_it_did_not_ru
         record_approval(session, approval, True)
     resume(session, runtime, 3)
 
-    assert ran == []
+    assert ran == ["OLD"]
     stored = [m.message for m in session.thread().messages()]
-    assert outcomes(stored) == [("OLD", _REPLACED), ("OLD", _NO_ANSWER)]
-    assert outcomes(replay_view(session.thread().messages())) == outcomes(stored)
+    assert outcomes(stored) == [("OLD", "ran:OLD")]
+    assert outcomes(replay_view(session.thread()._entries())) == outcomes(stored)
 
 
-def test_such_a_copy_that_a_message_followed_reads_what_the_first_call_reads() -> None:
+def test_such_a_copy_that_a_message_followed_has_no_outcome_of_its_own() -> None:
     session = a_session("guarded")
     ran: list[str] = []
     runtime = a_runtime(ran, 6, False)
@@ -226,7 +227,7 @@ def test_such_a_copy_that_a_message_followed_reads_what_the_first_call_reads() -
 
     assert ran == []
     stored = [m.message for m in session.thread().messages()]
-    assert outcomes(stored) == [("OLD", _REPLACED), ("OLD", _REPLACED)]
+    assert outcomes(stored) == [("OLD", _REPLACED)]
 
 
 @pytest.mark.parametrize("keeps_request", [True, False], ids=["with-request", "without"])
@@ -290,7 +291,7 @@ def test_a_result_recorded_after_the_outcome_of_a_changed_copy_is_the_one_read(
         ]
 
 
-def test_control_a_copy_of_a_call_that_ran_is_never_said_not_to_have_run() -> None:
+def test_control_a_copy_of_a_call_that_ran_is_not_sent() -> None:
     session = a_session("guarded")
     ran: list[str] = []
     runtime = a_runtime(ran, 6, False)
@@ -303,10 +304,7 @@ def test_control_a_copy_of_a_call_that_ran_is_never_said_not_to_have_run() -> No
     assert ran == ["OLD"]
     stored = [m.message for m in session.thread().messages()]
     assert outcomes(stored) == [("OLD", "ran:OLD")]
-    assert outcomes(replay_view(session.thread().messages())) == [
-        ("OLD", "ran:OLD"),
-        ("OLD", _MAY_HAVE_RUN),
-    ]
+    assert outcomes(replay_view(session.thread()._entries())) == [("OLD", "ran:OLD")]
 
 
 @pytest.mark.parametrize("arguments", [{"value": "NEW"}, {}], ids=["arguments", "none"])

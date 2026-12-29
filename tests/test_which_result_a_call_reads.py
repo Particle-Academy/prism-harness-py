@@ -152,7 +152,9 @@ def test_each_step_is_answered_without_arguments(
     rows: list[dict[str, Any]] = []
     for at, value in enumerate(values):
         rows += [step((call_id, value)), result(call_id, None, f"paid {at}")]
-    assert texts_read(*rows) == ["paid 0", "paid 1", "paid 2"]
+    # The same id, tool and arguments once more are a copy: one call, its last result.
+    same = bool(call_id) and values[0] is None
+    assert texts_read(*rows) == (["paid 2"] if same else ["paid 0", "paid 1", "paid 2"])
 
 
 @pytest.mark.parametrize("call_id", ["", "call_0"], ids=["no-id", "the-same-id"])
@@ -768,6 +770,8 @@ def test_behind_a_further_step_a_result_is_read_for_the_one_call_its_arguments_f
 ) -> None:
     rows = [step((call_id, value)) for value in values]
     texts = ["paid" if at == read else MAY_HAVE_RUN for at in (0, 1)]
+    if call_id and values[0] == values[1]:
+        texts = ["paid"]  # The second step is a copy, so there is one call it can mean.
     assert texts_read(*rows, *FURTHER, result(call_id, recorded, "paid")) == [*texts, "further"]
 
 
@@ -788,9 +792,12 @@ def test_the_only_call_that_can_have_run_does_not_read_a_result_without_its_argu
 
 
 @CALL_ID
-def test_a_result_that_fits_two_earlier_calls_is_read_for_neither(call_id: str) -> None:
+def test_a_result_that_fits_two_earlier_calls_is_read_for_neither_unless_one_is_a_copy(
+    call_id: str,
+) -> None:
     rows = [step((call_id, 10)), step((call_id, 10)), step((call_id, 25))]
-    assert texts_read(*rows, result(call_id, 10, "paid")) == [MAY_HAVE_RUN] * 3
+    read = ["paid", MAY_HAVE_RUN] if call_id else [MAY_HAVE_RUN] * 3
+    assert texts_read(*rows, result(call_id, 10, "paid")) == read
 
 
 def test_a_result_without_an_id_that_fits_calls_of_two_steps_is_not_the_earlier_ones() -> None:
@@ -1219,9 +1226,9 @@ def test_the_arguments_decide_even_where_the_result_stands_after_another_step() 
     assert texts_read(*rows) == ["made for new", MAY_HAVE_RUN, "shouted"]
 
 
-def test_a_result_that_fits_a_copy_and_the_step_it_copies_is_the_last_ones() -> None:
+def test_a_result_behind_a_copy_is_read_for_the_call_it_copies() -> None:
     rows = [step(("c", 10)), step(("c", 10)), result("c", 10, "paid")]
-    assert texts_read(*rows) == [MAY_HAVE_RUN, "paid"]
+    assert texts_read(*rows) == ["paid"]
 
 
 def test_the_second_call_under_one_id_is_sent_under_its_own() -> None:

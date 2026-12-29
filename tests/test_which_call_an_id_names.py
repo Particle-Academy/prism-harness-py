@@ -757,7 +757,8 @@ def test_a_late_result_takes_nothing_from_what_a_later_call_gave() -> None:
     chat.approved(("c1", None, 3))
     chat.send()
     chat.record(_result("c1"))
-    chat.goes_on([3], [NO_RESULT, NO_RESULT, "ran 3"])
+    # The second step is a copy, so the late result is the first call's.
+    chat.goes_on([3], [STORED, "ran 3"])
 
 
 BIG = 9007199254740993

@@ -22,7 +22,6 @@ from prism_harness.resume_rows import (
     is_tool_step,
     requests_with_calls,
     step_calls,
-    without_calls_asked_again,
     without_copied_calls,
 )
 from prism_harness.stores.base import SessionStore
@@ -296,17 +295,17 @@ class Thread:
 
     def _entries(self) -> list[ThreadMessage]:
         """The rows as this package reads them, each result under its call's own id and
-        without a finished call that the application asks again."""
+        without the calls that are only a copy of an earlier one."""
         return self._read(self.messages())
 
     @staticmethod
     def _read(entries: list[ThreadMessage]) -> list[ThreadMessage]:
-        for reader in (rows_under_own_ids, without_calls_asked_again):
-            entries = [
-                entry if row is entry.message else replace(entry, message=row)
-                for entry, row in zip(entries, reader(entries), strict=True)
-            ]
-        return entries
+        by_harness = [entry.harness for entry in entries]
+        rows = without_copied_calls(rows_under_own_ids(entries), by_harness)
+        return [
+            entry if row is entry.message else replace(entry, message=dict(row))
+            for entry, row in zip(entries, rows, strict=True)
+        ]
 
     def rows(self) -> list[dict[str, Any]]:
         """The stored messages as every reader takes them, one per message.
@@ -601,14 +600,12 @@ def _readable(listed: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     request's binding,
     :data:`~prism_harness.resume_rows.CALL_BINDING`) read as absent: a request
     with no binding binds its own step's call by position."""
-    # Read as :meth:`Thread._read` does, so every reader sees the same calls and questions.
-    read = without_calls_asked_again([Thread._to_message(entry) for entry in listed])
-    rows = _indexed(read, [_position(e) for e in listed])
+    rows = _indexed([e["message"] for e in listed], [_position(e) for e in listed])
     flagged = [
         _flagged(row, entry.get(WRITTEN_BY_HARNESS) is True)
         for row, entry in zip(rows, listed, strict=True)
     ]
-    # A host's exact copy of a call is no call, for every reader (G-418).
+    # As :meth:`Thread._read` does, so every reader sees the same calls and questions.
     return [row if isinstance(row, dict) else dict(row) for row in without_copied_calls(flagged)]
 
 

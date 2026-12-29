@@ -168,6 +168,20 @@ def test_a_copy_of_a_waiting_call_leaves_its_question_open_and_starts_nothing(
     assert chat.cities_sent() == ["Paris"]
 
 
+def test_a_copy_that_says_the_harness_recorded_it_is_a_copy_all_the_same() -> None:
+    chat = _Chat()
+    chat.paris_waits()
+    chat.record({**a_step([PARIS], "apr_2"), "harness": True})
+
+    assert chat.pending() == ["apr_1"]
+    chat.refuses("apr_2")
+    record_approval(chat.session, "apr_1", True)
+    chat.goes_on()
+
+    assert chat.counts == {"echo": 1}
+    assert chat.cities_sent() == ["Paris"]
+
+
 def test_a_second_copy_under_the_same_new_question_starts_nothing_either() -> None:
     chat = _Chat()
     chat.paris_ran()
