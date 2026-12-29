@@ -17,7 +17,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     needs: third-party
     # Room for a slow runner: the tests of the file locks wait on real processes.
-    timeout-minutes: 35
+    # The Windows runners take longer.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 35 }}
     strategy:
       fail-fast: false
       matrix:
