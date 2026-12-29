@@ -271,6 +271,8 @@ OWN_TEXT = {
     "thr-0055",
     "thr-0056",
 }
+#: PHP and Python replay these two alike, and TypeScript otherwise.
+AS_PHP = {"thr-0017", "thr-0029"}
 MAY_HAVE_RUN = "Tool call has no stored result, it may have run"
 MAY_HAVE_RUN_ELSEWHERE = "Tool call was interrupted, it may have run"
 
@@ -281,6 +283,10 @@ def test_agrees_with_the_reference_and_the_typescript_port_on_every_recorded_row
             assert case["agrees"] is False, case["id"]
             continue
         own = case["rows"]["py"]
+        if case["id"] in AS_PHP:
+            assert own == case["rows"]["php"] != case["rows"]["ts"], case["id"]
+            assert case["agrees"] is False, case["id"]
+            continue
         if case["id"] in OWN_TEXT:
             assert MAY_HAVE_RUN in own, case["id"]
             own = own.replace(MAY_HAVE_RUN, MAY_HAVE_RUN_ELSEWHERE)
