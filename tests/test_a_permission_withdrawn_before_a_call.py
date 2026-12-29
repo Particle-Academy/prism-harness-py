@@ -190,7 +190,10 @@ def test_a_call_without_approval_is_judged_with_the_mode_of_the_moment(free: _Ap
         code = error.code
 
     assert (code, free.ran) == ("call_not_authorized", ["pay"])
-    assert free.results() == {"pay": "pay done"}
+    assert free.results() == {
+        "pay": "pay done",
+        "ship": "Not run: the call could not be started.",
+    }
 
 
 def test_a_policy_that_fails_before_a_call_without_approval_runs_nothing(free: _App) -> None:
@@ -209,7 +212,11 @@ def test_a_policy_that_fails_before_a_call_without_approval_runs_nothing(free: _
     except OSError as error:
         said = str(error)
 
-    assert (said, free.ran, free.results()) == ("no answer", ["pay"], {"pay": "pay done"})
+    assert (said, free.ran) == ("no answer", ["pay"])
+    assert free.results() == {
+        "pay": "pay done",
+        "ship": "Not run: the call could not be started.",
+    }
 
 
 def test_control_a_free_call_that_stays_allowed_runs_once(free: _App) -> None:

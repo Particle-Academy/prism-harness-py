@@ -160,7 +160,7 @@ def test_a_call_whose_tool_the_new_mode_does_not_have_does_not_run(
     talk.meanwhile(during, lambda: talk.switch("without-ship", how))
     assert talk.go() is None
 
-    assert (app.ran, app.started()) == (["pay"], ["pay"] if asks else [])
+    assert (app.ran, app.started()) == (["pay"], ["pay"])
     gone = {name: f"Not run: {name} is not available to this run." for name in ["ship", "mail"]}
     assert app.results() == app.read() == {"pay": "pay done", **gone}
 
@@ -349,8 +349,11 @@ def test_a_damaged_entry_is_refused_whatever_modes_the_application_has(
     assert isinstance(error, H.HarnessError)
     assert error.code == code
     done = [] if during == "the-start" else ["pay"]
-    assert (app.ran, app.started()) == (done, done if asks else [])
-    assert app.results() == {name: _DONE[name] for name in done}
+    assert (app.ran, app.started()) == (done, done)
+    # An approved call waits for the next turn, and a free one is over.
+    over = [] if asks or during == "the-start" else ["ship", "mail"]
+    not_started = dict.fromkeys(over, "Not run: the call could not be started.")
+    assert app.results() == {**{name: _DONE[name] for name in done}, **not_started}
     # A free call comes from the one request before it; an approved one needs none.
     assert len(app.requests) == asked + (0 if asks or during == "the-start" else 1)
 

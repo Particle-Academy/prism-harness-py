@@ -24,6 +24,7 @@ _SCHEMA = {
     "additionalProperties": False,
 }
 _SECRET = "k-4711"
+_NOT_STARTED = "Not run: the call could not be started."
 _ERRORS: dict[str, Callable[[], Exception]] = {
     "an-ordinary-error": lambda: OSError(_SECRET),
     "an-error-of-the-harness": lambda: H.HarnessError.tool_not_available(_SECRET, []),
@@ -352,9 +353,11 @@ def test_the_policy_of_a_tool_the_application_wrapped_is_asked_in_time_too(
     app.says_inside = _raises_for_ship(error)
 
     assert app.turn("" if asks else "go") is error
-    assert (app.ran, app.results()) == (["pay"], {"pay": "pay done"})
+    # An approved call waits for the next turn, and a free one is over.
+    over = {} if asks else dict.fromkeys(["ship", "mail"], _NOT_STARTED)
+    assert (app.ran, app.results()) == (["pay"], {"pay": "pay done", **over})
     assert app.asked == app.asked_inside == ["pay", "ship"]
-    assert app.started() == (["pay"] if asks else [])
+    assert app.started() == ["pay"]
 
     app.says_inside = lambda _name: True
     assert app.turn("" if asks else "next") is None
@@ -427,7 +430,7 @@ def test_a_tool_the_offer_policy_takes_away_during_the_run_does_not_run(
     app.offers = lambda: "pay" not in app.ran
     assert app.turn("" if asks else "go") is None
     assert (app.ran, app.asked_inside) == (["pay"], ["pay"])
-    assert app.started() == (["pay"] if asks else [])
+    assert app.started() == ["pay"]
     gone = {name: f"Not run: {name} is not available to this run." for name in ["ship", "mail"]}
     assert app.results() == app.read() == {"pay": "pay done", **gone}
 
@@ -448,7 +451,8 @@ def test_an_error_of_the_offer_policy_right_before_a_call_ends_the_run(
     app.offers = offers
     assert app.turn("" if asks else "go") is error
     assert (app.ran, app.asked_inside) == (["pay"], ["pay"])
-    assert (app.results(), app.started()) == ({"pay": "pay done"}, ["pay"] if asks else [])
+    over = {} if asks else dict.fromkeys(["ship", "mail"], _NOT_STARTED)
+    assert (app.results(), app.started()) == ({"pay": "pay done", **over}, ["pay"])
 
     app.offers = lambda: True
     assert app.turn("" if asks else "next") is None
@@ -466,7 +470,7 @@ def test_a_tool_the_mode_loses_while_a_policy_is_asked_does_not_run(
 
     assert app.turn("" if asks else "go") is None
     assert (app.ran, app.asked, app.reported()) == (["pay"], ["pay", "ship"], ["pay"])
-    assert app.started() == (["pay"] if asks else [])
+    assert app.started() == ["pay"]
     gone = {name: f"Not run: {name} is not available to this run." for name in ["ship", "mail"]}
     assert app.results() == app.read() == {"pay": "pay done", **gone}
 

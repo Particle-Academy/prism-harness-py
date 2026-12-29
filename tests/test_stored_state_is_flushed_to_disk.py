@@ -195,7 +195,8 @@ def test_a_start_is_on_disk_before_the_tool_runs(
 
     one_put = WINDOWS if as_windows or sys.platform == "win32" else POSIX
     before = steps[: steps.index("the tool")]
-    assert before[before.index("start") :] == ["start", *one_put]
+    # The start, and behind it the lease of the turn, renewed before each tool.
+    assert before[before.index("start") :] == ["start", *one_put, *one_put]
     # And so is everything else this turn stored before it.
     written = [step for step in before if step != "start"]
     assert written == one_put * (len(written) // len(one_put))

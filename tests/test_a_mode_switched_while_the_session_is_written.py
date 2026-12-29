@@ -307,5 +307,6 @@ def test_a_run_that_cannot_get_the_lock_at_its_end_has_stored_its_answer(app: _A
     app.store.refuses = False
 
     assert (error, app.ran) == ("session_locked", ["pay"])
-    assert ("pay done" in rows[-2], "done" in rows[-1], len(rows)) == (True, True, 4)
+    # The message, the step, the start of its call, the result and the answer.
+    assert ("pay done" in rows[-2], "done" in rows[-1], len(rows)) == (True, True, 5)
     assert (app.next_mode(), app.error, app.ran) == ("free", None, ["pay"])

@@ -283,7 +283,10 @@ def test_a_default_mode_taken_away_during_the_run_stops_the_next_call(tmp_path: 
 
     assert app.session().mode() is None
     assert (code, app.ran) == ("mode_not_configured", ["look"])
-    assert app.results() == {"look": "look done"}
+    assert app.results() == {
+        "look": "look done",
+        "wipe": "Not run: the call could not be started.",
+    }
 
 
 def test_a_tool_the_default_mode_now_lets_run_asks_nobody(tmp_path: Path) -> None:
