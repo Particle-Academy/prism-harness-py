@@ -77,7 +77,7 @@ def test_a_stored_no_is_read_and_nothing_runs(by: dict[str, Any], prompt: str) -
 
 def test_a_message_without_an_answer_to_a_step_of_the_application() -> None:
     talk = stored(ASKED, by=APPLICATION)
-    assert reads(talk) == [MAY_HAVE_RUN]
+    assert reads(talk) == ["No approval response provided"]
     talk.send("")
     assert talk.ran == {}
 

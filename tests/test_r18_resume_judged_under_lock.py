@@ -117,11 +117,12 @@ def _resume_with_a_write_before_the_lock(
     assert after, "the interleaving never happened"
 
 
-def test_an_approved_step_stored_before_the_lock_is_carried_out_once(
+def test_an_approved_step_stored_before_the_lock_runs_no_tool_the_turn_did_not_offer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Read without the lock: step A, denied. Before the lock: a host with no
-    # runtime parks step B, for the same tool, and a person approves it.
+    # runtime parks step B, for the same tool, and a person approves it. The turn was
+    # not offered that tool.
     world = World()
     _parked(world, record=True)
     record_approval(world.session(), "a1", False, "no")
@@ -130,12 +131,12 @@ def test_an_approved_step_stored_before_the_lock_is_carried_out_once(
         world, monkeypatch, lambda: _new_step(_host_session(world), True)
     )
     assert approved_calls(world.session()) == [("x", {})]
-    assert world.counts == {"x": 1}
-    assert world.outcomes()["c9"] == ["x:"]
+    assert world.counts == {}
+    assert world.outcomes()["c9"] == ["Not run: x is not available to this run."]
 
     world.runtime().send(world.session(), "")
-    assert world.counts == {"x": 1}
-    assert world.outcomes()["c9"] == ["x:"]
+    assert world.counts == {}
+    assert world.outcomes()["c9"] == ["Not run: x is not available to this run."]
 
 
 def test_a_step_stored_before_the_lock_runs_no_denied_call_and_none_twice(
