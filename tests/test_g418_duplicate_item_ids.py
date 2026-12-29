@@ -264,7 +264,8 @@ def test_a_host_repeat_of_an_answered_call_under_its_id_is_a_copy_and_its_other_
     call's id, tool and arguments is a copy whether that call is open or
     answered (sent again, its id would appear twice and a provider requiring
     unique ids refuses the request), so only the second stays, answered once
-    with its own result."""
+    with its own result. The earlier call is sent with its result too, under an
+    id of its own, since the later one has its id."""
     session, runtime, requests, _ = parked(provider)
     record_approval(
         session, session.thread().rows()[1]["tool_approval_requests"][0]["approval_id"], True
@@ -280,14 +281,20 @@ def test_a_host_repeat_of_an_answered_call_under_its_id_is_a_copy_and_its_other_
     assert misplaced(list(request.messages)) == []
     steps = [m for m in request.messages if m["type"] == "assistant" and m["tool_calls"]]
     assert [c["arguments"] for c in steps[-1]["tool_calls"]] == [{"value": "b"}]
+    sent = [c for m in steps for c in m["tool_calls"] if c["name"] == "shout"]
     answers = [
-        e["result"]
-        for m in request.messages
-        if m["type"] == "tool_result"
-        for e in m["tool_results"]
-        if e["tool_call_id"] == "h1"
+        [
+            e["result"]
+            for m in request.messages
+            if m["type"] == "tool_result"
+            for e in m["tool_results"]
+            if e["tool_call_id"] == call["id"]
+        ]
+        for call in sent
     ]
-    assert answers == ["r:{}", 'r:{"value": "b"}']
+    assert [c["arguments"] for c in sent] == [{}, {"value": "b"}]
+    assert answers == [["r:{}"], ['r:{"value": "b"}']]
+    assert sent[1]["id"] == "h1" != sent[0]["id"]
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
