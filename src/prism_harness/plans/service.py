@@ -30,6 +30,7 @@ from prism_harness.plans.thread_facts import approval_decisions, pending_approva
 from prism_harness.resume_rows import paused_approval_row
 from prism_harness.run_trees import saved_refs
 from prism_harness.stores.base import SessionStore
+from prism_harness.thread_rows import replaced_approvals
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from prism_harness.modes import ModeRegistry
@@ -189,9 +190,15 @@ class Plans:
         plan = self.load(session)
         if not machine.is_live(plan):
             return plan
-        rows = session.thread().rows()
+        rows, _, entries = session.thread()._snapshot()
         pending = [] if superseding else pending_approval_calls(rows)
-        decided = approval_decisions(rows)
+        # An answer to a call a later row replaced starts nothing, so it moves no plan.
+        replaced = replaced_approvals(entries)
+        decided = {
+            approval_id: approved
+            for approval_id, approved in approval_decisions(rows).items()
+            if approval_id not in replaced
+        }
         return self.mutate(
             session,
             lambda current: machine.reconcile(
