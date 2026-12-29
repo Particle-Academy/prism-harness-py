@@ -441,7 +441,7 @@ def _superseded_rows(world: World) -> int:
     return sum(
         1
         for entry in world.child("worker").thread().messages()
-        if "harness_superseded" in entry.message
+        if "harness_superseded" in entry.message or "harness_replaced_step" in entry.message
     )
 
 

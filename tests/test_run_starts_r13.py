@@ -235,17 +235,12 @@ def test_a_unique_id_step_still_records_each_decision_as_given() -> None:
 
 def test_one_name_under_one_id_with_unusable_arguments_never_runs_or_reads_approved() -> None:
     """Gemini-style ids: two ``echo`` calls share the id ``echo``, one with
-    arguments that are not a JSON object. Neither runs, and no approval on
-    the step reads approved after a start."""
+    arguments that are not a JSON object. A stored step that asks about both:
+    neither runs, and no approval on it reads approved after a start."""
     world = Recording()
-    parent = world.root()
-    subagent = world.runtime.mode_for(parent).subagents["worker"]
-    say(world, ("echo", "echo", {"n": 1}), ("echo", "echo", "not an object"))  # type: ignore[arg-type]
-    world.text("Child answer.")
-    SubagentRunner(world.harness, world.runtime).run(
-        subagent, parent, RunContext.root("root", RunBudget(8)), "root", "go"
-    )
+    child_parked_on(world, ("echo", "echo", {"n": 1}), ("echo", "echo", "not an object"))  # type: ignore[arg-type]
     approvals = pending_approval_ids(child_rows(world))
+    assert approvals
     for approval in approvals:
         record_approval(world.fresh().child("worker"), approval, True)
     unanswerable(world)
