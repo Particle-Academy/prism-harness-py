@@ -115,8 +115,8 @@ def test_a_replaced_step_mark_is_read_by_thread_position(name: str) -> None:
     world.runtime.send(load_again(world), "")
     before = [entry.message for entry in load_again(world).thread().messages()]
     for approval in approvals:
-        if name == "user-resumed" and approval == approvals[0]:
-            # It holds this yes already: no error, and nothing is stored.
+        if approval == approvals[0]:
+            # The thread holds this yes already: no error, and nothing is stored.
             record_approval(load_again(world), approval, True)
             continue
         with pytest.raises(HarnessError) as caught:

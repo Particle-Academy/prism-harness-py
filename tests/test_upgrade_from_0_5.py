@@ -153,10 +153,7 @@ def test_main_resumes_a_0_5_x_thread_and_runs_none_of_its_calls(name: str) -> No
 
 def outcomes_of(name: str) -> list[str]:
     """What is stored for each call of the replaced step: the 0.5.x line's own outcome
-    where it stored one. Its row does not say that the harness wrote it, so behind a
-    later step the call gets this version's own too: that it may have run."""
-    if name == "later_step-resumed":
-        return [SUPERSEDED_RESULT, INTERRUPTED_RESULT]
+    where it stored one, and only that, else that the call may have run."""
     return [SUPERSEDED_RESULT if name.endswith("-resumed") else INTERRUPTED_RESULT]
 
 
