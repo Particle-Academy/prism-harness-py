@@ -105,11 +105,10 @@
   start once that plan was cancelled or replaced, also one a subagent of the step
   asked for. The model reads "Not run: the plan this call was proposed under was
   cancelled." or "... is no longer active.", and an approval given after that is
-  refused with `approval_not_pending`. Only questions stored by this version name
-  their plan: one an earlier version stored is acted on as before. A turn that is
-  running when you cancel the plan goes on; cancel the ledger of its `RunContext`
-  to stop it. A plan with a shared budget takes no `RunContext`, so its running
-  turn cannot be stopped from outside.
+  refused with `approval_not_pending`. A turn that is running when you cancel the
+  plan goes on; cancel the ledger of its `RunContext` to stop it. A plan with a
+  shared budget takes no `RunContext`, so its running turn cannot be stopped from
+  outside.
 - When a call ends the run with an error, the calls behind it in the same reply
   read "Not run: the call could not be started." A call that a person approved, or
   that still waits for a person, gets no result: its approval stays.
