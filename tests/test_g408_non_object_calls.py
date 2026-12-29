@@ -28,7 +28,7 @@ from typing import Any
 import pytest
 from test_repeated_call_ids_in_a_step import Recording, park, rows
 
-from prism_harness import HarnessError, record_approval
+from prism_harness import record_approval
 from prism_harness.resume_rows import (
     decided_unresolved_ids,
     paused_approval_row,
@@ -105,9 +105,9 @@ def test_a_non_object_copy_of_the_paused_step_is_never_the_step(
     assert paused_approval_row(stored) is None
     assert pending_approval_ids(stored) == []
     assert decided_unresolved_ids(stored) == []
-    with pytest.raises(HarnessError) as caught:
-        record_approval(world.fresh().root(), approvals[0], True)
-    assert caught.value.code == "approval_not_pending"
+    # The same yes once more says nothing new, and is not stored.
+    record_approval(world.fresh().root(), approvals[0], True)
+    assert rows(world.root()) == stored
 
     counts: list[int] = []
     for _ in range(3):
@@ -202,8 +202,12 @@ def test_a_copy_with_a_new_call_keeping_the_old_request_never_runs_the_new_call(
         ["Tool call was not run because a later step replaced it"],
         [
             "Tool call was not run because a later step replaced it",
-            "No approval response provided",
+            # The application may have run a call of the step it recorded itself.
+            "Tool call has no stored result, it may have run"
+            if route == "host"
+            else "No approval response provided",
         ],
     )
-    with pytest.raises(HarnessError):
-        record_approval(world.fresh().root(), approvals[0], True)
+    stored = rows(world.root())
+    record_approval(world.fresh().root(), approvals[0], True)
+    assert rows(world.root()) == stored

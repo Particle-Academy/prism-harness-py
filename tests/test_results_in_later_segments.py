@@ -25,14 +25,13 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from test_repeated_call_ids_in_a_step import Recording, park, rows, say
+from test_repeated_call_ids_in_a_step import Recording, approved_calls, park, rows, say
 
 from prism_harness import HarnessError, record_approval
 from prism_harness.plans.thread_facts import approval_decisions
 from prism_harness.resume_rows import (
     REPLACED_STEP,
     SUPERSEDED,
-    SUPERSEDED_RESULT,
     decided_unresolved_ids,
     pending_approval_ids,
     superseded_approval_ids,
@@ -86,14 +85,17 @@ def segments(stored: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
 
 
 def two_steps(world: Recording, approve_earlier: bool) -> tuple[str, str]:
-    """An earlier step parks on call ``x``; a new message replaces it; the
-    newest step parks on a call under the SAME id ``x``; a person approves it."""
+    """An earlier step parks on call ``x``; a new message closes it, carrying out the
+    stored yes first; the newest step parks on a call under the SAME id ``x``; a person
+    approves it."""
     _, [old] = park(world, ("x", "echo", dict(EARLIER)))
     if approve_earlier:
         record_approval(world.fresh().root(), old, True)
+    assert approved_calls(world.root()) == ([("echo", EARLIER)] if approve_earlier else [])
     say(world, ("x", "echo", dict(NEWEST)))
     parked = world.fresh().runtime.send(world.root(), "Something else.")
     assert parked.finish_reason == "awaiting_approval"
+    assert world.ran_with == ([("echo", EARLIER)] if approve_earlier else [])
     [new] = [pending.id for pending in parked.pending_approvals]
     record_approval(world.fresh().root(), new, True)
     return old, new
@@ -104,14 +106,16 @@ def resume(world: Recording) -> None:
     world.fresh().runtime.send(world.root(), "")
 
 
-def assert_earlier_has_its_one_denial(stored: list[dict[str, Any]], old: str) -> None:
+def assert_earlier_has_its_one_outcome(
+    stored: list[dict[str, Any]], old: str, approved: bool
+) -> None:
     earlier, _newest = segments(stored)
-    assert [(e["args"], e["result"]) for e in earlier] == [(EARLIER, SUPERSEDED_RESULT)]
+    outcome = "echo:1" if approved else "No approval response provided"
+    assert [(e["args"], e["result"]) for e in earlier] == [(EARLIER, outcome)]
     # Answered once, in its own segment: never again, by a mark, after the newest step.
-    assert not any(REPLACED_STEP in row for row in stored)
-    assert [row[SUPERSEDED] for row in stored if SUPERSEDED in row] == [{"approval_ids": [old]}]
-    assert old in superseded_approval_ids(stored)
-    assert old not in approval_decisions(stored)
+    assert not any(REPLACED_STEP in row or SUPERSEDED in row for row in stored)
+    assert old not in superseded_approval_ids(stored)
+    assert approval_decisions(stored).get(old) == (True if approved else None)
 
 
 @pytest.mark.parametrize("approve_earlier", [False, True], ids=["earlier-undecided", "approved"])
@@ -128,11 +132,11 @@ def test_a_lossy_result_in_the_newest_segment_answers_the_newest_call(
         resume(world)
 
     stored = rows(world.fresh().root())
-    assert [name for name, _ in world.ran_with if name == "echo"] == []
-    assert_earlier_has_its_one_denial(stored, old)
+    assert world.ran_with == ([("echo", EARLIER)] if approve_earlier else [])
+    assert_earlier_has_its_one_outcome(stored, old, approve_earlier)
     _earlier, newest = segments(stored)
     assert {e["result"] for e in newest} == {"echo:2 (another writer)"}
-    assert approval_decisions(stored) == {new: True}
+    assert approval_decisions(stored)[new] is True
     assert pending_approval_ids(stored) == []
     assert decided_unresolved_ids(stored) == []
 
@@ -143,30 +147,31 @@ def test_the_approved_newest_call_runs_exactly_once_over_three_resumes(
 ) -> None:
     """The approved newest call runs on the first resume; a lossy result
     recorded after it changes nothing: two more resumes run nothing, and the
-    earlier call still has exactly its one denial."""
+    earlier call still has exactly its one outcome."""
     world = Recording()
     old, new = two_steps(world, approve_earlier)
 
+    earlier = [("echo", EARLIER)] if approve_earlier else []
     resume(world)
-    assert world.ran_with == [("echo", NEWEST)]
+    assert world.ran_with == [*earlier, ("echo", NEWEST)]
     world.fresh().root().thread().record([lossy_result("echo:2 (restated)")])
     resume(world)
     resume(world)
 
     stored = rows(world.fresh().root())
-    assert world.ran_with == [("echo", NEWEST)]
-    assert_earlier_has_its_one_denial(stored, old)
-    _earlier, newest = segments(stored)
+    assert world.ran_with == [*earlier, ("echo", NEWEST)]
+    assert_earlier_has_its_one_outcome(stored, old, approve_earlier)
+    _, newest = segments(stored)
     # The newest call's first result is its own run; nothing of it is pending.
     assert newest[0]["args"] == NEWEST and newest[0]["result"] == "echo:2"
-    assert approval_decisions(stored) == {new: True}
+    assert approval_decisions(stored)[new] is True
     assert pending_approval_ids(stored) == []
     assert decided_unresolved_ids(stored) == []
 
 
 def test_a_lossy_result_before_the_decision_still_answers_the_newest_call() -> None:
     """Recorded while the newest call is still pending: the call is done, a
-    decision after it runs nothing, and the earlier call keeps its denial."""
+    decision after it runs nothing, and the earlier call keeps its outcome."""
     world = Recording()
     _, [old] = park(world, ("x", "echo", dict(EARLIER)))
     say(world, ("x", "echo", dict(NEWEST)))
@@ -184,6 +189,6 @@ def test_a_lossy_result_before_the_decision_still_answers_the_newest_call() -> N
 
     stored = rows(world.fresh().root())
     assert world.ran_with == []
-    assert_earlier_has_its_one_denial(stored, old)
+    assert_earlier_has_its_one_outcome(stored, old, False)
     _earlier, newest = segments(stored)
     assert {e["result"] for e in newest} == {"echo:2 (another writer)"}

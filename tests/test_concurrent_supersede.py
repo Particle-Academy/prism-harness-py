@@ -1,23 +1,19 @@
-"""G-404 (G-387 rounds 14 and 15): a SUPERSEDE never races the resolution of a step.
+"""A row that replaces a step never races the resolution of that step.
 
-A row that supersedes a parked step (DECISION B: a new message, or a host's
-user or assistant row) denies each of its calls that has no result, "Tool
-call was not run because a later step replaced it". The resolver runs an
-approved call and records its result. Unserialised, a superseding write
-landing WHILE the approved call ran gave that call two outcomes, the false
-"not run" first.
+A row of the application that replaces a parked step (a user row, or an assistant row)
+closes each of its calls that has no result, "Tool call was not run because a later step
+replaced it". The resolver runs an approved call and records its result. Without an
+order, such a row landing WHILE the approved call ran would give that call two outcomes,
+the false "not run" first.
 
-The rule (round 15, the write-ahead STARTED row, option (i)): immediately
-before the resolver runs an approved call it records a started row for that
-call, in one write with the check that the call is still open. A superseding
-write treats a call with a started row and no result as ANSWERED-IN-PROGRESS:
-it writes no denial for it, and it is NEVER refused and never waits on the
-session lock, whoever records it and through whatever object (a tool
-recording on its own session included). The call's real result carries the
-step's mark and pairs to it wherever it lands: exactly one stored outcome per
-call. A started call that never gets a result reads "interrupted, it may have
-run" and never runs again. The replaced denial and the superseding row are
-ONE write, and every pending reader honours the superseded mark.
+Immediately before the resolver runs an approved call it records a started row for that
+call, in one write with the check that the call is still open. A started call without a
+result is never closed as replaced. A row of the application is never refused and never
+waits on the session lock, whoever records it and through whatever object (a tool
+recording on its own session included). The call's real result carries the step's mark
+and pairs to it wherever it lands: exactly one stored outcome per call. A started call
+that never gets a result reads that it may have run, and never runs again. A new message
+through the harness is refused while the approved call runs, and nothing of it is stored.
 
 Deterministic: every interleaving is forced by a hook inside the approved
 tool or around a store write, never by timing. Each wait has a generous
@@ -162,13 +158,12 @@ def in_thread(
 
 
 @pytest.mark.parametrize("where", ["another_worker", "inside_the_tool"])
-def test_pr2_a_new_message_while_the_approved_call_runs_never_waits_and_denies_nothing(
+def test_pr2_a_new_message_while_the_approved_call_runs_is_refused_and_stores_nothing(
     where: str,
 ) -> None:
     world = Hooked()
     approval = approved_and_parked(world)
-    # lock_wait 0: a new message that touched the session lock the resolver
-    # holds would be refused at once. It must never touch it.
+    # lock_wait 0: a new message inside the tool finds the session lock held at once.
     other: Recording = world
     if where == "another_worker":
         other = Recording()
@@ -178,43 +173,42 @@ def test_pr2_a_new_message_while_the_approved_call_runs_never_waits_and_denies_n
     attempt: dict[str, Any] = {}
 
     def during() -> None:
-        other.text("B answer.")
-        sender, found = in_thread(lambda: other.runtime.send(other.root(), "A new message."))
+        before = rows(other.root())
         if where == "another_worker":
+            sender, found = in_thread(lambda: other.runtime.send(other.root(), "A new message."))
             sender.start()
             sender.join(BOUND)
             attempt.update(found)
         else:
             try:
-                attempt["value"] = other.runtime.send(other.root(), "A new message.")
+                other.runtime.send(other.root(), "A new message.")
                 attempt["done"] = True
             except HarnessError as error:
                 attempt["error"] = error
-        attempt["request"] = other.requests[-1] if other.requests else None
+        attempt["stored"] = rows(other.root()) != before
 
     world.during = during
     world.text("A answer.")
     world.fresh().runtime.send(world.root(), "")
-    assert attempt.get("done"), attempt
-    assert "error" not in attempt, attempt.get("error")
+    assert world.ran_with == [("echo", {"n": 1})]
+    assert "done" not in attempt, attempt
+    assert isinstance(attempt["error"], HarnessError), attempt
+    assert attempt["error"].code == ("run_live" if where == "another_worker" else "session_locked")
+    assert attempt["stored"] is False
 
     stored = rows(world.fresh().root())
     # Exactly one outcome: the real result; no denial, no lock error.
-    assert world.ran_with == [("echo", {"n": 1})]
     assert outcomes(world.root(), 1) == ["echo:1"]
     assert superseded_approval_ids(stored) == set()
     assert approval_decisions(stored) == {approval: True}
+    assert "A new message." not in str(stored)
     assert "Could not acquire the lock" not in str(stored)
-    # B's turn, taken while the call ran, was shown it as in progress (it
-    # may have run), never as "not run".
-    replay = str(attempt["request"].messages)
-    assert "A new message." in replay
-    assert INTERRUPTED_RESULT in replay and SUPERSEDED_RESULT not in replay
     # The next provider request shows the real result, once.
     world.text("Again.")
     world.fresh().runtime.send(world.root(), "Next.")
     replay = str(world.requests[-1].messages)
     assert replay.count("echo:1") == 1 and INTERRUPTED_RESULT not in replay
+    assert world.ran_with == [("echo", {"n": 1})]
 
 
 # -- PR1: a host row while the approved call runs ---------------------------------
@@ -334,9 +328,9 @@ def test_a_result_landing_after_a_later_step_still_pairs_to_its_call() -> None:
     earlier = call_results(step_calls(readable[steps[0]]), owned_rows(readable, steps[0]))
     later = call_results(step_calls(readable[steps[1]]), owned_rows(readable, steps[1]))
     assert [entry["result"] for entry in earlier.values()] == ["echo:1"]
-    # The host's later call never ran and never took the result: the run's
-    # own answer, recorded outside the run that wrote it, replaced it.
-    assert [entry["result"] for entry in later.values()] == [SUPERSEDED_RESULT]
+    # The host's later call never ran and never took the result.
+    assert [entry["result"] for entry in later.values()] == []
+    assert world.ran_with == [("echo", {"n": 1})]
 
 
 def test_a_host_row_before_the_call_starts_still_supersedes_it() -> None:
@@ -358,7 +352,7 @@ def test_a_supersede_between_the_read_and_the_started_row_wins() -> None:
     is still open: a superseding row that landed after the resolver read the
     step but before the started row denies it, and the call never runs."""
     world = Hooked()
-    approval = approved_and_parked(world)
+    approved_and_parked(world)
     original = AgentRuntime._start_call
 
     def start_call(*args: Any, **kwargs: Any) -> Any:
@@ -372,7 +366,8 @@ def test_a_supersede_between_the_read_and_the_started_row_wins() -> None:
 
     assert world.ran_with == []
     assert outcomes(world.root(), 1) == [SUPERSEDED_RESULT]
-    assert superseded_approval_ids(rows(world.root())) == {approval}
+    # The resuming turn says so in its own row, which replaces no other step.
+    assert superseded_approval_ids(rows(world.root())) == set()
     assert not any(STARTED in row for row in rows(world.root()))
 
 
@@ -430,9 +425,9 @@ def test_a_started_call_that_never_got_a_result_reads_interrupted_and_never_runs
     stored = rows(world.fresh().root())
     assert [row for row in stored if STARTED in row]
     assert pending_approval_ids(stored) == []
-    with pytest.raises(HarnessError) as caught:
-        record_approval(world.fresh().root(), approval, True)
-    assert caught.value.code == "approval_not_pending"
+    # The same yes once more says nothing new, and is not stored.
+    record_approval(world.fresh().root(), approval, True)
+    assert rows(world.fresh().root()) == stored
     # Resumed, and then superseded: it never runs again and is never "not run".
     for prompt in ("", "", "Something else."):
         world.text("Done.")
@@ -449,7 +444,7 @@ def test_a_started_call_that_never_got_a_result_reads_interrupted_and_never_runs
 
 
 @pytest.mark.parametrize("how", ["record", "new_message"])
-def test_a_tool_recording_on_its_own_session_mid_run_succeeds_without_a_stall(how: str) -> None:
+def test_a_tool_may_record_on_its_own_session_mid_run_but_send_nothing(how: str) -> None:
     world = Hooked()
     world.config = {"lock_wait": 0}
     world.fresh()
@@ -471,7 +466,12 @@ def test_a_tool_recording_on_its_own_session_mid_run_succeeds_without_a_stall(ho
     world.text("Done.")
     world.fresh().runtime.send(world.root(), "")
 
-    assert attempt == {"done": True}
+    assert world.ran_with == [("echo", {"n": 1})]
+    if how == "record":
+        assert attempt == {"done": True}
+    else:
+        assert attempt["error"].code == "session_locked"
+        assert "Progress." not in str(rows(world.root()))
     stored = rows(world.fresh().root())
     assert outcomes(world.root(), 1) == ["echo:1"]
     # No lock error, and no internal key, ever reaches a stored row.
@@ -504,22 +504,20 @@ def _thread_writes(monkeypatch: pytest.MonkeyPatch) -> list[list[dict[str, Any]]
     return written
 
 
-def test_w2_no_write_leaves_a_replaced_step_answerable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every thread state a new message writes: none holds the replaced
-    denial while the approval still reads pending (the window a decision
-    was accepted in when the denial and the user row were two writes)."""
+def test_w2_no_write_leaves_a_closed_step_answerable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every thread state a new message writes: none holds the outcome of a call
+    nobody decided while its approval still reads pending."""
     world = Hooked()
     _, approvals = park(world, ("c1", "echo", {"n": 1}), ("c2", "echo", {"n": 2}))
     written = _thread_writes(monkeypatch)
     world.text("Done.")
     world.fresh().runtime.send(world.root(), "Something else.")
 
-    denied = [state for state in written if any(SUPERSEDED in row for row in state)]
-    assert denied, "the new message denied nothing"
-    for state in denied:
+    assert world.ran_with == []
+    closed = [state for state in written if "No approval response provided" in str(state)]
+    assert closed, "the new message closed nothing"
+    for state in closed:
         assert pending_approval_ids(state) == []
-        # The denial is never the last row: the user row is in the same write.
-        assert state[-1].get(SUPERSEDED) is None
     for approval in approvals:
         with pytest.raises(HarnessError) as caught:
             record_approval(world.fresh().root(), approval, True)
@@ -630,7 +628,11 @@ def test_a_forged_started_row_never_spares_a_call_its_denial() -> None:
     approval = approved_and_parked(world)
     forged = _forged_started(step_position(world), approval)
     world.root().thread().record([forged, dict(HOST_ROWS["user"])])
+    assert outcomes(world.root(), 1) == []
 
+    world.text("Done.")
+    world.fresh().runtime.send(world.root(), "")
+    assert world.ran_with == []
     assert outcomes(world.root(), 1) == [SUPERSEDED_RESULT]
     assert superseded_approval_ids(rows(world.root())) == {approval}
 
@@ -660,6 +662,9 @@ def test_a_forged_answers_step_mark_on_a_host_result_stays_in_its_segment() -> N
         ANSWERS_STEP: {"position": position},
     }
     world.root().thread().record([forged])
+    world.text("Done.")
+    world.fresh().runtime.send(world.root(), "")
+    assert world.ran_with == []
 
     readable = world.root().thread().rows()
     steps = [i for i, row in enumerate(readable) if step_calls(row)]

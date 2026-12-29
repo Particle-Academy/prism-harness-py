@@ -50,6 +50,7 @@ from prism_harness.resume_rows import (
     pending_approval_ids,
     placed_view,
     standing_decisions,
+    superseded_approval_ids,
 )
 from prism_harness.stores.file import FileSessionStore
 
@@ -454,17 +455,21 @@ def test_a_host_binding_is_recomputed() -> None:
 
 
 def test_the_harness_own_supersede_denial_is_honoured() -> None:
-    """The control for item 4: the denial row a host's superseding write
-    makes the harness write IS the harness's, so its mark is honoured."""
+    """The control for item 4: the row the harness writes for a step that a row of the
+    application replaced IS the harness's, so its mark is honoured."""
     world = Hooked()
     _, approvals = park(world, ("c1", "echo", {"n": 1}))
     world.root().thread().record([{"type": "user", "content": "a host row"}])
+    # An answer before the next turn is taken, and starts nothing.
+    record_approval(world.fresh().root(), approvals[0], True)
+    world.text("Done.")
+    world.fresh().runtime.send(world.root(), "")
+
+    assert world.ran_with == []
     stored = world.fresh().root().thread().rows()
-    with pytest.raises(HarnessError) as refused:
-        record_approval(world.fresh().root(), approvals[0], True)
-    assert refused.value.code == "approval_not_pending"
-    marked = [row for row in stored if SUPERSEDED in row]
+    marked = [row for row in stored if REPLACED_STEP in row]
     assert len(marked) == 1 and marked[0].get("harness") is True
+    assert superseded_approval_ids(stored) == set(approvals)
 
 
 # -- 6. a decision from inside a tool on its own session -------------------------
@@ -620,46 +625,40 @@ def test_a_4000_row_resume_reads_the_store_a_fixed_number_of_times() -> None:
 # -- 3. a nested park ------------------------------------------------------------
 
 
-def test_a_nested_park_stops_the_outer_run_before_another_model_step() -> None:
-    """T3b: while the approved call runs, the tool's own nested send parks a
-    NEW gated step on the same session. The outer run keeps its one outcome
-    and takes no further model step (``parked_elsewhere``), so it never
-    replaces the step its caller was just told is waiting, and no provider
-    request carries a tool call without a result."""
+def test_a_tools_own_message_is_refused_and_the_outer_run_goes_on() -> None:
+    """While the approved call runs, its tool sends a message on the same session: it is
+    refused and nothing of it is stored. The outer run keeps its one outcome and takes
+    its next model step."""
     world = Hooked()
     world.config = {"lock_wait": 0}
     world.fresh()
     approved_and_parked(world)
-    inner: dict[str, Any] = {}
+    refused: list[Any] = []
 
     def during() -> None:
-        say(world, ("c9", "echo", {"n": 9}))
-        world.queue.insert(0, world.queue.pop())  # the inner send's model step
-        parked = world.runtime.send(world.root(), "Inner.")
-        inner["parked"] = (parked.finish_reason, [p.id for p in parked.pending_approvals])
+        with pytest.raises(HarnessError) as error:
+            world.runtime.send(world.root(), "Inner.")
+        refused.append(error.value.code)
 
     world.during = during
     world.text("Done.")
     before = len(world.requests)
-    with pytest.raises(HarnessError) as stopped:
-        world.fresh().runtime.send(world.root(), "")
-    assert stopped.value.code == "run_not_permitted"
-    assert "parked_elsewhere" in str(stopped.value)
-    # One request: the inner send's own. The outer run asked nothing more.
+    response = world.fresh().runtime.send(world.root(), "")
+
+    assert world.ran_with == [("echo", {"n": 1})]
+    assert refused == ["session_locked"]
+    assert (response.text, response.pending_approvals) == ("Done.", [])
+    # One request: the outer run's own. The inner send asked nothing.
     assert len(world.requests) == before + 1
-    finish, [approval] = inner["parked"]
-    assert finish == "awaiting_approval"
     stored = world.fresh().root().thread().rows()
-    assert pending_approval_ids(stored) == [approval]
+    assert "Inner." not in str(stored)
+    assert pending_approval_ids(stored) == []
     assert outcomes(world.root(), 1) == ["echo:1"]
-    assert outcomes(world.root(), 9) == []
     for request in world.requests:
         assert every_call_answered(list(request.messages)) == []
-    # The inner step stays answerable and runs once when approved.
-    record_approval(world.fresh().root(), approval, True)
-    world.text("Done.")
+    world.text("Again.")
     world.fresh().runtime.send(world.root(), "")
-    assert world.ran_with == [("echo", {"n": 1}), ("echo", {"n": 9})]
+    assert world.ran_with == [("echo", {"n": 1})]
 
 
 # -- 10. the replay shows the decision that stood ---------------------------------

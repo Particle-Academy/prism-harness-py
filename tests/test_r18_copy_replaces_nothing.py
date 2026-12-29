@@ -105,7 +105,7 @@ def test_a_host_row_that_is_only_a_copy_replaces_nothing(shape: str, when: str) 
 
 
 def test_a_host_row_with_a_call_of_its_own_still_replaces_the_step() -> None:
-    session, _, counts, approval = _parked()
+    session, runtime, counts, approval = _parked()
     session.thread().record(
         [
             {
@@ -115,8 +115,10 @@ def test_a_host_row_with_a_call_of_its_own_still_replaces_the_step() -> None:
             }
         ]
     )
-    assert _denials(session) == [SUPERSEDED_RESULT]
+    assert _denials(session) == []
     assert approval not in pending_approval_ids(session.thread().rows())
+    runtime.send(session, "")
+    assert _denials(session) == [SUPERSEDED_RESULT]
     assert counts == {}
 
 

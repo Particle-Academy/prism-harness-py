@@ -35,7 +35,6 @@ from prism_harness import HarnessError, HarnessEvents, record_approval
 from prism_harness.events import ToolApprovalAsked
 from prism_harness.resume_rows import (
     INTERRUPTED_RESULT,
-    START_DENIED,
     STARTED,
     SUPERSEDED_RESULT,
     acted_at,
@@ -168,8 +167,9 @@ def test_every_sent_request_answers_every_call_in_its_own_run(gating: str, actio
             world.text("Done.")
             world.runtime.send(world.root(), "Go")
     except HarnessError as error:
-        # Only the nested park stops the outer run (parked_elsewhere).
-        assert action == "nested_park" and "parked_elsewhere" in str(error)
+        # Only the nested park of a call that needs nobody stops the outer run.
+        assert (action, gating) == ("nested_park", "ungated")
+        assert "parked_elsewhere" in str(error)
     world.text("Later answer.")
     world.fresh().runtime.send(world.root(), "Later.")
     assert world.requests
@@ -177,7 +177,13 @@ def test_every_sent_request_answers_every_call_in_its_own_run(gating: str, actio
         assert misplaced(list(request.messages)) == [], (number, request.messages)
     assert misplaced(placed_view(world.fresh().root().thread().rows())) == []
     ran = "echo" if gating == "approved" else "lookup"
-    assert outcomes(world.root(), 1) == [f"{ran}:1"]
+    [outcome] = outcomes(world.root(), 1)
+    if gating == "approved" and action.startswith("nested"):
+        # A message from inside an approved call is refused, and the tool raised that.
+        assert outcome.startswith("The tool failed: Could not acquire the session lock")
+    else:
+        assert outcome == f"{ran}:1"
+    assert [name for name, args in world.ran_with if args["n"] == 1] == [ran]
 
 
 # -- 2. one trust signal -----------------------------------------------------------
@@ -447,9 +453,12 @@ def test_an_ungated_call_replaced_before_it_started_never_runs(row: str) -> None
     assert set(reported) <= set(pending_approval_ids(rows))
     assert world.ran_with == []
     assert outcomes(world.root(), 5) == [SUPERSEDED_RESULT]
-    assert outcomes(world.root(), 1) == [SUPERSEDED_RESULT]
+    # The next turn stores the outcome of the call a person was asked about.
+    assert outcomes(world.root(), 1) == []
     world.text("Fine.")
     world.fresh().runtime.send(world.root(), "Next.")
+    assert world.ran_with == []
+    assert outcomes(world.root(), 1) == [SUPERSEDED_RESULT]
     for request in world.requests:
         assert misplaced(list(request.messages)) == []
 
@@ -484,11 +493,10 @@ def test_a_failed_ungated_started_write_leaves_one_honest_outcome(
     step's ungated call fails, so it never runs. It gets ONE outcome, never a
     result it did not produce, and every later provider request answers every
     call. When the run's own "not run" write succeeds, that is the outcome.
-    When it fails too (``and_the_answer``) and a resume answers the step, the
-    resume cannot tell a call that never started from one an older worker
-    ran without a started row, so it says "interrupted, it may have run"
-    (G-387 round 18, A21: the absence of a started row never proves "not
-    run"; fail-safe, never a false "not run")."""
+    When it fails too (``and_the_answer``), the
+    next turn cannot tell a call that never started from one an older worker
+    ran without a started row, so it says that it may have run: the absence of
+    a started row never proves "not run"."""
     world = Hooked()
     say(world, ("u1", "lookup", {"n": 5}), ("c1", "echo", {"n": 1}))
     _failing_started_write(monkeypatch, writes)
@@ -507,8 +515,8 @@ def test_a_failed_ungated_started_write_leaves_one_honest_outcome(
     assert ("lookup", {"n": 5}) not in world.ran_with
     [outcome] = outcomes(world.root(), 5)
     assert outcome != "lookup:5"
-    if then == "approve" and writes == 2:
-        assert outcome == INTERRUPTED_RESULT  # A21
+    if writes == 2:
+        assert outcome == INTERRUPTED_RESULT
     else:
         assert outcome != INTERRUPTED_RESULT
     world.text("Later.")
@@ -603,11 +611,10 @@ def test_the_readers_never_read_a_stale_index_after_an_in_place_edit() -> None:
     assert placed_view(rows) == placed_view(fresh)
 
 
-def test_a_call_whose_start_a_standing_denial_refused_says_it_was_denied() -> None:
+def test_a_call_whose_start_a_standing_denial_refused_says_what_the_person_said() -> None:
     """Item 5 (Py run21 I3): three approved calls; while c1 runs a host
-    stores a raw denial of c3. c3 never runs, and its one outcome says it was
-    denied before it started (the reference's text), not "not the one that
-    was approved"."""
+    stores a raw denial of c3. c3 never runs, and its one outcome is the
+    person's reason, not "not the one that was approved"."""
     world = Hooked()
     _, approvals = park(
         world, ("c1", "echo", {"n": 1}), ("c2", "echo", {"n": 2}), ("c3", "echo", {"n": 3})
@@ -632,7 +639,7 @@ def test_a_call_whose_start_a_standing_denial_refused_says_it_was_denied() -> No
     world.text("Done.")
     world.fresh().runtime.send(world.root(), "")
     assert world.ran_with == [("echo", {"n": 1}), ("echo", {"n": 2})]
-    assert outcomes(world.root(), 3) == [START_DENIED]
+    assert outcomes(world.root(), 3) == ["raw"]
 
 
 def test_a_host_steps_unanswered_ungated_call_is_answered_interrupted_by_the_resolution() -> None:
