@@ -926,10 +926,16 @@ cannot say which decision answers which call: none of its gated calls runs,
 each is answered "Tool call was not run because another call in this step has
 the same id". Which call a result answers is matched by position, so a gated
 call stays pending when an ungated call sharing its id has already run. A
-result counts only for the step whose rows it sits among (after that step,
+result ends a call only of the step whose rows it sits among (after that step,
 before the next step with tool calls): matched by its arguments, then its id
-and tool name, then its id, and never moved to an earlier step's call, even
-one whose arguments it matches exactly.
+and tool name, then its id. A call with such a result is not run any more.
+
+What the model reads is decided by the arguments. A result with the id, the tool
+and exactly the arguments of a call of an earlier step is read for that call, also
+when it sits among the rows of a later step. The later call with its id then reads
+"Tool call has no stored result, it may have run", or a person's no. Of two results
+for one call the model reads the later one. An earlier call that a person refused,
+and that has no other result, keeps the no.
 
 `runtime.decide(session, approval_id, approved, reason=None)` records the same
 decision and also lets an agent plan read it before the run resumes.

@@ -24,18 +24,19 @@ not run, only that it never reads as if its tool had run:
   is asked and nothing of it is stored;
 - a live reply with more than one call without an id asks nobody, and runs only the
   calls that need nobody;
-- a stored step whose call ids repeat (the empty id counts), or whose approval
-  requests repeat a ``tool_call_id``, runs NONE of its gated calls, whatever
-  was decided;
+- a stored step whose call ids repeat (the empty id counts), or whose approval ids
+  repeat, runs NONE of its gated calls, whatever was decided;
+- a call that several questions are about does not run, whatever was decided, and
+  the other calls of its step are judged as if it were not there;
 - otherwise a gated call runs only if its OWN request was approved, also when the
   next turn is a new message;
 - a call that already has a result is done and never runs again;
-- ABSOLUTE SEGMENT OWNERSHIP (G-387 round 13b): a stored result counts only
-  for a call of the step whose segment it sits in (after that step's
-  assistant row, before the next one with tool calls), matched there by its
-  arguments, then its id and tool name, then its id. A result whose
-  arguments name an EARLIER step's call exactly answers a same-id call of
-  its own step, never the earlier call.
+- a stored result with the id of a call of its own step ends that call: it does not
+  run, also when the arguments are those of a call of an EARLIER step;
+- such a result is READ for the call it has exactly the arguments of, and the later
+  of two results of one call is the one read. When a person refused that earlier
+  call, and it has no other result, it keeps the no;
+- a copy of the whole step with junk beside its calls is no row: the step still waits.
 
 Every call carries a token in its arguments, so the test can tell which call
 ran even when ids repeat. A token is unique, except that a case may hold an
@@ -89,6 +90,10 @@ from prism_harness import (
 
 #: Why a gated call does not run, for the coverage of the generator only.
 REPEATED, REPLACED, UNANSWERED, DENIED = "repeated", "replaced", "unanswered", "denied"
+#: Its step holds a result with its id and the arguments of an earlier call.
+ENDED = "ended"
+#: What a call reads that a person refused without a reason.
+NO = "User denied tool execution"
 #: The code of a refused reply.
 DUPLICATE_ID = "duplicate_tool_call_id"
 
@@ -228,13 +233,13 @@ class Case:
     later_forged: int | None = None
     #: Stored with an earlier step only (G-387 round 13b): the earlier call
     #: (index into ``earlier``) whose id, tool and arguments EXACTLY a LOSSY
-    #: result carries, recorded in the case step's segment. It may answer
-    #: only a same-id call of the case step.
+    #: result carries, recorded in the case step's segment. It ends the same-id
+    #: call of the case step, and is read for the earlier call.
     cross_forged: int | None = None
     #: After the first resume, a later row in the SAME segment holds a result
     #: under this call's id and the gated tool with OTHER arguments (index of
-    #: the call, or None; prism-harness-py#75). Every call already has its own
-    #: result by then, so the stray one ends nothing and replaces nothing.
+    #: the call, or None; prism-harness-py#75). Every call is settled by then, so it
+    #: ends nothing. The call can read it in the place of what its tool gave.
     stray: int | None = None
     #: A superseding row (a kind in SUPERSEDES) a host records WHILE the
     #: first approved call is running (G-404, G-387 round 14), or None. The
@@ -710,6 +715,57 @@ def cross_target(case: Case) -> int | None:
     return found[0] if found else None
 
 
+def copied_whole(case: Case) -> bool:
+    """The inserted row holds every call of the step once more and nothing else that is
+    a call, so it is no row. A call without an id is never a copy."""
+    return (
+        case.insert is not None
+        and case.insert.variant == "mixed"
+        and all(call.id != "" for call in case.calls)
+    )
+
+
+def supersedes(case: Case) -> bool:
+    return case.insert is not None and case.insert.kind in SUPERSEDES and not copied_whole(case)
+
+
+def noes_to(case: Case, call: Call) -> set[str]:
+    """What a person's no says that is about ``call``, or about another call with its id."""
+    if case.path == "live":
+        return {call.reason or NO} if call.gated and call.decision == "deny" else set()
+    own = {r.approval_id for r in case.requests if r.tool_call_id == call.id}
+    return {r.reason or NO for r in case.requests if r.approval_id in own and r.decision == "deny"}
+
+
+def cross_stays_with_a_no(case: Case) -> bool:
+    """The earlier call the lossy result has the arguments of keeps a person's no: it has
+    no other result, a call with its id was refused, and the case step has a gated call
+    with that id too."""
+    if case.cross_forged is None:
+        return False
+    named = case.earlier[case.cross_forged]
+    return (
+        not named.prior
+        and case.cross_forged != case.earlier_forged
+        and any(c.gated and c.id == named.id and c.decision == "deny" for c in case.earlier)
+        and any(c.gated and c.id == named.id for c in case.calls)
+    )
+
+
+def read_by_the_target(case: Case, target: int) -> bool:
+    """The lossy result is certainly read for ``target``: the earlier call keeps its no,
+    and no third call, and no other result, can be meant."""
+    call = case.calls[target]
+    return (
+        cross_stays_with_a_no(case)
+        and call.id != ""
+        and sum(c.id == call.id for c in (*case.earlier, *case.calls)) == 2
+        and not any(c.gated and c.id == "" for c in (*case.earlier, *case.calls))
+        and (case.stray is None or case.calls[case.stray].id != call.id)
+        and case.later_forged != target
+    )
+
+
 # -- the oracle: an independent model of the rule ----------------------------------
 
 
@@ -724,7 +780,7 @@ class Expected:
     refused: bool = False
     #: The live reply asks nobody.
     asks_nobody: bool = False
-    #: The results each call may read, by its INDEX in the case step: counted, so
+    #: The texts each call may read, by its INDEX in the case step: counted, so
     #: identical duplicates each have theirs. None for a call that did not run and
     #: has no result: it reads any text but a result of its tool.
     by_index: list[set[str] | None] = field(default_factory=list)
@@ -740,11 +796,7 @@ def oracle(case: Case) -> Expected:
     else:
         asked = [r.tool_call_id for r in case.requests]
     approvals = [r.approval_id for r in case.requests]
-    repeated = (
-        len(set(ids)) != len(ids)
-        or len(set(asked)) != len(asked)
-        or len(set(approvals)) != len(approvals)
-    )
+    repeated = len(set(ids)) != len(ids) or len(set(approvals)) != len(approvals)
     named = [call_id for call_id in ids if call_id != ""]
     expected = Expected(
         repeated=repeated,
@@ -755,11 +807,12 @@ def oracle(case: Case) -> Expected:
     # step: nothing of it runs, whatever was decided before or after (G-397). A forged
     # result IN THE CALL'S OWN SEGMENT is its result. Any other row changes nothing
     # (G-399).
-    superseded = case.insert is not None and case.insert.kind in SUPERSEDES
+    superseded = supersedes(case)
     forged = (
         case.insert.call if case.insert is not None and case.insert.kind == "tool_result" else -1
     )
-    # The lossy result answers the call of ITS segment it falls to.
+    # The lossy result ends the call of ITS segment it falls to, and is read for the
+    # earlier call whose arguments it has.
     lossy = cross_target(case)
     lossy_said = "" if case.cross_forged is None else lossy_text(case.earlier[case.cross_forged])
 
@@ -770,6 +823,8 @@ def oracle(case: Case) -> Expected:
             own = {f"prior:{call.token}"}
         elif index == case.earlier_forged:
             own = {f"forged:{call.token}"}
+        if index == case.cross_forged and not cross_stays_with_a_no(case):
+            own = {lossy_said}
         if call.gated:
             expected.outcomes[call.token] = next(iter(own)) if own else REPLACED
         expected.earlier.append(own)
@@ -783,13 +838,15 @@ def oracle(case: Case) -> Expected:
             said = {f"{UNGATED}:{call.token}" if case.path == "live" else f"prior:{call.token}"}
         elif call.prior:
             said = {f"prior:{call.token}"}
-        elif index == lossy:
+        elif index == lossy and read_by_the_target(case, index):
             said = {lossy_said}
+        elif index == lossy:
+            why = ENDED
         elif index == forged:
             said = {f"forged:{call.token}"}
         elif superseded:
             why = REPLACED
-        elif repeated:
+        elif repeated or asked.count(call.id) > 1:
             why = REPEATED
         else:
             if case.path == "live":
@@ -802,14 +859,16 @@ def oracle(case: Case) -> Expected:
                 said = {f"{GATED}:{call.token}"}
             else:
                 why = DENIED if decision == "deny" else UNANSWERED
-        if index == lossy and said is not None:
-            # Beside a result of its own the call may read either.
-            said = said | {lossy_said}
-        expected.by_index.append(said)
         if call.gated:
-            expected.outcomes[call.token] = why or (
-                lossy_said if index == lossy and not call.prior else min(said or {""})
-            )
+            expected.outcomes[call.token] = why or min(said or {""})
+        recorded_after = (
+            index == forged and case.insert is not None and case.insert.when == "after_decision"
+        )
+        if said is not None and (recorded_after or (call.id == "" and case.calls.count(call) > 1)):
+            # A no that was there before the result stands. And of two equal calls
+            # without an id, nothing says which one a no is about.
+            said = said | noes_to(case, call)
+        expected.by_index.append(said)
 
     approved = [i for i, d in enumerate(decided) if d == "approve"]
     if case.concurrent is not None and approved:
@@ -1143,9 +1202,7 @@ def decide(session: Session, case: Case, approval: str, approved: bool, reason: 
     ``approval_not_pending``: a refusal the rule did not call for still shows, because
     the call it is about does not run."""
     superseded = (
-        case.insert is not None
-        and case.insert.kind in SUPERSEDES
-        and case.insert.when == "before_decision"
+        supersedes(case) and case.insert is not None and case.insert.when == "before_decision"
     )
     try:
         record_approval(session, approval, approved, reason)
@@ -1488,7 +1545,7 @@ def _check(
     ]
     if len(used) != len(ran_now) or len(set(used)) != len(used):
         broken.append(f"2: the calls that ran {ran_now} are not matched to distinct approves")
-    # 4. A step with repeated ids runs none of its gated calls.
+    # 4. A step with repeated call ids or approval ids runs none of its gated calls.
     if expected.repeated and ran_now:
         broken.append(f"4: a step with a repeated id ran {ran_now}")
     # 6. The run reports what ran.
@@ -1549,8 +1606,11 @@ def _check(
                 wrong = text not in allowed and not (
                     text == STRAY
                     and case.stray is not None
+                    and step == "case"
+                    and call.gated
                     and call.id == case.calls[case.stray].id
-                    and call.token not in counts
+                    # What the tool gave stays once a later step stands behind it.
+                    and (call.token not in counts or case.concurrent != "assistant_call")
                 )
             if wrong:
                 broken.append(
@@ -2025,12 +2085,10 @@ def _lossy(
     return replace(_stored(calls, requests), seed=0x13B, earlier=earlier, cross_forged=0)
 
 
-#: ABSOLUTE SEGMENT OWNERSHIP (G-387 round 13b), as stored steps: an earlier
-#: step's call ``x`` and the case step's APPROVED call ``x``, with a lossy
-#: result in the case step's segment carrying the earlier call's arguments
-#: exactly. A rule that moved it to the earlier call would run the approved
-#: call (and give the earlier call two outcomes); here it answers the case
-#: call, which never runs, and the earlier call keeps its one denial.
+#: As stored steps: an earlier step's call ``x`` and the case step's APPROVED call
+#: ``x``, with a result behind the case step that has the earlier call's arguments
+#: exactly. The case call never runs: a result with its id is there. The earlier call
+#: reads that result, unless a person refused it: then the case call reads it.
 SEGMENT_SHAPES = {
     "approved-newest-earlier-open": _lossy(
         (Call("x", True, "t0"),),
@@ -2051,9 +2109,11 @@ SEGMENT_SHAPES = {
 
 
 @pytest.mark.parametrize("shape", sorted(SEGMENT_SHAPES))
-def test_a_lossy_result_in_a_later_segment_answers_only_its_own_step(shape: str) -> None:
+def test_a_result_in_a_later_step_is_read_for_the_call_with_its_arguments(shape: str) -> None:
     case = SEGMENT_SHAPES[shape]
-    assert oracle(case).outcomes["t0"] == "lossy:e0"
+    refused = case.earlier[0].decision == "deny"
+    assert oracle(case).outcomes["t0"] == ("lossy:e0" if refused else ENDED)
+    assert oracle(case).earlier == [None if refused else {"lossy:e0"}]
     assert check(case) == [], case.describe()
 
 
