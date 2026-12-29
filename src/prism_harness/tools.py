@@ -215,7 +215,7 @@ class ToolRegistry:
         return {
             name: entry.tool
             for name, entry in self.resolve_detailed(
-                names, session, strict=strict, absent=absent
+                names, session, **_only_where_they_say_something(strict, absent)
             ).items()
         }
 
@@ -234,12 +234,14 @@ class ToolRegistry:
         ``tool_not_available``.
 
         ``absent`` are names the session's mode has no subagent under, though another
-        mode has: a factory that cannot build one of these supplies nothing."""
+        mode has: a factory that cannot build one of these supplies nothing. It is
+        passed only where the names asked for hold such a one, so an override without
+        the keyword serves every other run, and refuses that one before any call."""
         if session is not None and session.agent != self._agent:
             if self._agent is not None:
                 raise ValueError("Harness registry/session agent mismatch.")
             return self.for_agent(session.agent).resolve_detailed(
-                names, session, strict=strict, absent=absent
+                names, session, **_only_where_they_say_something(strict, absent)
             )
         provided: dict[str, HarnessTool] = {}
         metadata = self._metadata.copy()
@@ -297,6 +299,13 @@ class ToolRegistry:
             resolved[name] = ResolvedTool(built, self._factory_owners[name], "factory")
 
         return resolved
+
+
+def _only_where_they_say_something(strict: bool, absent: Container[str]) -> dict[str, Any]:
+    """The keywords of ``resolve_detailed`` that are not at their default, so that an
+    application's override with fewer keywords is asked for no more than it can do."""
+    given: dict[str, Any] = {"strict": True} if strict else {}
+    return {**given, "absent": absent} if absent else given
 
 
 def subagent_of(tool: object) -> Subagent | None:

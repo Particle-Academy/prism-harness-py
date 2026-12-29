@@ -668,9 +668,16 @@ class AgentRuntime:
         )
         return self._offer(session, mode)[1]
 
-    def _subagents_elsewhere(self, session: Session, mode: AgentMode) -> set[str]:
-        """The subagents another mode of the session's agent declares, and ``mode`` not."""
-        return self._modes.for_agent(session.agent).subagent_names() - mode.subagents.keys()
+    def _subagents_elsewhere(
+        self, session: Session, mode: AgentMode, names: Sequence[str]
+    ) -> dict[str, Any]:
+        """As the keyword ``absent`` of the registry: the subagents among ``names`` that
+        another mode of the session's agent declares, and ``mode`` not. No keyword where
+        there is none."""
+        absent = self._modes.for_agent(session.agent).subagent_names() - mode.subagents.keys()
+        if "*" not in names:
+            absent &= set(names)
+        return {"absent": absent} if absent else {}
 
     def _offer(
         self, session: Session, mode: AgentMode, requested: Sequence[str] | None = None
@@ -681,8 +688,9 @@ class AgentRuntime:
                 if session.agent is not None or self._narrow_requested_tools
                 else (requested or mode.tools)
             )
-            absent = self._subagents_elsewhere(session, mode)
-            detailed = self._tools.resolve_detailed(names, view, absent=absent)
+            detailed = self._tools.resolve_detailed(
+                names, view, **self._subagents_elsewhere(session, mode, names)
+            )
             tools = {
                 name: entry.tool
                 for name, entry in detailed.items()
@@ -1005,10 +1013,9 @@ class AgentRuntime:
                 else "\n\n".join(part for part in (mode.system_prompt, plan_context) if part)
             )
             if session.agent is None and not self._narrow_requested_tools:
+                wanted = list(tool_names) if tool_names else mode.tools
                 resolved = self._tools.resolve(
-                    list(tool_names) if tool_names else mode.tools,
-                    session,
-                    absent=self._subagents_elsewhere(session, mode),
+                    wanted, session, **self._subagents_elsewhere(session, mode, wanted)
                 )
                 resolved = {
                     name: tool
