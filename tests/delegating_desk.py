@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Any
 
 import prism_harness as H
+from prism_harness.plans.service import Plans
 
 AGENT = "support"
 WORKER = {"mode": "worker", "description": "Looks something up."}
@@ -18,6 +19,8 @@ CHANGES: dict[str, dict[str, Any] | None] = {
     "other-description": {**WORKER, "description": "Buys something."},
     "not-declared": None,
 }
+_STEPS = [{"title": "Look", "instruction": "Look something up.", "owner": "agent"}]
+_ARGUMENTS: dict[str, dict[str, Any]] = {"plan_draft": {"goal": "Look", "steps": _STEPS}}
 NOT_OFFERED = "Tool call was not run because its tool is not offered"
 
 
@@ -48,10 +51,13 @@ class Desk:
         agent: str | None = None,
         asks: bool = True,
         calls: tuple[str, ...] = ("research",),
-        **modes: dict[str, Any],
+        in_first: dict[str, Any] | None = None,
+        in_second: dict[str, Any] | None = None,
     ) -> None:
         self.ran: list[str] = []
         self.requests: list[H.LlmRequest] = []
+        #: What happens while the model answers.
+        self.while_answering: Callable[[], object] = lambda: None
         self._agent, self._calls = agent, calls
         self.memory, durable = H.MemorySessionStore(), DurableMemory()
         self.harness = H.PrismHarness(
@@ -67,8 +73,8 @@ class Desk:
         configured: dict[str, Any] = {
             "default": "first",
             "modes": {
-                "first": mode(first, **modes.get("first", {})),
-                "second": mode(second, **modes.get("second", {})),
+                "first": mode(first, **(in_first or {})),
+                "second": mode(second, **(in_second or {})),
                 "worker": worker,
             },
         }
@@ -81,7 +87,12 @@ class Desk:
         registry = self.tools.for_agent(agent)
         for name in ("look", "turn"):
             registry.register(Counting(name, self), agent)
-        self.runtime = H.AgentRuntime(client=self._client, modes=self.modes, tools=self.tools)
+        self.runtime = H.AgentRuntime(
+            client=self._client,
+            modes=self.modes,
+            tools=self.tools,
+            plans=Plans({"enabled": True}, index_store=self.harness.durable_store()),
+        )
         if kind == "factory":
             registry.register_factory("research", self._built, agent)
         elif kind == "fixed":
@@ -110,7 +121,11 @@ class Desk:
             calls = self._calls
         if not calls:
             return H.LlmResponse(text="done", finish_reason="stop")
-        made = [H.LlmToolCall(f"call-{name}", name, {"task": "Look."}) for name in calls]
+        self.while_answering()
+        made = [
+            H.LlmToolCall(f"call-{name}", name, _ARGUMENTS.get(name, {"task": "Look."}))
+            for name in calls
+        ]
         return H.LlmResponse(text="", finish_reason="tool_calls", tool_calls=made)
 
     def switch(self) -> None:

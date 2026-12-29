@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 from prism_harness.address import validate_agent
 from prism_harness.errors import HarnessError
 from prism_harness.registration import RegistrationCollision, registration_owner
+from prism_harness.subagents import Subagent
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from prism_harness.session import Session
@@ -296,6 +297,17 @@ class ToolRegistry:
             resolved[name] = ResolvedTool(built, self._factory_owners[name], "factory")
 
         return resolved
+
+
+def subagent_of(tool: object) -> Subagent | None:
+    """The subagent a tool runs, through whatever this package wrapped it in, or None
+    for a tool that is none (or a tool class of the application, which does not say)."""
+    while tool is not None:
+        subagent = getattr(tool, "_subagent", None)
+        if isinstance(subagent, Subagent):
+            return subagent
+        tool = tool._tool if isinstance(tool, (AuthorizedTool, ScopedTool)) else None
+    return None
 
 
 class ScopedTool:

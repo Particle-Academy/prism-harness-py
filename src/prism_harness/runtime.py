@@ -172,7 +172,13 @@ from prism_harness.thread_rows import (
 )
 from prism_harness.tool_arguments import usable_arguments
 from prism_harness.tool_policy import ToolPolicy, args_digest, tool_declaration
-from prism_harness.tools import AuthorizedTool, HarnessTool, ToolAuthorizer, ToolRegistry
+from prism_harness.tools import (
+    AuthorizedTool,
+    HarnessTool,
+    ToolAuthorizer,
+    ToolRegistry,
+    subagent_of,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from prism_harness.plans.handle import PlanHandle
@@ -673,7 +679,11 @@ class AgentRuntime:
             )
             absent = self._subagents_elsewhere(session, mode)
             detailed = self._tools.resolve_detailed(names, view, absent=absent)
-            tools = {name: entry.tool for name, entry in detailed.items()}
+            tools = {
+                name: entry.tool
+                for name, entry in detailed.items()
+                if self._subagent_counts(mode, mode, entry.tool)
+            }
             if view.agent is not None and "complete_task" in tools:
                 authorizer = (
                     self._authorizer.for_agent(view.agent) if self._authorizer is not None else None
@@ -996,6 +1006,11 @@ class AgentRuntime:
                     session,
                     absent=self._subagents_elsewhere(session, mode),
                 )
+                resolved = {
+                    name: tool
+                    for name, tool in resolved.items()
+                    if self._subagent_counts(mode, mode, tool)
+                }
                 offered = (
                     self._authorizer.allowed(session, resolved)
                     if self._authorizer is not None
@@ -1895,6 +1910,10 @@ class AgentRuntime:
                     gated.append(call)
                     continue
                 gate = gates.get(call.name)
+                if gate is not None and not self._plans.enabled_for(session, asking.name):
+                    # Its mode has no plans now: the call is refused when its turn
+                    # comes, and nobody is asked.
+                    continue
                 if gate is not None:
                     # A plan tool decides for itself, with these arguments. The
                     # host's call policy first: a call it forbids records
@@ -2082,7 +2101,7 @@ class AgentRuntime:
                     available = self._allowed_now(
                         session,
                         now,
-                        self._in_mode(session, now, offered, tool_names, gates),
+                        self._in_mode(session, mode, now, offered, tool_names, gates),
                         call.name,
                     )
                     if not available and any(tool.name == call.name for tool in offered):
@@ -2345,30 +2364,47 @@ class AgentRuntime:
         """What the model reads when the mode of this moment does not let an
         offered tool run: it no longer has it, or it now asks a person."""
         now = self._mode_now(session, began)
-        held = self._in_mode(session, now, offered, requested, plan_tools)
+        held = self._in_mode(session, began, now, offered, requested, plan_tools)
         if not any(tool.name == name for tool in held):
             return _not_available(name)
         if approved or name in plan_tools or not now.needs_approval(name):
             return None
         return _needs_a_person(name)
 
+    @staticmethod
+    def _subagent_counts(began: AgentMode, mode: AgentMode, tool: HarnessTool) -> bool:
+        """Whether a tool of a run that began in ``began`` may stand for what ``mode``
+        has under its name. A subagent comes with the mode that declares it, whatever
+        else that mode lists: its tool counts only for the same whole declaration. One
+        that neither mode declares is a tool like any other."""
+        before, now = began.subagents.get(tool.name), mode.subagents.get(tool.name)
+        return (before is None and now is None) or (subagent_of(tool) or before) == now
+
     def _in_mode(
         self,
         session: Session,
+        began: AgentMode,
         mode: AgentMode,
         offered: Sequence[HarnessTool],
         requested: Sequence[str] | None,
         plan_tools: Container[str] = (),
     ) -> list[HarnessTool]:
-        """Of the tools this run offers, those the mode has. The plan tools are
-        beside the mode's list: each decides for itself."""
+        """Of the tools a run that began in ``began`` offers, those ``mode`` has. The
+        plan tools are beside the mode's list: each decides for itself, and they are
+        there while the mode has plans."""
+        plans = self._plans.enabled_for(session, mode.name)
+        held = [
+            tool
+            for tool in offered
+            if (plans if tool.name in plan_tools else self._subagent_counts(began, mode, tool))
+        ]
         narrows = session.agent is not None or self._narrow_requested_tools
         if requested and not narrows:
             # The host named the tools itself, whatever the mode has.
-            return list(offered)
+            return held
         return [
             tool
-            for tool in offered
+            for tool in held
             if "*" in mode.tools or tool.name in mode.tools or tool.name in plan_tools
         ]
 
@@ -2650,7 +2686,7 @@ class AgentRuntime:
                         available = self._allowed_now(
                             live,
                             now,
-                            self._in_mode(live, now, bounded, tool_names, plan_tools),
+                            self._in_mode(live, began, now, bounded, tool_names, plan_tools),
                             call.name,
                         )
                         refuses = partial(
