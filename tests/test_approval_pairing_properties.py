@@ -39,7 +39,17 @@ the code under test:
   call its questions name has a result, and nothing of it is stored, except when a
   question under another approval id asks about the same call: then it is refused or
   stored. Any other deny is stored;
-- a call that already has a result is done and never runs again.
+- a call that already has a result is done and never runs again;
+- a call of a stored step that an earlier step holds, with the same id that is not
+  empty, the same tool and the same arguments, is a copy and no call: the step is as if
+  it held neither the call nor its question. An answer to that question is refused and
+  stores nothing, and the earlier call keeps its own question and its one outcome.
+
+A copy is generated only where it is plain which question goes with it: it has no result
+of its own, no other call of the step has its id, one question names it, and the step
+holds another call. Elsewhere the earlier call gets other arguments, and is another call
+under the same id. A step of copies alone, a copy with a result and one among several
+calls under its id have tests of their own, written out.
 
 Beside it, ``texts_in_place`` knows nothing of the rule: it looks only at which
 text stands under which call of every request.
@@ -535,6 +545,57 @@ def a_decision(rng: random.Random) -> tuple[str, str | None]:
     return decision, reason
 
 
+def copied_call(case: Case) -> int | None:
+    """The first call of the case's step that an earlier step holds with the same id, tool
+    and arguments, or None. A call without an id is never one."""
+    earlier = {(c.id, c.gated, c.token) for c in case.earlier if c.id != ""}
+    return next((i for i, c in enumerate(case.calls) if (c.id, c.gated, c.token) in earlier), None)
+
+
+def is_plain_copy(case: Case, index: int) -> bool:
+    """Whether it is plain what goes with this copied call: see the head of this file."""
+    call = case.calls[index]
+    approvals = [r.approval_id for r in case.requests]
+    about = [r.approval_id for r in case.requests if r.tool_call_id == call.id]
+    return (
+        not call.prior
+        and len(case.calls) > 1
+        and [c.id for c in case.calls].count(call.id) == 1
+        and len(about) == 1
+        and approvals.count(about[0]) == 1
+        and case.copy is None
+    )
+
+
+def as_read(case: Case) -> Case:
+    """The case as every reader takes it: a copied call is no call of the step, and the
+    question about it is no question."""
+    index = copied_call(case)
+    if index is None:
+        return case
+    own = case.calls[index].id
+    about = [i for i, r in enumerate(case.requests) if r.tool_call_id == own]
+    left = without_call(case, index)
+    for at in reversed(about):
+        left = without_request(left, at)
+    return as_read(left)
+
+
+def with_plain_copies(case: Case) -> Case:
+    """The case where each earlier call that would make an unclear copy has other
+    arguments, so that it is another call under the same id."""
+    index = copied_call(case)
+    if index is None or is_plain_copy(case, index):
+        return case
+    call = case.calls[index]
+    same = (call.id, call.gated, call.token)
+    earlier = tuple(
+        replace(c, token=f"{c.token}-old") if (c.id, c.gated, c.token) == same else c
+        for c in case.earlier
+    )
+    return with_plain_copies(replace(case, earlier=earlier))
+
+
 def generate(seed: int) -> Case:
     rng = random.Random(seed)
     path = rng.choice(("live", "stored"))
@@ -653,7 +714,7 @@ def generate(seed: int) -> Case:
     )
     rng.shuffle(decidable)
     resumes = tuple(rng.choice(("text", "structured")) for _ in range(2))
-    return Case(
+    case = Case(
         seed=seed,
         path=path,
         calls=tuple(calls),
@@ -685,6 +746,7 @@ def generate(seed: int) -> Case:
         string_arguments=path == "stored" and rng.random() < 0.3,
         spent=path == "live" and rng.random() < 0.8,
     )
+    return with_plain_copies(case)
 
 
 # -- the oracle: an independent model of the rule ----------------------------------
@@ -803,6 +865,7 @@ def refused_because(case: Case, call: Call) -> str | None:
 
 
 def oracle(case: Case) -> Expected:
+    case = as_read(case)
     ids = [c.id for c in case.calls]
     if case.path == "live":
         # The harness issues one request per gated call, under the call's id.
@@ -1228,6 +1291,21 @@ def approve_refused(session: Session, approval: str) -> list[str]:
     return []
 
 
+def copy_not_pending(session: Session, request: Request) -> list[str]:
+    """An answer to the question about a copied call is refused and stores nothing."""
+    before = [entry.message for entry in session.thread().messages()]
+    code = None
+    try:
+        record_approval(session, request.approval_id, request.decision == "approve")
+    except HarnessError as error:
+        code = error.code
+    if code != "approval_not_pending":
+        return [f"8: a {request.decision} for the copied call's {request.approval_id} gave {code}"]
+    if [entry.message for entry in session.thread().messages()] != before:
+        return [f"8: the refused {request.decision} for {request.approval_id} stored a row"]
+    return []
+
+
 def every_call_has_a_result(case: Case, approval: str) -> bool:
     """Whether each call the questions under this approval id name has a result while the
     decisions are given, known from the case alone: a result stored with the step, or one
@@ -1293,7 +1371,9 @@ def deny(session: Session, case: Case, approval: str, reason: str | None) -> lis
 
 
 def check(case: Case) -> list[str]:
-    """Run one case and return every invariant it breaks."""
+    """Run one case and return every invariant it breaks. The step is stored with its
+    copied call, and judged as it is read, without it."""
+    as_stored, case = case, as_read(case)
     expected = oracle(case)
     ran: list[tuple[str, str]] = []
     gated_tool = TokenTool(GATED, ran)
@@ -1321,7 +1401,7 @@ def check(case: Case) -> list[str]:
         gated_tool.during = during
         ungated_tool.during = during
         broken = (
-            _check(case, session, runtime, ran, expected, requests)
+            _check(case, as_stored, session, runtime, ran, expected, requests)
             + later_call_read(case, session, runtime, ran, requests, expected)
             + replayed_twice(requests)
             + answered_right_after(requests)
@@ -1430,8 +1510,10 @@ Held = tuple[str, str, str]
 
 
 def held_steps(session: Session) -> list[list[Held]]:
-    """The calls of each stored step, in order."""
+    """The calls of each stored step, in order, without the copied ones: a call of a row
+    the application stored that an earlier step holds, unless it has no id."""
     steps: list[list[Held]] = []
+    seen: set[Held] = set()
     for entry in session.thread().messages():
         if entry.message.get("type") != "assistant":
             continue
@@ -1442,7 +1524,10 @@ def held_steps(session: Session) -> list[list[Held]]:
                 if isinstance(arguments, str):
                     arguments = json.loads(arguments)
                 token = str((arguments or {}).get("token", ""))
-                calls.append((str(call.get("id")), str(call.get("name")), token))
+                held = (str(call.get("id")), str(call.get("name")), token)
+                if entry.harness or held[0] == "" or held not in seen:
+                    calls.append(held)
+        seen.update(calls)
         if calls:
             steps.append(calls)
     return steps
@@ -2367,6 +2452,7 @@ def left_open_by_the_stray(
 
 def _check(
     case: Case,
+    as_stored: Case,
     session: Session,
     runtime: AgentRuntime,
     ran: list[tuple[str, str]],
@@ -2427,7 +2513,7 @@ def _check(
                 broken += deny(session, case, approval, call.reason)
             decided.setdefault(approval, (call.decision, call.reason))
     else:
-        store_step(session, case)
+        store_step(session, as_stored)
         for old in case.earlier:
             if old.gated and old.decision != "none":
                 if old.decision == "approve":
@@ -2435,6 +2521,10 @@ def _check(
                 else:
                     broken += deny(session, case, f"old_{old.token}", old.reason)
         insert_between(session, case, "before_decision")
+        about_copies = [r for r in as_stored.requests if r not in case.requests]
+        for request in about_copies:
+            if request.decision != "none":
+                broken += copy_not_pending(session, request)
         refused: set[str] = set()
         for index in case.decision_order:
             request = case.requests[index]
@@ -2534,7 +2624,7 @@ def _check(
     a_send(runtime, session, case.resumes[1], "")
     for approval in (
         [a for a in approval_of.values() if a is not None]
-        + [r.approval_id for r in case.requests]
+        + [r.approval_id for r in as_stored.requests]
         + [f"old_{c.token}" for c in case.earlier if c.gated]
     ):
         late(session, approval)
@@ -2726,7 +2816,9 @@ def shrink(case: Case) -> tuple[Case, list[str]]:
             + [without_earlier(case, i) for i in range(len(case.earlier))]
         )
         for candidate in candidates:
-            if not candidate.calls or names_no_call(candidate):
+            copied_at = copied_call(candidate)
+            unclear = copied_at is not None and not is_plain_copy(candidate, copied_at)
+            if not candidate.calls or names_no_call(candidate) or unclear:
                 continue
             found = safe_check(candidate)
             if found:
@@ -3105,7 +3197,7 @@ KNOWN_CASES: dict[str, tuple[str, Case]] = {
             later=Later("after_decision", "before_insert", True, 5),
             earlier=(
                 Call("", True, "t1-lossy", decision="approve"),
-                Call("a", True, "t0", decision="deny"),
+                Call("a", True, "t0-old", decision="deny"),
             ),
             second=True,
             second_after_failure=True,
@@ -3241,7 +3333,7 @@ KNOWN_CASES: dict[str, tuple[str, Case]] = {
                 Call("b", True, "e0", decision="approve"),
                 Call("c", True, "e1", prior=True, decision="approve"),
                 Call("a", True, "e2", decision="deny"),
-                Call("b", True, "t1", prior=True, decision="approve"),
+                Call("b", True, "t1-old", prior=True, decision="approve"),
             ),
             string_arguments=True,
             stray=1,
