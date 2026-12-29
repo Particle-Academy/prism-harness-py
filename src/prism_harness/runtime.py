@@ -2768,6 +2768,8 @@ class AgentRuntime:
                 # step, or a person decided one nobody had: what was made here for
                 # such a call is not its outcome.
                 nonlocal left_out, settled_here
+                if all(entry.position != step for entry in entries):
+                    return []  # The conversation was cleared while a call ran.
                 decided = decided_since(entries, step)
                 still = [
                     call
