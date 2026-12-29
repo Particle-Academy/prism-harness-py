@@ -910,8 +910,8 @@ class AgentRuntime:
             )
         provider, model = self._binding(session, mode, run)
         thread = session.thread()
-        # The run a step of an earlier version may have asked in, before this one
-        # takes its place.
+        # The run a step stored without the declaration may have asked in, before this
+        # one takes its place.
         asked_in = session.run()
 
         if kind != "runner" and run.too_deep():

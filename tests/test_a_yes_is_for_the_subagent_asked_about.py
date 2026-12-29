@@ -123,7 +123,7 @@ def test_what_was_asked_about_is_compared_as_data_and_must_be_readable(stored: s
 @pytest.mark.parametrize(
     ("then", "runs"), [("same-mode", 1), ("switched", 0), ("run-forgotten", 0)]
 )
-def test_a_step_of_an_earlier_version_counts_only_in_the_mode_its_run_is_stored_with(
+def test_a_step_stored_without_the_declaration_counts_only_in_the_mode_of_its_run(
     then: str, runs: int
 ) -> None:
     desk = Desk()

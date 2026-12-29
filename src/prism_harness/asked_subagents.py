@@ -119,8 +119,8 @@ def was_asked_about(
     run ``run_id``, was about what ``mode`` has under that name.
 
     ``subagents`` are the names any mode of the session's agent declares, and
-    ``asked_in`` is the run the session had before this one. Both are for a row an
-    earlier version wrote, which does not say what it asked about.
+    ``asked_in`` is the run the session had before this one. Both are for a
+    step stored without the declaration.
     """
     now = declared(mode, tool)
     if ASKED_SUBAGENTS not in row:
