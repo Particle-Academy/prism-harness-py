@@ -139,6 +139,29 @@ def test_a_step_of_an_earlier_version_counts_only_in_the_mode_its_run_is_stored_
     assert (desk.results()["research"] == NOT_OFFERED) is (runs == 0)
 
 
+@pytest.mark.parametrize("claimed", [False, True], ids=["plain", "with-a-claim"])
+@pytest.mark.parametrize(("then", "runs"), [("same-mode", 1), ("switched", 0)])
+def test_a_step_without_a_mark_counts_as_stored_without_the_declaration(
+    then: str, runs: int, claimed: bool
+) -> None:
+    desk = Desk()
+    desk.ask_and_approve()
+    thread = desk.session().thread()
+    stored = thread._store.get(thread.key)
+    assert stored is not None
+    for entry in stored["messages"]:
+        if entry["message"].get("tool_approval_requests"):
+            del entry["harness"]
+            if not claimed:
+                del entry["message"][_KEY]
+    thread._store.put(thread.key, stored)
+    if then == "switched":
+        desk.switch()
+    desk.send("")
+
+    assert len(desk.ran) == runs
+
+
 def test_a_tool_no_mode_has_a_subagent_for_runs_from_such_a_step_in_every_mode() -> None:
     desk = Desk(None, None, kind="tool")
     desk.ask_and_approve()

@@ -2580,9 +2580,14 @@ class AgentRuntime:
 
             def asked_about(tool: str, now: AgentMode) -> bool:
                 """Whether the step asked about what ``now`` has under this name. Of a
-                step the application recorded that is not known."""
-                return not asking_row.harness or was_asked_about(
-                    asking,
+                step the application recorded that is not known. A step without a
+                mark counts as stored without the declaration, whatever it says."""
+                if asking_row.recorded_as == "application":
+                    return True
+                return was_asked_about(
+                    asking
+                    if asking_row.harness
+                    else {key: asking[key] for key in asking if key != ASKED_SUBAGENTS},
                     asking_row.run_id,
                     tool,
                     now,
