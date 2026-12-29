@@ -1315,7 +1315,8 @@ def used(call_id: str, value: str) -> dict[str, Any]:
 
 
 def called(call_id: str, value: str) -> dict[str, Any]:
-    arguments = json.dumps({"value": value})
+    # Written as the harness stores the text of a call's arguments.
+    arguments = json.dumps({"value": value}, separators=(",", ":"))
     return {
         "type": "function_call",
         "id": f"fc_{value}",
