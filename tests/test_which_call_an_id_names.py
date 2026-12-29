@@ -302,6 +302,30 @@ def test_in_a_step_of_the_application_the_call_then_may_have_run() -> None:
     chat.goes_on([], [NO_RESULT])
 
 
+@pytest.mark.parametrize("stored", [False, True], ids=["a-person", "the-application"])
+def test_a_yes_to_a_question_asked_first_after_a_text_reply_starts_no_later_call(
+    stored: bool,
+) -> None:
+    # The question is about no call of the reply it stands behind. Asked again behind a step
+    # with a call under its id, it is still that first question.
+    chat = _Chat()
+    reply = {"type": "assistant", "content": "Shall I?"}
+    chat.record(USER, reply, _asks("c1"), _step(("c1", None, 1)), _asks("c1"))
+    assert chat.decide("c1", True) == REFUSED
+    if stored:
+        chat.record(_answer("c1", True))
+    chat.goes_on([], [NO_RESULT])
+    outcomes = [
+        entry["result"]
+        for row in chat.session.thread().rows()
+        for entry in row.get("tool_results") or []
+    ]
+    assert outcomes == [NO_RESULT]
+
+    chat.approved(("c9", None, 9))
+    chat.goes_on([9], [NO_RESULT, "ran 9"])
+
+
 def test_a_question_under_an_approval_id_of_an_earlier_step_stops_nothing() -> None:
     chat = _Chat()
     chat.record(USER, _step(("c0", None, 5), asks=(("q0", "c0"),)), _result("c0", value=5))
