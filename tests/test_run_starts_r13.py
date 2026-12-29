@@ -30,6 +30,7 @@ import pytest
 from test_repeated_call_ids_in_a_step import (
     REPEATED,
     Recording,
+    again,
     child_parked_on,
     rows,
     say,
@@ -89,45 +90,32 @@ UNGATED_FIRST = "ungated-first"
 
 
 def mixed(call_id: str, order: str) -> tuple[tuple[str, str, dict[str, Any]], ...]:
-    """A step whose gated ``echo`` shares its id with the ungated ``lookup``."""
+    """A step whose gated ``echo`` has the id of the ungated ``lookup``."""
     gated = (call_id, "echo", {"n": 1})
     ungated = (call_id, "lookup", {"n": 9})
     return (gated, ungated) if order == GATED_FIRST else (ungated, gated)
 
 
-def park_mixed(world: Recording, call_id: str, order: str) -> str:
-    """The worker child, started by the runner, parks on the mixed step: the
-    ungated call runs at once (its result row carries the shared id) and the
-    gated one asks for one approval."""
-    parent = world.root()
-    subagent = world.runtime.mode_for(parent).subagents["worker"]
-    say(world, *mixed(call_id, order))
-    SubagentRunner(world.harness, world.runtime).run(
-        subagent, parent, RunContext.root("root", RunBudget(8)), "root", "go"
-    )
-    approvals = pending_approval_ids(rows(world.child("worker")))
-    assert len(approvals) == 1
-    assert world.ran_with == [("lookup", {"n": 9})]
-    return approvals[0]
+def park_mixed(world: Recording, order: str) -> str:
+    """The worker child waits at the mixed step, as version 0.5.5 stored it: the
+    ungated call has its result (under the shared id) and a person was asked
+    about the gated one."""
+    [approval] = child_parked_on(world, *mixed("dup", order))
+    assert pending_approval_ids(rows(world.child("worker"))) == [approval]
+    assert world.ran_with == []
+    return approval
 
 
-VARIANTS = [
-    pytest.param("dup", GATED_FIRST, id="dup-gated-first"),
-    pytest.param("dup", UNGATED_FIRST, id="dup-ungated-first"),
-    pytest.param("", GATED_FIRST, id="empty-gated-first"),
-    pytest.param("", UNGATED_FIRST, id="empty-ungated-first"),
-]
+ORDERS = [GATED_FIRST, UNGATED_FIRST]
 
 
 # -- 1 and 3. a start ends the gated call whatever shares its id (P1, P3) --------
 
 
-@pytest.mark.parametrize(("call_id", "order"), VARIANTS)
-def test_a_start_ends_a_gated_call_that_shares_its_id_with_an_ungated_one(
-    call_id: str, order: str
-) -> None:
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_start_ends_a_gated_call_that_shares_its_id_with_an_ungated_one(order: str) -> None:
     world = Recording()
-    approval = park_mixed(world, call_id, order)
+    approval = park_mixed(world, order)
     # A person approves while the approval is answerable.
     record_approval(world.fresh().child("worker"), approval, True)
 
@@ -143,23 +131,21 @@ def test_a_start_ends_a_gated_call_that_shares_its_id_with_an_ungated_one(
     assert caught.value.code == "approval_not_pending"
 
 
-@pytest.mark.parametrize(("call_id", "order"), VARIANTS)
-def test_the_pending_approval_names_the_gated_call_not_its_ungated_twin(
-    call_id: str, order: str
-) -> None:
+@pytest.mark.parametrize("order", ORDERS)
+def test_the_pending_approval_names_the_gated_call_not_its_ungated_twin(order: str) -> None:
     """The plan's view of what a person is asked about (TS I-5)."""
     world = Recording()
-    approval = park_mixed(world, call_id, order)
+    approval = park_mixed(world, order)
 
     (pending,) = pending_approval_calls(child_rows(world))
     assert pending["id"] == approval
     assert pending["name"] == "echo"
 
 
-@pytest.mark.parametrize(("call_id", "order"), VARIANTS)
-def test_a_resume_denies_the_gated_call_with_the_repeated_id_text(call_id: str, order: str) -> None:
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_resume_denies_the_gated_call_with_the_repeated_id_text(order: str) -> None:
     world = Recording()
-    approval = park_mixed(world, call_id, order)
+    approval = park_mixed(world, order)
     record_approval(world.fresh().child("worker"), approval, True)
     world.text("Done.")
 
@@ -178,12 +164,10 @@ def test_a_resume_denies_the_gated_call_with_the_repeated_id_text(call_id: str, 
     assert approval_decisions(stored).get(approval) is False
 
 
-@pytest.mark.parametrize(("call_id", "order"), VARIANTS)
-def test_a_decision_on_a_mixed_repeated_step_is_recorded_as_a_denial(
-    call_id: str, order: str
-) -> None:
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_decision_on_a_mixed_repeated_step_is_recorded_as_a_denial(order: str) -> None:
     world = Recording()
-    approval = park_mixed(world, call_id, order)
+    approval = park_mixed(world, order)
     record_approval(world.fresh().child("worker"), approval, True)
 
     assert stored_decisions(world) == [
@@ -191,13 +175,39 @@ def test_a_decision_on_a_mixed_repeated_step_is_recorded_as_a_denial(
     ]
 
 
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_gated_call_without_an_id_beside_an_ungated_one_asks_nobody(order: str) -> None:
+    world = Recording()
+    parent = world.root()
+    subagent = world.runtime.mode_for(parent).subagents["worker"]
+    say(world, *mixed("", order))
+    world.text("Child answer.")
+    SubagentRunner(world.harness, world.runtime).run(
+        subagent, parent, RunContext.root("root", RunBudget(8)), "root", "go"
+    )
+
+    assert world.ran_with == [("lookup", {"n": 9})]
+    stored = child_rows(world)
+    assert not any(row.get("tool_approval_requests") for row in stored)
+    assert {
+        entry["tool_name"]: entry["result"]
+        for row in stored
+        if row.get("type") == "tool_result"
+        for entry in row["tool_results"]
+    } == {"echo": again("echo"), "lookup": "lookup:9"}
+
+    start_again(world)
+
+    assert world.ran_with == [("lookup", {"n": 9})]
+    assert marks(world) == []
+
+
 # -- 3 (P4 / I1). every decision on a repeated-id step is a denial ---------------
 
 
-@pytest.mark.parametrize("call_id", ["dup", ""], ids=["same-id", "empty-id"])
-def test_every_decision_on_a_repeated_id_step_is_recorded_as_a_denial(call_id: str) -> None:
+def test_every_decision_on_a_repeated_id_step_is_recorded_as_a_denial() -> None:
     world = Recording()
-    approvals = child_parked_on(world, (call_id, "echo", {"n": 1}), (call_id, "echo", {"n": 2}))
+    approvals = child_parked_on(world, ("dup", "echo", {"n": 1}), ("dup", "echo", {"n": 2}))
     record_approval(world.fresh().child("worker"), approvals[0], True)
     record_approval(world.fresh().child("worker"), approvals[1], False, "no")
 

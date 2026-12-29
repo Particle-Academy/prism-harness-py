@@ -1,8 +1,8 @@
-"""Two identical gated calls in one step each end with exactly one outcome.
+"""Two identical gated calls in one stored step each end with exactly one outcome.
 
 Identical means the same call id, tool and arguments: a provider that gives
 every call to one function the same id, asked for one tool twice with the same
-arguments. The step repeats an id, so neither runs; each gets its own denial,
+arguments. Version 0.5.5 stored such a step. It repeats an id, so neither runs; each gets its own denial,
 once, and later resumes write nothing more. Entered at the public seam; the
 model is scripted.
 """
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 from test_runtime import CountingTool, a_session, once
+from written_by_0_5_5 import a_step
 
 from prism_harness import (
     AgentRuntime,
@@ -39,7 +40,7 @@ def a_runtime(counts: dict[str, int], max_steps: int) -> AgentRuntime:
         }
     )
     return AgentRuntime(
-        client=once([LlmToolCall("dup", "echo", {"value": "a"})] * 2),
+        client=once([]),
         modes=modes,
         tools=ToolRegistry().register(CountingTool("echo", counts)),
     )
@@ -60,9 +61,8 @@ def test_two_identical_gated_calls_each_get_one_denial_once(max_steps: int) -> N
     counts: dict[str, int] = {}
     runtime = a_runtime(counts, max_steps)
 
-    first = runtime.send(session, "go")
-    for pending in first.pending_approvals:
-        record_approval(session, pending.id, True)
+    for approval in a_step(session, [LlmToolCall("dup", "echo", {"value": "a"})] * 2):
+        record_approval(session, approval, True)
     for _ in range(4):
         runtime.send(session, "")
 

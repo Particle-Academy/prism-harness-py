@@ -10,7 +10,8 @@ reads that it can call each again. A step whose ids are all unique is decided
 call by call.
 
 Some providers reuse an id within one response, so two calls can arrive under
-one id. Every test enters at the public seam (``send``, ``record_approval``);
+one id. This version refuses such a reply, so a step like that is one that version
+0.5.5 stored. Every test enters at the public seam (``send``, ``record_approval``);
 the model is scripted and the network is refused.
 """
 
@@ -22,6 +23,7 @@ from typing import Any
 
 import pytest
 from test_runtime import a_session, guarded_runtime, once, refuses_approval
+from written_by_0_5_5 import a_step
 
 from prism_harness import LlmRequest, LlmToolCall, Session, record_approval
 
@@ -77,10 +79,9 @@ EMPTY_ID = (("", "echo", "a"), ("", "echo", "b"))
 def test_two_gated_calls_under_one_id_never_run(decisions: tuple[bool, bool]) -> None:
     session = a_session("guarded")
     counts: dict[str, int] = {}
-    runtime = guarded_runtime(once(calls_of(*SAME_ID)), counts)
+    runtime = guarded_runtime(once([]), counts)
 
-    first = runtime.send(session, "go")
-    approvals = [pending.id for pending in first.pending_approvals]
+    approvals = a_step(session, calls_of(*SAME_ID))
     assert len(set(approvals)) == 2
     for approval, approved in zip(approvals, decisions, strict=True):
         record_approval(session, approval, approved, None if approved else "no")
@@ -115,29 +116,27 @@ def test_two_gated_calls_without_an_id_ask_nobody_and_never_run() -> None:
 def test_an_undecided_ambiguous_step_is_denied_with_the_same_reason() -> None:
     session = a_session("guarded")
     counts: dict[str, int] = {}
-    runtime = guarded_runtime(once(calls_of(*SAME_ID)), counts)
+    runtime = guarded_runtime(once([]), counts)
 
-    runtime.send(session, "go")
+    a_step(session, calls_of(*SAME_ID))
     runtime.send(session, "")
 
     assert counts == {}
     assert [result for _, result, _ in results_after_park(session)] == [REPEATED, REPEATED]
 
 
-def test_an_ungated_call_in_an_ambiguous_step_keeps_running() -> None:
+def test_an_ungated_call_in_an_ambiguous_step_keeps_its_result() -> None:
     session = a_session("guarded")
     counts: dict[str, int] = {}
-    runtime = guarded_runtime(
-        once(calls_of(("dup", "echo", "a"), ("dup", "echo", "b"), ("solo", "shout", "c"))), counts
-    )
+    runtime = guarded_runtime(once([]), counts)
+    calls = calls_of(("dup", "echo", "a"), ("dup", "echo", "b"), ("solo", "shout", "c"))
 
-    first = runtime.send(session, "go")
-    assert counts == {"shout": 1}
-    for pending in first.pending_approvals:
-        record_approval(session, pending.id, True)
+    for approval in a_step(session, calls):
+        record_approval(session, approval, True)
     runtime.send(session, "")
 
-    assert counts == {"shout": 1}
+    assert counts == {}
+    assert set(outcomes_by_value(session)["c"]) == {"shout:c"}
     assert [r for r in results_after_park(session) if r[1] == REPEATED] == [
         ("dup", REPEATED, "a"),
         ("dup", REPEATED, "b"),

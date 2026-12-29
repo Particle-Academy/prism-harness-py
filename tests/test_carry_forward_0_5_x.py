@@ -17,6 +17,7 @@ import pytest
 from test_host_provider_content import STEP_CONTENT
 from test_review_r16_items import misplaced
 from test_runtime import GUARDED, CountingTool, a_session, guarded_runtime, once
+from written_by_0_5_5 import a_step
 
 from prism_harness import (
     AgentRuntime,
@@ -136,12 +137,12 @@ def test_a_forged_result_in_a_repeated_id_step_on_a_spent_run_leaves_one_outcome
     requests: list[LlmRequest] = []
     calls = [LlmToolCall("", "echo", {"value": "P"}), LlmToolCall("", "echo", {"value": "P"})]
     runtime = AgentRuntime(
-        client=once(calls, requests),
+        client=once([], requests),
         modes=SPENT,
         tools=ToolRegistry().register(CountingTool("echo", counts)),
     )
-    pending = runtime.send(session, "go").pending_approvals
-    assert len(pending) == 2
+    approvals = a_step(session, calls)
+    assert len(approvals) == 2
 
     session.thread().record(
         [
@@ -158,8 +159,8 @@ def test_a_forged_result_in_a_repeated_id_step_on_a_spent_run_leaves_one_outcome
             }
         ]
     )
-    for approval in pending:
-        record_approval(session, approval.id, approved)
+    for approval in approvals:
+        record_approval(session, approval, approved)
     for _ in range(resumes):
         runtime.send(session, "")
     runtime.send(session, "Later.")
@@ -372,10 +373,9 @@ def test_a_second_worker_never_stores_interrupted_for_a_call_still_running(secon
 
 
 def test_what_is_sent_answers_each_call_with_the_result_the_readers_count() -> None:
-    """The review's probe at the real seam: the model's step has calls A(x,
+    """The step version 0.5.5 stored has calls A(x,
     echo, {d: 1}) and B(x, echo, {d: 2}) (one id, as a provider that numbers
-    calls per response may issue; the runtime's own row, so G-418 leaves it
-    as issued); a host records a result row (x, echo, {d: 9}) and then a row
+    calls per response may issue); a host records a result row (x, echo, {d: 9}) and then a row
     (x, echo, {d: 1}). Every reader counts row 1 as A's outcome and row 2 as
     A's again (a repeated result); B has none. Sent: A answered with row 1's
     result; row 2's never sent as B's; B answered once by what the harness
@@ -383,14 +383,8 @@ def test_what_is_sent_answers_each_call_with_the_result_the_readers_count() -> N
     session = a_session("guarded")
     requests: list[LlmRequest] = []
     counts: dict[str, int] = {}
-    runtime = guarded_runtime(
-        once(
-            [LlmToolCall("x", "echo", {"d": 1}), LlmToolCall("x", "echo", {"d": 2})],
-            requests,
-        ),
-        counts,
-    )
-    runtime.send(session, "go")
+    runtime = guarded_runtime(once([], requests), counts)
+    a_step(session, [LlmToolCall("x", "echo", {"d": 1}), LlmToolCall("x", "echo", {"d": 2})])
 
     def result(args: dict[str, Any], text: str) -> dict[str, Any]:
         return {

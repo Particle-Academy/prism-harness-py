@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 from test_runtime import CountingTool, a_session, once, refuses_approval
+from written_by_0_5_5 import a_step
 
 from prism_harness import (
     AgentRuntime,
@@ -155,15 +156,12 @@ def test_a_parked_call_gets_one_outcome_and_runs_at_most_once_whatever_sits_betw
 def test_a_repeated_id_step_runs_none_of_its_gated_calls_whatever_sits_between(kind: str) -> None:
     session = a_session("guarded")
     counts: dict[str, int] = {}
-    runtime = a_runtime(
-        once([LlmToolCall("w", "echo", {"value": "P"}), LlmToolCall("w", "echo", {"value": "R"})]),
-        counts,
-        4,
-    )
+    runtime = a_runtime(once([]), counts, 4)
+    calls = [LlmToolCall("w", "echo", {"value": "P"}), LlmToolCall("w", "echo", {"value": "R"})]
 
-    first = runtime.send(session, "go")
+    approvals = a_step(session, calls)
     session.thread().record([INSERTED[kind]])
-    record_approval(session, first.pending_approvals[-1].id, True)
+    record_approval(session, approvals[-1], True)
     for _ in range(3):
         runtime.send(session, "")
 

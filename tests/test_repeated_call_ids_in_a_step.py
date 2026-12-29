@@ -1,14 +1,15 @@
 """Each tool call is decided by its own approval (G-392).
 
 A step is one assistant message with tool calls and the approval requests
-issued for it. When a tool call id repeats among the step's calls (an empty id
-counts), or a ``tool_call_id`` repeats among its approval requests, the step is
+issued for it. When a tool call id repeats among the step's calls, or a ``tool_call_id`` repeats among its approval requests, the step is
 ambiguous: every gated call in it that has no result yet is denied and never
 runs, whatever was decided, each with its own result. A step whose ids are all
 unique is decided call by call, as before.
 
 Some providers reuse an id within one response (one uses the function name),
-so two calls can arrive under one id. Every test enters at the public seam
+so two calls can arrive under one id. This version refuses such a reply, so a step
+like that is one that version 0.5.5 stored. In a reply with more than one call without
+an id nobody is asked, and its gated calls do not run. Every test enters at the public seam
 (``send``, ``record_approval``, ``SubagentRunner.run``); the model is scripted
 and the network is refused.
 """
@@ -22,6 +23,7 @@ from typing import Any
 import pytest
 from test_step_allowance import World, rewrite_paused_row
 from test_step_allowance_r2 import drop_child_field
+from written_by_0_5_5 import a_step, in_place_of_the_step
 
 from prism_harness import (
     AgentRuntime,
@@ -120,22 +122,57 @@ def park(world: World, *calls: tuple[str, str, dict[str, Any]]) -> tuple[Session
     return session, [pending.id for pending in parked.pending_approvals]
 
 
+#: The tools of the mode ``lead``.
+LEAD = ("echo", "lookup", "worker", "alpha", "beta", "big", "deep", "gated")
+
+
+def llm_calls(*calls: tuple[str, str, dict[str, Any]]) -> list[LlmToolCall]:
+    return [LlmToolCall(call_id, name, args) for call_id, name, args in calls]
+
+
+def stored_park(world: World, *calls: tuple[str, str, dict[str, Any]]) -> tuple[Session, list[str]]:
+    """A root turn that version 0.5.5 ended at the step given."""
+    session = world.root()
+    return session, a_step(session, llm_calls(*calls), offered=LEAD)
+
+
+def approved_calls(session: Session) -> list[tuple[str, dict[str, Any]]]:
+    """The calls the stored yeses are for: each question with a yes, and its call."""
+    stored = stored_messages(session)
+    yes = {
+        response["approval_id"]
+        for row in stored
+        for response in row.get("tool_approval_responses") or []
+        if response["approved"] is True
+    }
+    return [
+        (call["name"], call["arguments"])
+        for row in stored
+        for request in row.get("tool_approval_requests") or []
+        for call in row["tool_calls"]
+        if request["approval_id"] in yes and call["id"] == request["tool_call_id"]
+    ]
+
+
+def again(tool: str) -> str:
+    return (
+        "Not run: this step has more than one call without an id. "
+        f"Call {tool} again, in a reply of its own."
+    )
+
+
 SAME_ID = (("dup", "echo", {"n": 1}), ("dup", "echo", {"n": 2}))
 EMPTY_ID = (("", "echo", {"n": 1}), ("", "echo", {"n": 2}))
 
 
-@pytest.mark.parametrize("calls", [SAME_ID, EMPTY_ID], ids=["same-id", "empty-id"])
 @pytest.mark.parametrize(
     "decisions",
     [(False, True), (True, False), (True, True), (False, False)],
     ids=["deny1-approve2", "approve1-deny2", "approve-both", "deny-both"],
 )
-def test_two_gated_calls_under_one_id_never_run(
-    calls: tuple[tuple[str, str, dict[str, Any]], ...], decisions: tuple[bool, bool]
-) -> None:
+def test_two_gated_calls_under_one_id_never_run(decisions: tuple[bool, bool]) -> None:
     world = Recording()
-    _, approvals = park(world, *calls)
-    assert len(approvals) == 2
+    _, approvals = stored_park(world, *SAME_ID)
     assert len(set(approvals)) == 2
 
     for approval, approved in zip(approvals, decisions, strict=True):
@@ -144,15 +181,32 @@ def test_two_gated_calls_under_one_id_never_run(
     world.fresh().runtime.send(world.root(), "")
 
     assert world.ran_with == []
-    call_id = calls[0][0]
-    assert results_after_park(world.root()) == [
-        (call_id, REPEATED, 1),
-        (call_id, REPEATED, 2),
-    ]
+    assert results_after_park(world.root()) == [("dup", REPEATED, 1), ("dup", REPEATED, 2)]
     # No later decision or resume can make either run.
-    for approval in approvals:
+    before = stored_messages(world.root())
+    for approval, approved in zip(approvals, decisions, strict=True):
+        if approved:
+            record_approval(world.fresh().root(), approval, True)
+            continue
         with pytest.raises(HarnessError):
             record_approval(world.fresh().root(), approval, True)
+    assert stored_messages(world.root()) == before
+    world.text("Again.")
+    world.fresh().runtime.send(world.root(), "")
+    assert world.ran_with == []
+
+
+def test_two_gated_calls_without_an_id_ask_nobody_and_never_run() -> None:
+    world = Recording()
+    session = world.root()
+    say(world, *EMPTY_ID)
+    world.text("Done.")
+
+    first = world.runtime.send(session, "Go")
+
+    assert world.ran_with == []
+    assert (first.text, first.pending_approvals) == ("Done.", [])
+    assert results_after_park(world.root()) == [("", again("echo"), 1), ("", again("echo"), 2)]
     world.text("Again.")
     world.fresh().runtime.send(world.root(), "")
     assert world.ran_with == []
@@ -160,7 +214,7 @@ def test_two_gated_calls_under_one_id_never_run(
 
 def test_an_undecided_ambiguous_step_is_denied_with_the_same_reason() -> None:
     world = Recording()
-    park(world, *SAME_ID)
+    stored_park(world, *SAME_ID)
     world.text("Done.")
     world.fresh().runtime.send(world.root(), "")
 
@@ -168,18 +222,18 @@ def test_an_undecided_ambiguous_step_is_denied_with_the_same_reason() -> None:
     assert [result for _, result, _ in results_after_park(world.root())] == [REPEATED, REPEATED]
 
 
-def test_an_ungated_call_in_an_ambiguous_step_keeps_running() -> None:
+def test_an_ungated_call_in_an_ambiguous_step_keeps_its_result() -> None:
     world = Recording()
-    _, approvals = park(
+    _, approvals = stored_park(
         world, ("dup", "echo", {"n": 1}), ("dup", "echo", {"n": 2}), ("solo", "lookup", {"n": 3})
     )
-    assert world.ran_with == [("lookup", {"n": 3})]
     for approval in approvals:
         record_approval(world.fresh().root(), approval, True)
     world.text("Done.")
     world.fresh().runtime.send(world.root(), "")
 
-    assert world.ran_with == [("lookup", {"n": 3})]
+    assert world.ran_with == []
+    assert ("solo", "lookup:3", 3) in results_after_park(world.root())
     assert [r for r in results_after_park(world.root()) if r[1] == REPEATED] == [
         ("dup", REPEATED, 1),
         ("dup", REPEATED, 2),
@@ -188,17 +242,17 @@ def test_an_ungated_call_in_an_ambiguous_step_keeps_running() -> None:
 
 def test_an_ungated_call_sharing_the_gated_calls_id_never_lets_it_run() -> None:
     world = Recording()
-    _, approvals = park(world, ("", "lookup", {"n": 1}), ("", "echo", {"n": 2}))
-    assert world.ran_with == [("lookup", {"n": 1})]
-    for approval in approvals:
-        try:
-            record_approval(world.fresh().root(), approval, True)
-        except HarnessError:
-            pass
+    session = world.root()
+    say(world, ("", "lookup", {"n": 1}), ("", "echo", {"n": 2}))
     world.text("Done.")
-    world.fresh().runtime.send(world.root(), "")
 
-    assert ("echo", {"n": 2}) not in world.ran_with
+    first = world.runtime.send(session, "Go")
+
+    assert world.ran_with == [("lookup", {"n": 1})]
+    assert first.pending_approvals == []
+    world.text("Again.")
+    world.fresh().runtime.send(world.root(), "")
+    assert world.ran_with == [("lookup", {"n": 1})]
 
 
 def test_unique_ids_are_still_decided_call_by_call() -> None:
@@ -240,7 +294,7 @@ def test_a_repeated_id_among_the_requests_alone_makes_the_step_ambiguous() -> No
 
 def test_each_pending_approval_names_its_own_call_for_a_plan() -> None:
     world = Recording()
-    session, approvals = park(world, *SAME_ID)
+    session, approvals = stored_park(world, *SAME_ID)
     calls = pending_approval_calls(rows(session))
     assert [(c["id"], c["digest"]) for c in calls] == [
         (approvals[0], args_digest({"n": 1})),
@@ -252,12 +306,16 @@ def test_each_pending_approval_names_its_own_call_for_a_plan() -> None:
 
 
 def child_parked_on(world: World, *calls: tuple[str, str, dict[str, Any]]) -> list[str]:
+    """The child waits at this step. One whose ids repeat is as version 0.5.5 stored it."""
     parent = world.root()
     subagent = world.runtime.mode_for(parent).subagents["worker"]
-    say(world, *calls)
+    repeats = len({call_id for call_id, _, _ in calls}) != len(calls)
+    say(world, *([("own", "echo", {"n": 0})] if repeats else calls))
     SubagentRunner(world.harness, world.runtime).run(
         subagent, parent, RunContext.root("root", RunBudget(8)), "root", "go"
     )
+    if repeats:
+        return in_place_of_the_step(world.child("worker"), llm_calls(*calls))
     approvals = pending_approval_ids(rows(world.child("worker")))
     assert len(approvals) == len(calls)
     return approvals
@@ -283,13 +341,10 @@ def start_again(world: World) -> None:
     )
 
 
-@pytest.mark.parametrize("calls", [SAME_ID, EMPTY_ID], ids=["same-id", "empty-id"])
 @pytest.mark.parametrize("decided", [False, True], ids=["undecided", "decided"])
-def test_a_start_ends_each_call_with_its_own_approval_id(
-    calls: tuple[tuple[str, str, dict[str, Any]], ...], decided: bool
-) -> None:
+def test_a_start_ends_each_call_with_its_own_approval_id(decided: bool) -> None:
     world = Recording()
-    approvals = child_parked_on(world, *calls)
+    approvals = child_parked_on(world, *SAME_ID)
     if decided:
         record_approval(world.fresh().child("worker"), approvals[0], False, "no")
         record_approval(world.fresh().child("worker"), approvals[1], True)
@@ -316,3 +371,24 @@ def test_a_start_ends_unique_calls_with_their_own_approval_ids() -> None:
         {"approval_ids": approvals}
     ]
     assert world.ran_with == []
+
+
+def test_a_start_after_calls_without_an_id_ends_nothing_and_runs_nothing() -> None:
+    world = Recording()
+    parent = world.root()
+    subagent = world.runtime.mode_for(parent).subagents["worker"]
+    say(world, *EMPTY_ID)
+    world.text("Child done.")
+    SubagentRunner(world.harness, world.runtime).run(
+        subagent, parent, RunContext.root("root", RunBudget(8)), "root", "go"
+    )
+    assert world.ran_with == []
+    assert results_after_park(world.child("worker")) == [
+        ("", again("echo"), 1),
+        ("", again("echo"), 2),
+    ]
+
+    start_again(world)
+
+    assert world.ran_with == []
+    assert not any(ENDED_BY_START in row for row in rows(world.fresh().child("worker")))

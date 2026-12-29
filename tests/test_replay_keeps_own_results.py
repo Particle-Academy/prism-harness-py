@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any
 
 from test_runtime import a_session, guarded_runtime, once
+from written_by_0_5_5 import a_step
 
 from prism_harness import LlmRequest, LlmToolCall, record_approval
 
@@ -33,11 +34,10 @@ def test_two_calls_sharing_an_id_each_keep_their_result_in_the_replay() -> None:
     counts: dict[str, int] = {}
     requests: list[LlmRequest] = []
     calls = [LlmToolCall("w", "echo", {"value": "P"}), LlmToolCall("w", "echo", {"value": "R"})]
-    runtime = guarded_runtime(once(calls, requests), counts)
+    runtime = guarded_runtime(once([], requests), counts)
 
-    first = runtime.send(session, "go")
-    for pending in first.pending_approvals:
-        record_approval(session, pending.id, True)
+    for approval in a_step(session, calls):
+        record_approval(session, approval, True)
     runtime.send(session, "")
 
     assert counts == {}

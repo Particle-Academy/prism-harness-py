@@ -254,9 +254,8 @@ def test_a_reply_without_a_list_of_calls_is_a_reply_without_calls() -> None:
 def test_an_approval_that_could_be_of_two_calls_waits_for_both(first: bool) -> None:
     """Two calls under one id, one asked about: the other's result does not answer it."""
     calls = [LlmToolCall("x", "echo", {"value": "a"}), LlmToolCall("x", "shout", {"value": "b"})]
-    talk = Talk(*(calls if first else calls[::-1]))
-    talk.send("go")
+    talk = Talk.of_0_5_5(*(calls if first else calls[::-1]))
     [question] = [q for row in talk.rows() for q in row.get("tool_approval_requests") or []]
     record_approval(talk.session, question["approval_id"], True)
     talk.send("")
-    assert talk.ran == {"shout": 1}
+    assert talk.ran == {}

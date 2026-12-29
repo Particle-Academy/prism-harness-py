@@ -26,6 +26,7 @@ from prism.providers.openai.maps import map_messages as openai_map
 from prism.value_objects import ToolCall
 from prism.value_objects.messages import AssistantMessage, SystemMessage, message_from_dict
 from test_runtime import GUARDED, CountingTool, a_session
+from written_by_0_5_5 import a_step
 
 from prism_harness import (
     AgentRuntime,
@@ -84,6 +85,20 @@ class Talk:
             tools=tools.register(CountingTool("shout", self.ran)),
         )
 
+        #: The requests before the step was there.
+        self._before = 1
+
+    @classmethod
+    def of_0_5_5(
+        cls, *calls: LlmToolCall, content: dict[str, Any] | None = None, told_again: int = 0
+    ) -> Talk:
+        """A conversation that version 0.5.5 stored up to the same step. The last
+        ``told_again`` calls repeat one of the step, which ran once."""
+        talk = cls()
+        talk._before = 0
+        a_step(talk.session, calls, content=content, told_again=told_again)
+        return talk
+
     def _client(self, request: LlmRequest) -> LlmResponse:
         self.requests.append(deepcopy(request))
         if self._calls:
@@ -115,7 +130,7 @@ class Talk:
         self.send("next")
         self.send("more")
         asked: list[list[str]] = []
-        for request in self.requests[1:]:
+        for request in self.requests[self._before :]:
             calls = [c for m in request.messages for c in m.get("tool_calls") or []]
             entries = [e for m in request.messages for e in m.get("tool_results") or []]
             ids = [call["id"] for call in calls]

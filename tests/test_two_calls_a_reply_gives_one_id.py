@@ -1,11 +1,12 @@
-"""Two different calls of one reply under one id: each reads its own result, and
-the one that needs a person never runs.
+"""Two different calls of a step that version 0.5.5 stored under one id: each reads its
+own result, and the one that needs a person never runs.
 """
 
 from __future__ import annotations
 
 import pytest
 from test_runtime import GUARDED, CountingTool, a_session, once
+from written_by_0_5_5 import a_step
 
 from prism_harness import AgentRuntime, LlmRequest, LlmToolCall, ToolRegistry, record_approval
 
@@ -13,14 +14,14 @@ REPEATED = "Tool call was not run because another call in this step has the same
 
 
 @pytest.mark.parametrize(
-    ("other", "ran", "read"),
+    ("other", "read"),
     [
-        ("shout", {"shout": 2}, "shout:b"),
-        ("echo", {"shout": 1}, REPEATED),
+        ("shout", "shout:b"),
+        ("echo", REPEATED),
     ],
     ids=["neither-asks", "one-asks"],
 )
-def test_each_reads_its_own_result(other: str, ran: dict[str, int], read: str) -> None:
+def test_each_reads_its_own_result(other: str, read: str) -> None:
     session = a_session("guarded")
     counts: dict[str, int] = {}
     requests: list[LlmRequest] = []
@@ -28,15 +29,15 @@ def test_each_reads_its_own_result(other: str, ran: dict[str, int], read: str) -
     tools = ToolRegistry()
     for name in ("echo", "shout"):
         tools.register(CountingTool(name, counts))
-    runtime = AgentRuntime(client=once(calls, requests), modes=GUARDED, tools=tools)
-    for pending in runtime.send(session, "go").pending_approvals:
-        record_approval(session, pending.id, True)
+    runtime = AgentRuntime(client=once([], requests), modes=GUARDED, tools=tools)
+    for approval in a_step(session, calls):
+        record_approval(session, approval, True)
     runtime.send(session, "")
     runtime.send(session, "next")
 
     results = [entry for row in requests[-1].messages for entry in row.get("tool_results") or []]
     asked = [call for row in requests[-1].messages for call in row.get("tool_calls") or []]
-    assert counts == ran
+    assert counts == {}
     assert {entry["args"]["value"]: entry["result"] for entry in results} == {
         "a": "shout:a",
         "b": read,

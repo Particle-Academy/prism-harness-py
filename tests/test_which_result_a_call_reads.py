@@ -1242,25 +1242,35 @@ def test_the_second_call_under_one_id_is_sent_under_its_own() -> None:
 
 
 @pytest.mark.parametrize("result_id", [None, "c1"], ids=["one-id", "with-a-result-id"])
-def test_one_call_told_twice_in_a_reply_runs_once(result_id: str | None) -> None:
+def test_one_call_told_twice_in_a_reply_never_runs(result_id: str | None) -> None:
     call = LlmToolCall("c1", "shout", {"value": "a"}, result_id=result_id)
     talk = Talk(call, deepcopy(call))
-    talk.send("go")
+    with pytest.raises(HarnessError) as refused:
+        talk.send("go")
+
+    assert talk.ran == {}
+    assert refused.value.code == "duplicate_tool_call_id"
+    assert [row["type"] for row in talk.rows()] == ["user"]
+
+
+@pytest.mark.parametrize("result_id", [None, "c1"], ids=["one-id", "with-a-result-id"])
+def test_one_call_told_twice_in_a_stored_step_reads_one_result(result_id: str | None) -> None:
+    call = LlmToolCall("c1", "shout", {"value": "a"}, result_id=result_id)
+    talk = Talk.of_0_5_5(call, deepcopy(call), told_again=1)
 
     first, second = talk.goes_on("shout:a", REPEATED)
     assert first == "c1"
     assert GIVEN.fullmatch(second)
-    assert talk.ran == {"shout": 1}
+    assert talk.ran == {}
 
 
-def test_two_calls_under_one_id_with_other_arguments_both_run() -> None:
-    talk = Talk(
+def test_two_calls_a_stored_step_gives_one_id_each_read_their_own_result() -> None:
+    talk = Talk.of_0_5_5(
         LlmToolCall("c1", "shout", {"value": "a"}), LlmToolCall("c1", "shout", {"value": "b"})
     )
-    talk.send("go")
 
     talk.goes_on("shout:a", "shout:b")
-    assert talk.ran == {"shout": 2}
+    assert talk.ran == {}
 
 
 def test_a_yes_runs_only_the_call_it_was_given_for() -> None:
@@ -1344,12 +1354,11 @@ def test_a_changed_id_is_changed_in_the_providers_own_content_and_nothing_else_i
 
 def test_the_second_call_under_one_id_is_named_by_its_own_in_the_providers_content() -> None:
     blocks = [THINKING, used("c1", "a"), used("c1", "b")]
-    talk = Talk(
+    talk = Talk.of_0_5_5(
         LlmToolCall("c1", "shout", {"value": "a"}),
         LlmToolCall("c1", "shout", {"value": "b"}),
         content={"content_blocks": blocks},
     )
-    talk.send("go")
 
     first, second = talk.goes_on("shout:a", "shout:b")
     [sent] = contents(talk.requests[-1])

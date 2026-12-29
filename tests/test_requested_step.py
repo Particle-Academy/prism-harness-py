@@ -23,6 +23,7 @@ from test_repeated_call_ids_in_a_step import (
     park,
     rows,
     start_again,
+    stored_park,
 )
 
 from prism_harness import HarnessError, Session, record_approval
@@ -114,7 +115,7 @@ def test_a_row_between_the_park_and_the_decision_never_runs_a_same_id_call(
     kind: str, how: str
 ) -> None:
     world = Recording()
-    _, approvals = park(world, *SAME_ID)
+    _, approvals = stored_park(world, *SAME_ID)
     insert(world.fresh().root(), kind)
 
     decide_all(world, world.fresh().root(), approvals, how)
@@ -132,7 +133,7 @@ def test_a_row_between_the_park_and_the_decision_never_runs_a_same_id_call(
 @pytest.mark.parametrize("kind", sorted(INSERTED))
 def test_a_row_between_the_decision_and_the_resume_never_runs_a_same_id_call(kind: str) -> None:
     world = Recording()
-    _, approvals = park(world, *SAME_ID)
+    _, approvals = stored_park(world, *SAME_ID)
     decide_all(world, world.fresh().root(), approvals, "record_approval")
     insert(world.fresh().root(), kind)
     world.text("Done.")
@@ -180,7 +181,7 @@ def test_every_reader_selects_the_same_step(kind: str) -> None:
     """The decision checks, the guard, the resolver's decisions and the plan
     readers agree on the step: either the parked one, or none."""
     world = Recording()
-    _, approvals = park(world, *SAME_ID)
+    _, approvals = stored_park(world, *SAME_ID)
     insert(world.fresh().root(), kind)
     stored = rows(world.fresh().root())
     step = requested_step(stored)

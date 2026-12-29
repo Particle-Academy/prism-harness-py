@@ -26,6 +26,7 @@ from typing import Any
 
 import pytest
 from test_runtime import a_session, guarded_runtime, once
+from written_by_0_5_5 import a_step
 
 from prism_harness import LlmRequest, LlmToolCall, record_approval
 
@@ -67,14 +68,14 @@ def occurrences(request: LlmRequest) -> Counter[str]:
 
 
 def _resume_all(calls: list[LlmToolCall]) -> tuple[list[LlmRequest], dict[str, int]]:
+    """Approves every call of a step version 0.5.5 stored, and resumes it."""
     session = a_session("guarded")
     counts: dict[str, int] = {}
     requests: list[LlmRequest] = []
-    runtime = guarded_runtime(once(calls, requests), counts)
+    runtime = guarded_runtime(once([], requests), counts)
 
-    first = runtime.send(session, "go")
-    for pending in first.pending_approvals:
-        record_approval(session, pending.id, True)
+    for approval in a_step(session, calls):
+        record_approval(session, approval, True)
     runtime.send(session, "")
     return requests, counts
 
@@ -98,8 +99,8 @@ def test_an_ungated_and_a_gated_call_sharing_an_id_each_keep_their_result(
     calls = [LlmToolCall("w", "shout", {"value": "S"}), LlmToolCall("w", "echo", {"value": "E"})]
     requests, counts = _resume_all(calls[::-1] if gated_first else calls)
 
-    # The ungated call ran, and the model is still shown its real output.
-    assert counts == {"shout": 1}
+    # The model is still shown the real output of the call that ran.
+    assert counts == {}
     assert sorted(replayed_results(requests[-1])) == [
         ("echo", REPEATED, "E"),
         ("shout", "shout:S", "S"),
@@ -115,8 +116,8 @@ def test_two_ungated_calls_sharing_an_id_each_keep_their_result() -> None:
         ]
     )
 
-    # The step repeats an id, so its gated call never runs (G-392).
-    assert counts == {"shout": 2}
+    # The step repeats an id, so its gated call never runs.
+    assert counts == {}
     assert sorted(replayed_results(requests[-1])) == [
         ("echo", REPEATED, "E"),
         ("shout", "shout:S", "S"),
@@ -124,10 +125,8 @@ def test_two_ungated_calls_sharing_an_id_each_keep_their_result() -> None:
     ]
 
 
-def test_a_later_row_for_the_same_call_leaves_the_first_result_standing() -> None:
-    """Decision 7 (G-387 round 17): of two results for one call (one key)
-    the FIRST stands in what is sent, the one every outcome reader counts,
-    even in the next row (the fold was last-wins)."""
+def test_a_later_row_for_the_same_call_takes_the_place_of_the_first_result() -> None:
+    """Of two results the application stored for one call, the later one is sent."""
     session = a_session("guarded")
     requests: list[LlmRequest] = []
     runtime = guarded_runtime(once([], requests), {})
@@ -166,7 +165,7 @@ def test_a_later_row_for_the_same_call_leaves_the_first_result_standing() -> Non
 
     runtime.send(session, "Next")
 
-    assert replayed_results(requests[-1]) == [("shout", "one", "S")]
+    assert replayed_results(requests[-1]) == [("shout", "two", "S")]
 
 
 # -- item 5: each result emitted once across the whole replay ---------------------
@@ -213,12 +212,9 @@ def test_a_new_message_on_a_parked_step_replays_each_result_once() -> None:
     assert counts == {"shout": 1, "echo": 1}
 
 
-def test_a_later_different_result_for_a_call_after_a_host_row_is_not_replayed() -> None:
-    """A second result for a call that already has one in its segment, with
-    a host row between them, is never sent: the call is answered once,
-    directly after its step, with the FIRST result, the one every outcome
-    reader counts (G-387 round 17, decision 7: the replay and the readers
-    agree)."""
+def test_a_later_different_result_for_a_call_after_a_host_row_is_the_one_sent() -> None:
+    """A second result for a call, with a row of the application between them: the
+    call is answered once, directly after its step, with the later result."""
     session = a_session("guarded")
     requests: list[LlmRequest] = []
     runtime = guarded_runtime(once([], requests), {})
@@ -239,4 +235,4 @@ def test_a_later_different_result_for_a_call_after_a_host_row_is_not_replayed() 
 
     runtime.send(session, "Next")
 
-    assert replayed_results(requests[-1]) == [("shout", "one", "S")]
+    assert replayed_results(requests[-1]) == [("shout", "two", "S")]

@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 from test_runtime import CountingTool, a_session, once
+from written_by_0_5_5 import a_step
 
 from prism_harness import (
     AgentRuntime,
@@ -68,12 +69,12 @@ def test_a_result_outside_its_step_leaves_one_outcome_per_call_when_ids_repeat(
     requests: list[LlmRequest] = []
     calls = [LlmToolCall("dup", "echo", {"value": "P"}), LlmToolCall("dup", "echo", {"value": "P"})]
     runtime = AgentRuntime(
-        client=once(calls, requests),
+        client=once([], requests),
         modes=SPENT,
         tools=ToolRegistry().register(CountingTool("echo", counts)),
     )
-    pending = runtime.send(session, "go").pending_approvals
-    assert len(pending) == 2
+    approvals = a_step(session, calls)
+    assert len(approvals) == 2
 
     recorded: dict[str, Any] = {
         "type": "tool_result",
@@ -83,9 +84,9 @@ def test_a_result_outside_its_step_leaves_one_outcome_per_call_when_ids_repeat(
     }
     session.thread().record([recorded])
     refused: list[str] = []
-    for approval in pending:
+    for approval in approvals:
         try:
-            record_approval(session, approval.id, approved)
+            record_approval(session, approval, approved)
         except HarnessError as error:
             refused.append(error.code)
     assert refused == (["approval_not_pending"] if approved else [])
