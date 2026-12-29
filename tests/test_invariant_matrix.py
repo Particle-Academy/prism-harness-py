@@ -22,6 +22,8 @@ symbol is then resolved per scenario:
 - ``D`` denied: a second runner start onto the child is ``denied``, writes
   nothing at all (every stored record byte-identical) and makes no model
   request.
+- ``B`` busy: the same while the start's own run holds the child, whatever a
+  person had decided before it.
 
 Phases: before the gate (read while the gate reads its facts); in a
 ``RunStarted`` listener for the start's run; after (b) (the start's window,
@@ -251,12 +253,12 @@ EXPECTED: dict[str, dict[str, dict[str, str]]] = {
     },
     "own_run": {
         "inside": _row(**_RECORDED, decision_same="E"),
-        "outside": _row(**_RECORDED, decision="E", second_start="D", supersede="S"),
+        "outside": _row(**_RECORDED, decision="E", second_start="B", supersede="S"),
         "own_outside": _row(**_RECORDED, decision_same="E"),
     },
     "tool_denied": {
         "inside": _row(**_RECORDED, decision_same="E"),
-        "outside": _row(**_RECORDED, decision="E", second_start="D"),
+        "outside": _row(**_RECORDED, decision="E", second_start="B"),
         "own_outside": _row(**_RECORDED, decision_same="E"),
     },
     # Inside the start's RunFinished listener: its run is over and settled,
@@ -799,6 +801,7 @@ def observed(scenario: str, outcome: str) -> dict[str, Any]:
         # With a yes that stands the resume and the start wait for the session's lock.
         "R": {"resume": f"{'session_locked' if approved else 'child_binding_missing'}:0"},
         "D": {"second_start": ("failed" if approved else "denied", True, 0)},
+        "B": {"second_start": ("denied", True, 0)},
         "S": {"supersede": ("recorded", 0)},
         "H": {"host_turn": _HOST_TURN.get(outcome)},
         "L": {"run": later[0] if later else None},
