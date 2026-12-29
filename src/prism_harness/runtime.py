@@ -16,6 +16,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from prism_harness.address import validate_agent
+from prism_harness.asked_subagents import ASKED_SUBAGENTS, asked_subagents, was_asked_about
 from prism_harness.attachments import admit_attachments
 from prism_harness.blank_text import is_empty
 from prism_harness.errors import HarnessError, _name_the_started_calls
@@ -657,6 +658,10 @@ class AgentRuntime:
         )
         return self._offer(session, mode)[1]
 
+    def _subagents_elsewhere(self, session: Session, mode: AgentMode) -> set[str]:
+        """The subagents another mode of the session's agent declares, and ``mode`` not."""
+        return self._modes.for_agent(session.agent).subagent_names() - mode.subagents.keys()
+
     def _offer(
         self, session: Session, mode: AgentMode, requested: Sequence[str] | None = None
     ) -> tuple[list[HarnessTool], list[dict[str, str]]]:
@@ -666,7 +671,8 @@ class AgentRuntime:
                 if session.agent is not None or self._narrow_requested_tools
                 else (requested or mode.tools)
             )
-            detailed = self._tools.resolve_detailed(names, view)
+            absent = self._subagents_elsewhere(session, mode)
+            detailed = self._tools.resolve_detailed(names, view, absent=absent)
             tools = {name: entry.tool for name, entry in detailed.items()}
             if view.agent is not None and "complete_task" in tools:
                 authorizer = (
@@ -890,6 +896,9 @@ class AgentRuntime:
             )
         provider, model = self._binding(session, mode, run)
         thread = session.thread()
+        # The run a step of an earlier version may have asked in, before this one
+        # takes its place.
+        asked_in = session.run()
 
         if kind != "runner" and run.too_deep():
             raise HarnessError.run_not_permitted(
@@ -983,7 +992,9 @@ class AgentRuntime:
             )
             if session.agent is None and not self._narrow_requested_tools:
                 resolved = self._tools.resolve(
-                    list(tool_names) if tool_names else mode.tools, session
+                    list(tool_names) if tool_names else mode.tools,
+                    session,
+                    absent=self._subagents_elsewhere(session, mode),
                 )
                 offered = (
                     self._authorizer.allowed(session, resolved)
@@ -1185,6 +1196,7 @@ class AgentRuntime:
                         scope is not None and scope[1],
                         tool_names,
                         plan_gates,
+                        asked_in,
                     )
 
             # A run stopped before an approved call takes no new message either:
@@ -1928,6 +1940,8 @@ class AgentRuntime:
             row["tool_calls"] = sealed["tool_calls"]
             if requests:
                 row["harness_tool_names"] = [tool.name for tool in offered]
+                # What each question is about: a yes starts nothing else.
+                row[ASKED_SUBAGENTS] = asked_subagents(mode, [call.name for call in asked])
                 # The plan steps these questions are asked for: once their plan is
                 # cancelled or replaced, no answer to them starts a call.
                 if steps := works_for():
@@ -2394,6 +2408,7 @@ class AgentRuntime:
         legacy_diagnostic_emitted: bool,
         tool_names: Sequence[str] | None = None,
         plan_tools: Container[str] = (),
+        asked_in: Mapping[str, Any] | None = None,
     ) -> list[HarnessTool]:
         """Act on the decisions recorded for the last turn that stopped for a person.
 
@@ -2523,6 +2538,18 @@ class AgentRuntime:
             unclear = unclear_answers(entries, step, decisions)
             copies = copies_of_waiting_calls(entries) if by_application else {}
 
+            def asked_about(tool: str, now: AgentMode) -> bool:
+                """Whether the step asked about what ``now`` has under this name. Of a
+                step the application recorded that is not known."""
+                return not asking_row.harness or was_asked_about(
+                    asking,
+                    asking_row.run_id,
+                    tool,
+                    now,
+                    self._modes.for_agent(live.agent).subagent_names(),
+                    asked_in,
+                )
+
             def not_run(text: str) -> str:
                 # The harness only knows that it did not run the call itself.
                 return INTERRUPTED if by_application else text
@@ -2645,9 +2672,23 @@ class AgentRuntime:
                             _offered(bounded, call.name),
                             "person",
                         )
-                        entry, invoked, started, by = self._start_and_run(
-                            live, available, call, approval_id, step, run_id, run, refuses, tells
-                        )
+                        if asked_about(call.name, now):
+                            entry, invoked, started, by = self._start_and_run(
+                                live,
+                                available,
+                                call,
+                                approval_id,
+                                step,
+                                run_id,
+                                run,
+                                refuses,
+                                tells,
+                            )
+                        else:
+                            # The yes was given for another declaration of the
+                            # subagent, or for another tool of this name.
+                            entry = tool_result_entry(call, NOT_OFFERED_RESULT)
+                            invoked, started, by = False, False, "policy"
                         event = None if started else (ToolDenied, by)
                     except _RunStopped:
                         stopped = True

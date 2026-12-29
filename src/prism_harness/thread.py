@@ -577,6 +577,7 @@ _STEP_MARKS = (
     "harness_tree",
     "harness_plan_ledger",
     "harness_asked_for_plan",
+    "harness_asked_subagents",
     "harness_tool_names",
 )
 

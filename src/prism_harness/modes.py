@@ -126,6 +126,17 @@ class ModeRegistry:
         modes = self._config.get("modes")
         return [name for name in modes if isinstance(name, str)] if isinstance(modes, dict) else []
 
+    def subagent_names(self) -> set[str]:
+        """Every name a mode of this registry declares a subagent under, read as
+        configured: also of a mode that cannot be resolved."""
+        modes = self._config.get("modes")
+        named: set[str] = set()
+        for mode in modes.values() if isinstance(modes, dict) else ():
+            declared = mode.get("subagents") if isinstance(mode, dict) else None
+            if isinstance(declared, dict):
+                named.update(name for name in declared if isinstance(name, str))
+        return named
+
     def all(self) -> dict[str, AgentMode]:
         """Every mode, RESOLVED.
 
