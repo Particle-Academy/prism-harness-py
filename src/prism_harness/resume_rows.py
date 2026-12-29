@@ -682,16 +682,6 @@ def park_record_contradicts(rows: Sequence[Mapping[str, Any]], names: Collection
     )
 
 
-def is_only_a_copy(rows: Sequence[Mapping[str, Any]], row: Mapping[str, Any]) -> bool:
-    """Whether ``row``, stored now after ``rows`` (both as read), would be read
-    as NO row: a host assistant row whose every call is a copy
-    (:func:`without_copied_calls`) and that keeps no text of its own (the PHP
-    reference's ``Thread::isOnlyACopy()``)."""
-    if row.get("type") != "assistant" or not _dicts(row.get("tool_calls")):
-        return False
-    return without_copied_calls([*rows, row])[-1].get("type") == COPIED_ROW
-
-
 def _copy_key(call: object) -> tuple[str, str, str] | None:
     """A stored call's identity as a copy is judged: id, tool name and
     canonical arguments; None for no id.
@@ -1577,105 +1567,6 @@ ENDED_BY_START = "harness_ended_by_start"
 SUPERSEDED = "harness_superseded"
 
 
-@_reading
-def superseding_denials(
-    stored: Sequence[tuple[Mapping[str, Any], str | None]],
-    batch: Sequence[dict[str, Any]],
-    run_id: str | None,
-    inside: str | None = None,
-    only_a_copy: Callable[[Mapping[str, Any]], bool] | None = None,
-) -> list[dict[str, Any]]:
-    """``batch`` (recorded under ``run_id``) with, before each row of it that
-    SUPERSEDES the paused step, that step's denials (DECISION B, G-387 round
-    13). ``stored`` is the thread so far, each row with the run that recorded
-    it.
-
-    The paused step is the last assistant row with tool calls. Its OWNING
-    runs are the run that recorded it and every run that recorded a result of
-    one of its calls. A later assistant row with tool calls always supersedes
-    it; an assistant text row or a user row supersedes it unless the
-    RUNTIME records it inside one of those runs (``inside``, the run the
-    runtime is recording for; None for any caller). A run id a caller passes,
-    the step's own included, is outside: a host's row always supersedes. Each of
-    its calls with no result (by position, see :func:`call_results`) gets ONE
-    denial, :data:`SUPERSEDED_RESULT`, on one tool result row marked
-    :data:`SUPERSEDED` with the approvals those calls were asked under (each
-    call's own, :func:`step_requests`), in call order. Applied row by row, so
-    a batch holding several steps denies each one it replaces.
-
-    A row ``only_a_copy`` names (a host row every reader reads as no row at
-    all: :func:`is_only_a_copy`) supersedes nothing."""
-    rows: list[Mapping[str, Any]] = [row for row, _ in stored]
-    runs: list[str | None] = [run for _, run in stored]
-    out: list[dict[str, Any]] = []
-    for message in batch:
-        copied = only_a_copy is not None and only_a_copy(message)
-        denial = None if copied else _denial_before(rows, runs, message, inside)
-        for row in ([] if denial is None else [denial]) + [message]:
-            out.append(row)
-            rows.append(row)
-            runs.append(run_id)
-    return out
-
-
-def _denial_before(
-    rows: Sequence[Mapping[str, Any]],
-    runs: Sequence[str | None],
-    message: Mapping[str, Any],
-    run_id: str | None,
-) -> dict[str, Any] | None:
-    kind = message.get("type")
-    with_calls = is_tool_step(message)
-    if not with_calls and kind not in ("assistant", "user"):
-        return None
-    step = last_tool_step(rows)
-    if step is None:
-        return None
-    calls = step_calls(rows[step])
-    answered: set[int] = set()
-    owners: set[str | None] = {runs[step]}
-    mine = [index for index in range(step + 1, len(rows)) if belongs_to(rows, index, step)]
-    # Read across the step's rows together, never row by row: a runtime row
-    # holds only the results its step did not hold yet (G-387 round 15).
-    answered |= set(call_results(calls, [rows[index] for index in mine]))
-    for index in mine:
-        if _dicts(rows[index].get("tool_results")) or answers_step(rows, index) == step:
-            owners.add(runs[index])  # a result's run, or the resolver's started row
-    # A call the resolver has STARTED is answered-in-progress (G-387 round
-    # 15): it may be running right now, so it gets no denial; its result
-    # pairs to it wherever it lands.
-    answered |= set(claimed_calls(rows, step))
-    if not with_calls and run_id is not None and run_id in owners:
-        return None  # the harness's own row, in a run that owns the step
-    open_calls = [index for index in range(len(calls)) if index not in answered]
-    if not open_calls:
-        return None
-    own = {call: request.get("approval_id") for request, call in step_requests(rows, step)}
-    row = tool_result_row(
-        [
-            {
-                "tool_call_id": _text(calls[index].get("id")),
-                "tool_name": _text(calls[index].get("name")),
-                "args": usable_arguments(calls[index].get("arguments")) or {},
-                "result": SUPERSEDED_RESULT,
-                "tool_call_result_id": _nullable_text(calls[index].get("result_id")),
-                "artifacts": [],
-            }
-            for index in open_calls
-        ]
-    )
-    row[SUPERSEDED] = {
-        "approval_ids": list(
-            dict.fromkeys(
-                approval
-                for approval in (own.get(index) for index in open_calls)
-                if isinstance(approval, str) and approval
-            )
-        )
-    }
-    return row
-
-
 #: The key the 0.5.x line writes on the row answering an EARLIER step's
 #: calls that a later step replaced, ``{position: <the thread position of
 #: that step's assistant row>}``, with :data:`SUPERSEDED_RESULT` per call.
@@ -1745,24 +1636,6 @@ NOT_STARTED_RESULT = "Not run: the call could not be started."
 #: write); the only rows whose marks are honoured. Never taken from a
 #: stored message.
 HARNESS = "harness"
-
-
-def claimed_row(call: Mapping[str, Any], approval_id: str | None, position: int) -> dict[str, Any]:
-    """The write-ahead row for ``call`` of the step at thread ``position``:
-    ``approval_id`` the approval it runs under, or None for a call the step
-    runs at once (an UNGATED call, G-387 round 16: the reference's shape,
-    ``"approval_id": null``)."""
-    return {
-        "type": "tool_result",
-        "tool_results": [],
-        "tool_approval_responses": [],
-        STARTED: {
-            "tool_call_id": _text(call.get("id")),
-            "tool_name": _text(call.get("name")),
-            "approval_id": approval_id,
-        },
-        ANSWERS_STEP: {"position": position},
-    }
 
 
 def answering_step(row: Mapping[str, Any], position: int) -> dict[str, Any]:
@@ -1935,56 +1808,6 @@ def replaced_earlier_steps(
         if open_calls:
             found.append((at, open_calls))
     return found
-
-
-@_reading
-def step_superseded(
-    stored: Sequence[tuple[Mapping[str, Any], str | None]],
-) -> bool:
-    """Whether the last step with tool calls was superseded by a row already
-    in the thread (an assistant or user row recorded outside its owning
-    runs, :func:`superseding_denials`) without being answered for it: a
-    thread the 0.5.x line wrote, which denied a superseded step only when it
-    resumed it. Its calls with no result are then answered with
-    :data:`SUPERSEDED_RESULT` (G-387 round 13)."""
-    rows = [row for row, _ in stored]
-    runs = [run for _, run in stored]
-    step = last_tool_step(rows)
-    if step is None:
-        return False
-    calls = step_calls(rows[step])
-    owners: set[str | None] = {runs[step]}
-    for index in range(step + 1, len(rows)):
-        if belongs_to(rows, index, step) and (
-            call_results(calls, [rows[index]]) or answers_step(rows, index) == step
-        ):
-            owners.add(runs[index])
-    return any(
-        rows[index].get("type") in ("assistant", "user")
-        and (runs[index] is None or runs[index] not in owners)
-        for index in range(step + 1, len(rows))
-    )
-
-
-def replaced_step_row(position: int, calls: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """The row answering ``calls`` of the earlier step at thread POSITION
-    ``position`` (its ``entry.position``, never a list index) with one denial
-    each, in the 0.5.x line's shape."""
-    row = tool_result_row(
-        [
-            {
-                "tool_call_id": _text(call.get("id")),
-                "tool_name": _text(call.get("name")),
-                "args": usable_arguments(call.get("arguments")) or {},
-                "result": SUPERSEDED_RESULT,
-                "tool_call_result_id": _nullable_text(call.get("result_id")),
-                "artifacts": [],
-            }
-            for call in calls
-        ]
-    )
-    row[REPLACED_STEP] = {"position": position}
-    return row
 
 
 #: What a call still pending on a child is answered with when a runner start
@@ -2267,16 +2090,6 @@ def step_requests(
     pairs = requests_with_calls(assistant, ran)
     ix.requests[index] = pairs
     return list(pairs)
-
-
-@_reading
-def asked_before(rows: Sequence[Mapping[str, Any]], index: int) -> set[str]:
-    """Every approval id an assistant row (or a 0.1.0 request row) before
-    ``rows[index]`` asked for."""
-    asked: set[str] = set()
-    for row in rows[:index]:
-        asked |= _asks(row)
-    return asked
 
 
 def _asks(row: Mapping[str, Any]) -> set[str]:
@@ -2590,32 +2403,6 @@ def _answered_call(
             still = [i for i in found if i not in earlier]
             return (still or found)[0]
     return None
-
-
-def unclear_paused_calls(assistant: Mapping[str, Any]) -> set[str]:
-    """The ids of the calls in one assistant turn whose approval expires rather than runs.
-
-    A request for the call has no marker, and the call is stored as no
-    arguments, which is also how 0.5.2 and earlier stored a call an earlier
-    core had parsed from a bare number or boolean.
-
-    Read from the one turn being resumed, never the whole thread: providers that
-    number calls per response reuse ids, and an older turn's request must not
-    decide a newer one. Pass the turn as the thread view gives it; a call whose
-    stored arguments cannot be used is refused before this is asked.
-    """
-    unmarked = {
-        _text(request.get("tool_call_id"))
-        for request in _dicts(assistant.get("tool_approval_requests"))
-        if not is_marked(request)
-    }
-    return {
-        _text(call.get("id"))
-        for call in step_calls(assistant)
-        if _text(call.get("id")) in unmarked
-        and isinstance(call.get("arguments"), Mapping)
-        and len(call["arguments"]) == 0
-    }
 
 
 def _normalise(row: Mapping[str, Any], view: list[dict[str, Any]]) -> dict[str, Any] | None:
