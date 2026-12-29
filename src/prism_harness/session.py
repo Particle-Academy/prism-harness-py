@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol, TypeGuard, TypeVar
 
 from prism_harness.address import ParticipantRef, SessionAddress
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
@@ -252,29 +252,36 @@ class Session:
 
         ``using_mode()`` writes ``mode_kept`` beside the short-lived mode. A mode without
         it, or with another one, was set by an earlier version, which knows no kept copy,
-        or by a runner start, and counts. Otherwise the kept copy does: another process may
-        have switched it. A damaged one is refused until the mode is set again or forgotten.
+        and counts. Otherwise the kept copy does: another process may have switched it. A
+        damaged one is refused until the mode is set again or forgotten.
 
-        A mode a runner start wrote is absent, and never copied, until that start's task
-        row is in the thread: the mode before the start is read meanwhile. A mark that is
-        not a run id never confirms, and reads as no mode at all. The start's own run
-        reads its mode, which is not copied either.
+        A runner start puts its run id and its mode beside the mode in the kept copy, which
+        stays the one before the start. The start's mode is read from there by the start's
+        own run, and by everyone once its task row is in the thread. A switch writes the
+        kept copy anew, without them, so it counts from then on, whatever its name is.
         """
-        started = False
-        if _MODE_PROVISIONAL in state:
-            mark = state[_MODE_PROVISIONAL]
-            if not (type(mark) is str and mark != "" and self._mark_confirmed(mark)):
-                prior = state.get(_MODE_PRIOR) if type(mark) is str and mark != "" else None
-                return prior if isinstance(prior, str) else None, False
-            started = mark not in self._task_runs()
         mode = state.get("mode")
         known = mode if isinstance(mode, str) else None
-        if known is not None and state.get("mode_kept") != known:
-            return known, not started
+        started = _MODE_PROVISIONAL in state
+        if known is not None and not started and state.get("mode_kept") != known:
+            return known, True
         kept = self._durable.get(self._mode_key())
         if kept is None:
             # Lost, or a store that does not keep it: forget() leaves a mark.
-            return known, known is not None and not started
+            if not started:
+                return known, known is not None
+            mark = state[_MODE_PROVISIONAL]
+            if _is_run_id(mark) and self._mark_confirmed(mark):
+                return known, known is not None and mark in self._task_runs()
+            # A mark that is not a run id never confirms, and reads as no mode at all.
+            prior = state.get(_MODE_PRIOR) if _is_run_id(mark) else None
+            return prior if isinstance(prior, str) else None, False
+        start = kept.get(_KEPT_START)
+        if _is_run_id(start) and self._mark_confirmed(start):
+            begun = kept.get(_KEPT_START_MODE)
+            if not isinstance(begun, str):
+                raise HarnessError.mode_not_configured(str(begun))
+            return begun, False
         mode = kept.get("mode")
         if mode is None and kept.get("forgotten") is True:
             return None, False
@@ -342,7 +349,7 @@ class Session:
         def drop() -> None:
             # A mark, because another process may still hold the mode in its short-lived
             # state, and an entry that is only gone does not say that it was forgotten.
-            self._durable.put(self._mode_key(), {"mode": None, "forgotten": True})
+            self._durable.put(self._mode_key(), dict(_FORGOTTEN))
             self._ephemeral.forget(self._ephemeral_key())
 
         self._durable.with_lock(self._mode_key(), drop)
@@ -775,6 +782,7 @@ class Session:
                 ),
             }
             before: dict[str, Any] = {}
+            kept_before: list[dict[str, Any] | None] = []
             self._durable.put(key, written)
             if mode is not None:
                 try:
@@ -782,13 +790,26 @@ class Session:
                     # a reader sees now kept beside it, until the task row.
                     # Taken from the state AS STORED at this write, under the
                     # state lock (review R1): never a read from before it.
+                    # The kept copy goes on naming the mode before the start, with
+                    # the start beside it: a switch or a forget() by anyone, also
+                    # by a process that shares only the durable store, drops it.
                     def provisional(state: dict[str, Any]) -> dict[str, Any]:
+                        prior = self._read_mode(state)[0]
+                        kept_before.append(self._durable.get(self._mode_key()))
+                        self._durable.put(
+                            self._mode_key(),
+                            {
+                                **({"mode": prior} if prior is not None else _FORGOTTEN),
+                                _KEPT_START: run_id,
+                                _KEPT_START_MODE: mode,
+                            },
+                        )
                         before.update(state)
                         return {
                             **{name: held for name, held in state.items() if name != "mode_kept"},
                             "mode": mode,
                             _MODE_PROVISIONAL: run_id,
-                            _MODE_PRIOR: self._read_mode(state)[0],
+                            _MODE_PRIOR: prior,
                         }
 
                     self._update_state(provisional)
@@ -809,6 +830,7 @@ class Session:
                         if name in before
                     },
                     "mode_written": mode,
+                    "mode_kept_before": deepcopy(kept_before[0]) if kept_before else None,
                 }
             )
 
@@ -850,13 +872,21 @@ class Session:
             def undone(current: dict[str, Any]) -> dict[str, Any]:
                 # Checked against the state AS STORED at this write, under the
                 # state lock (review R1): a mode another worker set since the
-                # start is never clobbered.
+                # start is never clobbered, in the short-lived state or the kept copy.
+                kept = self._durable.get(self._mode_key())
+                switched = kept is not None and kept.get(_KEPT_START) != run_id
+                if kept is not None and not switched:
+                    kept_before = handle.get("mode_kept_before")
+                    if isinstance(kept_before, dict):
+                        self._durable.put(self._mode_key(), deepcopy(kept_before))
+                    else:
+                        self._durable.forget(self._mode_key())
                 if current.get("mode") != written_mode or current.get(_MODE_PROVISIONAL) != run_id:
                     return current
                 for name in ("mode", "mode_kept", _MODE_PROVISIONAL, _MODE_PRIOR):
                     current.pop(name, None)
                 mode_before = handle.get("mode_before")
-                if isinstance(mode_before, dict):
+                if isinstance(mode_before, dict) and not switched:
                     current.update(deepcopy(mode_before))
                 return current
 
@@ -996,9 +1026,22 @@ class Session:
                     for name, value in run.items()
                     if name not in (_PROVISIONAL, _PREVIOUS)
                 }
+            # From here on the start's mode is the session's, in both copies. One
+            # another process switched to since stands.
+            kept = self._durable.get(self._mode_key())
+            begun = kept.get(_KEPT_START_MODE) if kept is not None else None
+            ours = kept is not None and kept.get(_KEPT_START) == run_id
+            if ours and isinstance(begun, str):
+                self._keep_mode(begun)
             if state.get(_MODE_PROVISIONAL) == run_id:
                 state.pop(_MODE_PROVISIONAL, None)
                 state.pop(_MODE_PRIOR, None)
+                if kept is None and isinstance(state.get("mode"), str):
+                    self._keep_mode(state["mode"])
+                if kept is None or ours:
+                    state["mode_kept"] = state.get("mode")
+                else:
+                    state.pop("mode", None)
             return state
 
         self._update_state(confirmed)
@@ -1641,9 +1684,21 @@ _PLAN_STEPS = "plan_steps"
 _MODE_PROVISIONAL = "mode_provisional"
 _MODE_PRIOR = "mode_prior"
 
+#: Beside the mode in the kept copy: the run id of a runner start and the mode it
+#: starts its child in. Whoever writes the kept copy for another reason drops both.
+_KEPT_START = "start"
+_KEPT_START_MODE = "start_mode"
+
+#: The kept copy of a session with no mode.
+_FORGOTTEN: dict[str, Any] = {"mode": None, "forgotten": True}
+
 #: The code a runner start is refused with when a turn on the child still
 #: holds steps from its delegation count.
 CHILD_TURN_LIVE = "child_turn_live"
+
+
+def _is_run_id(value: object) -> TypeGuard[str]:
+    return type(value) is str and value != ""
 
 
 def _whole(value: object) -> bool:
