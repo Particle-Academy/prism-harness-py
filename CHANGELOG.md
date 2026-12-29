@@ -92,6 +92,14 @@
 
 ### Changed
 
+- **BREAKING CHANGE:** an approved call that a plan's step asked for does not
+  start once that plan was cancelled or replaced, also one a subagent of the step
+  asked for. The model reads "Not run: the plan this call was proposed under was
+  cancelled." or "... is no longer active.", and an approval given after that is
+  refused with `approval_not_pending`. Only questions stored by this version name
+  their plan: one an earlier version stored is acted on as before. A turn that is
+  running when you cancel the plan goes on; cancel the ledger of its `RunContext`
+  to stop it.
 - **BREAKING CHANGE:** a model reply that gives two of its calls the same id is
   refused with the new error code `duplicate_tool_call_id`, two identical calls
   included. None of its calls runs, nobody is asked, and nothing of the reply is

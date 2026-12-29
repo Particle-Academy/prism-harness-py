@@ -568,8 +568,8 @@ def _as_read(entries: Sequence[ThreadMessage]) -> tuple[list[dict[str, Any]], li
 #: The harness's own keys on an assistant row: read as ABSENT on a row the
 #: harness did not write (G-387 round 16, ONE TRUST SIGNAL), as the
 #: reference reads them; and the keys only this port's paused row carries
-#: (the binding, the agent's spend, the run tree, the plan ledger and the
-#: tool scope), which no host row may lend a resume either.
+#: (the binding, the agent's spend, the run tree, the plan ledger, the
+#: plan steps and the tool scope), which no host row may lend a resume either.
 _STEP_MARKS = (
     "harness_steps_used",
     "harness_steps_left",
@@ -577,6 +577,7 @@ _STEP_MARKS = (
     "harness_agent_spend",
     "harness_tree",
     "harness_plan_ledger",
+    "harness_asked_for_plan",
     "harness_tool_names",
 )
 

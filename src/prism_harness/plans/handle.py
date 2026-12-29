@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from prism_harness.errors import HarnessError
+from prism_harness.plan_steps import advancing
 from prism_harness.plans import budget, machine, view
 from prism_harness.plans.refusal import PlanRefused
 
@@ -142,13 +143,15 @@ class PlanHandle:
         """
         release = self._session.hold_plan_lock(self._lock_ttl())
         try:
-            outcome, step = self._prepare()
-            if step is None:
+            outcome, claimed = self._prepare()
+            if claimed is None:
                 return outcome
+            plan_id, step = claimed
             # This turn, and only this one, is the step's own (G-366).
             serving = self._plans.serving_step(self._session)
             try:
-                response = self._runtime.send(self._session, _prompt(step), context=context)
+                with advancing(self._session.key(), plan_id, step["id"]):
+                    response = self._runtime.send(self._session, _prompt(step), context=context)
             except HarnessError as error:
                 stopped = (
                     self._stopped_on_budget()
@@ -224,16 +227,25 @@ class PlanHandle:
         return PlanSnapshot(plan)
 
     def cancel(self, actor: str) -> PlanSnapshot:
-        """The host stops the plan: every open step is skipped."""
+        """The host stops the plan: every open step is skipped, and a call one of
+        its steps asked for that has not started never runs, also when a person
+        approved it. A turn that is running goes on, calls that need nobody
+        included. To stop that turn, cancel the ledger of the ``RunContext`` you
+        handed :meth:`advance`."""
         _actor(actor)
         plan = self._plans.mutate(
             self._session, lambda current: machine.cancel(current, self._plans.now())
         )
         if plan is None:
             raise PlanRefused("plan.not_live")
+        # The plan is stored as cancelled, so none of them can start from here on.
+        # What the model reads of them is stored now, or by the next turn.
+        self._runtime._end_calls_of_a_stopped_plan(self._session)
         return PlanSnapshot(plan)
 
-    def _prepare(self) -> tuple[AdvanceOutcome, dict[str, Any] | None]:
+    def _prepare(self) -> tuple[AdvanceOutcome, tuple[str, dict[str, Any]] | None]:
+        """What this advance comes to, and the plan's id and the step it claimed
+        when a turn is to run."""
         plan = self._plans.reconciled(self._session)
         if plan is None:
             return AdvanceOutcome("not_active", None), None
@@ -271,7 +283,7 @@ class PlanHandle:
         self._plans.write(self._session, claimed, following["revision"])
         for step in claimed["steps"]:
             if step["id"] == value:
-                return AdvanceOutcome("ran", "active", value), step
+                return AdvanceOutcome("ran", "active", value), (claimed["id"], step)
         raise PlanRefused("plan.conflict")
 
     def _stopped_on_budget(self) -> AdvanceOutcome | None:

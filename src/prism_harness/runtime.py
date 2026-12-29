@@ -43,6 +43,18 @@ from prism_harness.plain import (
     exact_text,
     stored_form,
 )
+from prism_harness.plan_steps import (
+    ASKED_FOR_PLAN,
+    claimed_steps,
+    live_steps,
+    plan_steps_of,
+    plan_stopped,
+    plan_stopped_in,
+    resumed_steps,
+    standing_steps,
+    working_for,
+    works_for,
+)
 from prism_harness.plans import budget as plan_budget
 from prism_harness.plans.refusal import PlanRefused
 from prism_harness.plans.service import Plans
@@ -104,6 +116,8 @@ from prism_harness.thread_rows import (
     UNUSABLE_ARGUMENTS_RECORD,
     UNWRITABLE_RESULT,
     ToolCallInput,
+    _asking_steps,
+    _has_started,
     _standing_decisions,
     ambiguous_calls,
     approval_run_steps,
@@ -785,7 +799,10 @@ class AgentRuntime:
                 # end that call or carry it out in its place, so it is refused at
                 # once and stores nothing: the yes stays for the outer run.
                 raise HarnessError.session_locked(session.key(), 0)
-            return self._run_turn(session, prompt, tool_names, context, additional_content, schema)
+            with working_for(self._plan_steps_for(session, prompt, context)):
+                return self._run_turn(
+                    session, prompt, tool_names, context, additional_content, schema
+                )
 
     def offers_now(self, session: Session) -> frozenset[str]:
         """The names of the tools ``session``'s offer holds now, as a turn
@@ -1410,6 +1427,7 @@ class AgentRuntime:
                     refs,
                     mode.name,
                     recheck,
+                    works_for(),
                 )
         except HarnessError as error:
             self._trees.release_start(session, member, run_id)
@@ -1875,6 +1893,10 @@ class AgentRuntime:
             row["tool_calls"] = sealed["tool_calls"]
             if requests:
                 row["harness_tool_names"] = [tool.name for tool in offered]
+                # The plan steps these questions are asked for: once their plan is
+                # cancelled or replaced, no answer to them starts a call.
+                if steps := works_for():
+                    row[ASKED_FOR_PLAN] = [dict(step) for step in steps]
                 # The steps this run has used, children included, and what
                 # its allowance leaves (G-387): the facts its resume reads,
                 # from the allowance recorded when it began and what its
@@ -2414,7 +2436,8 @@ class AgentRuntime:
             # Asked by an earlier version about several calls without an id. The
             # model may call again, unless a person refused one of them: it then reads
             # the reason, which may be about either call.
-            asking = next(entry.message for entry in entries if entry.position == step)
+            asking_row = next(entry for entry in entries if entry.position == step)
+            asking = asking_row.message
             asked_row = _row_at(read_rows, held, step)
             deny_only = _only_deniable(asked_row)
             several = several_without_an_id(asking)
@@ -2462,6 +2485,15 @@ class AgentRuntime:
                 call = _stored_call(row)
                 decision = decisions.get(approval_id) if approval_id is not None else None
                 invoked = started = False
+                # Read for each call: a plan can be cancelled while one runs. Where that
+                # cannot be read, the call neither starts nor gets an outcome.
+                plan_ended: str | None = None
+                if decision is None or decision["approved"]:
+                    try:
+                        plan_ended = plan_stopped(live.plan_store(), asking_row)
+                    except Exception as error:  # noqa: BLE001 - raised below, once the rest is stored
+                        failure = error
+                        break
                 event: tuple[type[ToolDenied | ToolApprovalExpired], str] | None = (
                     ToolDenied,
                     "policy",
@@ -2511,6 +2543,8 @@ class AgentRuntime:
                     asked_for = approval_id is not None and not may_have_run
                     said = NOT_OFFERED_RESULT if asked_for else not_run(NOT_OFFERED_RESULT)
                     resolved.append(tool_result_entry(call, said))
+                elif plan_ended is not None:
+                    resolved.append(tool_result_entry(call, plan_ended))
                 elif deny_only and decision is not None and decision["approved"]:
                     # Its step can only be denied: a yes never runs its call.
                     resolved.append(tool_result_entry(call, not_run(UNVERIFIABLE_RESULT)))
@@ -2718,6 +2752,66 @@ class AgentRuntime:
         known = call if _digestible(call.arguments) else replace(call, arguments={})
         self._tool_decision(kind, session, run_id, known, tool, decided_by)
 
+    def _end_calls_of_a_stopped_plan(self, session: Session) -> None:
+        """Store what the waiting calls of the newest step read, when the plan they
+        were asked for was cancelled: they never start. A call that started, or
+        that a person refused, keeps what is true of it. Where this cannot be
+        stored, the next turn does it before it reads the conversation."""
+        ended: list[ToolCallInput] = []
+
+        def outcomes(entries: list[ThreadMessage]) -> list[dict[str, Any]]:
+            ended.clear()
+            work = self._unresolved(entries, mode)
+            if work is None:
+                return []
+            calls, _, decisions, approval_ids, _, _, repeated, step = work
+            asking = next(entry for entry in entries if entry.position == step)
+            said = plan_stopped(session.plan_store(), asking)
+            if said is None or repeated:
+                return []
+            for row, approval_id in zip(calls, approval_ids, strict=True):
+                decision = decisions.get(approval_id) if approval_id is not None else None
+                if approval_id is not None and (decision is None or decision["approved"]):
+                    ended.append(_stored_call(row))
+            if not ended:
+                return []
+            results = [tool_result_entry(call, said) for call in ended]
+            return [{**tool_result_row(results), ANSWERS_STEP: {"position": step}}]
+
+        try:
+            with outside_any_start():
+                mode = self._modes.for_agent(session.agent).resolve(session.mode())
+                run = session.run()
+                run_id = run["id"] if run else ""
+                session.thread()._append(outcomes, run_id or None, _BY_HARNESS)
+            for call in ended:
+                self._tell(ToolDenied, session, run_id, call, None, "policy")
+        except Exception as problem:  # noqa: BLE001 - the plan is cancelled either way
+            logging.getLogger(__name__).warning(
+                "The calls of a cancelled plan are ended by the next turn: %s.",
+                class_label(problem),
+            )
+
+    def _plan_steps_for(
+        self, session: Session, prompt: str, context: RunContext | None
+    ) -> list[dict[str, str]]:
+        """The plan steps the turn that begins works for: the one advance() claimed
+        for it, those its paused questions were asked for when it brings no new
+        message, and those of the turn that starts this subagent. A turn on a
+        subagent that the runner did not start works for the steps the subagent
+        was started for while their plan is live. An ordinary turn works for none,
+        and so does one that begins after the plan was cancelled: what it asks is
+        asked with that known."""
+        if self._trees.context_kind(context) == "runner":
+            return works_for()
+        store = session.plan_store()
+        steps = claimed_steps(session.key())
+        if prompt == "":
+            steps += standing_steps(store, resumed_steps(session.thread().rows()))
+        if self._plans.enabled():
+            steps += live_steps(store, session.child_plan_steps())
+        return [step for place, step in enumerate(steps) if step not in steps[:place]]
+
     @staticmethod
     def _replaced(
         messages: list[ThreadMessage], mode: AgentMode
@@ -2863,9 +2957,10 @@ class AgentRuntime:
             return tool_result_entry(call, _not_available(call.name)), False, False, "policy"
         refusal, by, arguments = NOT_OPEN, "policy", _for_the_tool(call)
         tool, allowed = (None, None) if arguments is None else _ask_the_policy(offered, call)
+        steps: list[dict[str, str]] = []
 
         def start(messages: list[ThreadMessage]) -> dict[str, Any] | None:
-            nonlocal refusal, by
+            nonlocal refusal, by, steps
             if run.ledger._stopped(run.budget):
                 raise _RunStopped
             if (step, call.id, call.name) in started_calls(messages) or not is_open(
@@ -2915,13 +3010,20 @@ class AgentRuntime:
             if not allowed:
                 refusal = f"Not run: this call to {call.name} is not authorized."
                 return None
+            # Last, so that a plan cancelled before this start is stored stops the call.
+            if said := plan_stopped(live.plan_store(), messages[at]):
+                refusal = said
+                return None
+            steps = plan_steps_of(messages[at])
             return started_row(call.id, call.name, approval_id, step)
 
         recorded = cls._start_call(live.thread(), start, run_id)
         if not recorded or arguments is None or tool is None:
             return tool_result_entry(call, refusal), False, False, by
         tells()
-        return (*cls._run_approved(tool, call, arguments), True, "person")
+        # A subagent it starts works for the plan steps this call was asked for.
+        with working_for(steps):
+            return (*cls._run_approved(tool, call, arguments), True, "person")
 
     @staticmethod
     def _start_call(
@@ -3319,8 +3421,13 @@ def _decidable(session: Session, rows: Sequence[Mapping[str, Any]]) -> bool:
     """Whether a decision on the session's pending approval would be accepted
     (the answerability rule, :func:`assert_decidable`). Only the rule's own
     answers make it unanswerable: a read that raises is not an answer, and
-    propagates, so the start it decides fails closed (G-387)."""
-    return _unanswerable(session, rows) is None
+    propagates, so the start it decides fails closed (G-387). One that a plan
+    asked for which was cancelled or replaced is not answerable either: no yes
+    starts its call."""
+    if _unanswerable(session, rows) is not None:
+        return False
+    waiting = paused_approval_row(rows)
+    return waiting is None or plan_stopped_in(session.plan_store(), waiting) is None
 
 
 def _time_spent(run: RunContext) -> bool:
@@ -3398,6 +3505,14 @@ def record_approval(
                 refusal = error
         if refusal is not None and not taken:
             raise refusal
+        asker = _asking_steps(entries).get(approval_id) if approved else None
+        if (
+            asker is not None
+            and not _has_started(entries, approval_id)
+            and plan_stopped(session.plan_store(), asker) is not None
+        ):
+            # Its plan was cancelled or replaced, so this yes would start nothing.
+            raise HarnessError.approval_of_a_stopped_plan(approval_id)
         if taken:
             # A decision the resuming turn could not act on at all is refused
             # too: a child with no saved binding, or one too deep to run.

@@ -21,6 +21,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from prism_harness.events import HarnessEvents, PlanBudgetExhausted, PlanUpdated
+from prism_harness.plan_steps import plan_key as _key
 from prism_harness.plans import budget, machine, view
 from prism_harness.plans.ids import PlanIds
 from prism_harness.plans.limits import PlanLimits
@@ -603,10 +604,6 @@ class Plans:
                 handed += 1
         store.put(HEARTBEAT_KEY, {"at": now})
         return handed
-
-
-def _key(session_key: str) -> str:
-    return f"{session_key}:plan"
 
 
 def _budget_key(session_key: str) -> str:

@@ -29,6 +29,7 @@ from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from typing import Any
 
+from prism_harness.plan_steps import LIVE
 from prism_harness.plans import text as plan_text
 from prism_harness.plans import view
 from prism_harness.plans.ids import PlanIds, is_step_id
@@ -74,7 +75,6 @@ CHANGE = "plan_propose_change"
 #: Every plan tool name. A pending approval for one of these never holds an agent step.
 TOOLS = (DRAFT, COMPLETE, PAUSE, CHANGE)
 
-LIVE = ("proposed", "active", "waiting", "blocked")
 TERMINAL = ("done", "failed", "skipped")
 
 

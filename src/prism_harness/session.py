@@ -18,6 +18,7 @@ from typing import Any, Protocol, TypeVar
 from prism_harness.address import ParticipantRef, SessionAddress
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
 from prism_harness.errors import HarnessError
+from prism_harness.plan_steps import read_steps
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
 from prism_harness.thread import _CONCURRENT, _LEASES, Thread, _put_fenced, _under_lease
@@ -486,6 +487,17 @@ class Session:
             "plan_ledger": _stored_pair(refs.get("plan_ledger"), "session", "plan"),
         }
 
+    def child_plan_steps(self) -> list[dict[str, str]]:
+        """The plan steps the turn worked for that last started this child; none
+        when it worked for none. Internal: read for a turn the runner did not start."""
+        stored = self._durable.get(self._child_key())
+        refs = (
+            stored.get(_CONFIRMED_REFS)
+            if isinstance(stored, dict) and not self._confirmed(stored)
+            else self._child_field("child_refs")
+        )
+        return read_steps(refs.get(_PLAN_STEPS)) if isinstance(refs, dict) else []
+
     def child_binding(self) -> dict[str, Any] | None:
         """The provider and model binding the subagent runner gave this
         session's child runs, as stored (``ChildBinding.to_row()``), or None
@@ -684,6 +696,7 @@ class Session:
         refs: dict[str, dict[str, str] | None],
         mode: str | None = None,
         recheck: Callable[[], None] | None = None,
+        plan_steps: Sequence[Mapping[str, str]] = (),
     ) -> dict[str, Any]:
         """A runner start's child records, in ONE locked write (G-387 start
         gate): a fresh delegation count with this run holding ``steps``, the
@@ -745,16 +758,21 @@ class Session:
                 # Everything here is ABSENT to every reader until this run's
                 # task row is in the thread (G-387 round 9).
                 _PROVISIONAL: run_id,
-                _CONFIRMED_REFS: _refs_pair(confirmed_refs),
+                _CONFIRMED_REFS: _with_plan_steps(
+                    _refs_pair(confirmed_refs), _plan_steps_in(confirmed_refs)
+                ),
                 "child_binding": deepcopy(binding),
                 "child_depth": depth,
                 "child_ceiling": ceiling,
-                "child_refs": {
-                    "tree": None if refs.get("tree") is None else dict(refs["tree"] or {}),
-                    "plan_ledger": None
-                    if refs.get("plan_ledger") is None
-                    else dict(refs["plan_ledger"] or {}),
-                },
+                "child_refs": _with_plan_steps(
+                    {
+                        "tree": None if refs.get("tree") is None else dict(refs["tree"] or {}),
+                        "plan_ledger": None
+                        if refs.get("plan_ledger") is None
+                        else dict(refs["plan_ledger"] or {}),
+                    },
+                    plan_steps,
+                ),
             }
             before: dict[str, Any] = {}
             self._durable.put(key, written)
@@ -1580,6 +1598,19 @@ def _refs_pair(value: object) -> dict[str, dict[str, str] | None]:
     }
 
 
+def _plan_steps_in(refs: object) -> list[dict[str, str]]:
+    """The plan steps saved beside a child's refs."""
+    return read_steps(refs.get(_PLAN_STEPS)) if isinstance(refs, dict) else []
+
+
+def _with_plan_steps(
+    refs: Mapping[str, Any], plan_steps: Sequence[Mapping[str, str]]
+) -> dict[str, Any]:
+    """A child's refs with the plan steps it was started for, when there are any."""
+    steps = [dict(step) for step in plan_steps]
+    return {**refs, _PLAN_STEPS: steps} if steps else dict(refs)
+
+
 def _stored_pair(value: object, first: str, second: str) -> dict[str, str] | None:
     """A saved run tree or plan budget reference; None when absent or malformed."""
     if not isinstance(value, dict):
@@ -1601,6 +1632,9 @@ _PREVIOUS = "previous"
 #: Beside a provisional child record: the run tree and plan budget refs it
 #: replaced that were CONFIRMED, read meanwhile (G-387 round 10).
 _CONFIRMED_REFS = "confirmed_refs"
+
+#: Beside the refs of a child: the plan steps the turn worked for that started it.
+_PLAN_STEPS = "plan_steps"
 
 #: Beside a mode a runner start wrote: its run id, and the mode a reader saw
 #: before it, read until the task row exists (G-387 round 10).

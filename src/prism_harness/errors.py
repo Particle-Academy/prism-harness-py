@@ -453,6 +453,14 @@ class HarnessError(Exception):
         )
 
     @classmethod
+    def approval_of_a_stopped_plan(cls, approval_id: str) -> HarnessError:
+        return cls(
+            ErrorCode.APPROVAL_NOT_PENDING,
+            f"The approval [{approval_id}] is not pending: the plan its call was proposed under "
+            "is no longer active, so approving it is not recorded and runs nothing.",
+        )
+
+    @classmethod
     def approval_started(cls, approval_id: str) -> HarnessError:
         return cls(
             ErrorCode.APPROVAL_NOT_PENDING,
