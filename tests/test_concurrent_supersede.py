@@ -211,6 +211,33 @@ def test_pr2_a_new_message_while_the_approved_call_runs_is_refused_and_stores_no
     assert world.ran_with == [("echo", {"n": 1})]
 
 
+def test_a_new_message_behind_a_row_of_the_application_is_refused_while_the_approved_call_runs() -> (
+    None
+):
+    world = Hooked()
+    approved_and_parked(world)
+    other = other_worker(world)
+    refused: dict[str, Any] = {}
+
+    def during() -> None:
+        world.root().thread().record([dict(HOST_ROWS["user"])])
+        sender, found = in_thread(lambda: other.runtime.send(other.root(), "A new message."))
+        sender.start()
+        sender.join(BOUND)
+        refused.update(found)
+
+    world.during = during
+    world.text("A answer.")
+    world.fresh().runtime.send(world.root(), "")
+    assert world.ran_with == [("echo", {"n": 1})]
+    assert isinstance(refused.get("error"), HarnessError), refused
+    assert refused["error"].code == "run_live"
+    assert other.requests == []
+    stored = str(rows(world.fresh().root()))
+    assert "A later message." in stored and "A new message." not in stored
+    assert outcomes(world.root(), 1) == ["echo:1"]
+
+
 # -- PR1: a host row while the approved call runs ---------------------------------
 
 HOST_ROWS: dict[str, dict[str, Any]] = {

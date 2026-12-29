@@ -30,6 +30,7 @@ from prism_harness.thread_rows import (
     REPLACED_STEP,
     SUPERSEDING,
     UNREADABLE_ENTRY,
+    approved_call_started,
     last_step_superseded,
     open_calls,
     rows_under_own_ids,
@@ -546,11 +547,14 @@ class Thread:
 def _assert_nothing_open(entries: list[ThreadMessage]) -> None:
     """A row written beside another run that is still live must not move the
     conversation past a step whose calls are still open: refused, and the step's
-    question and its answer stay for the run they belong to."""
-    if last_step_superseded(entries):
-        return
+    question and its answer stay for the run they belong to. A call a person approved
+    counts while it runs, also behind a row of the application."""
     position = step_position(entries)
-    if position and open_calls(entries, position):
+    if not position:
+        return
+    if approved_call_started(entries, position) or (
+        not last_step_superseded(entries) and open_calls(entries, position)
+    ):
         raise HarnessError.run_live()
 
 

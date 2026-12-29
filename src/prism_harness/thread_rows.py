@@ -2470,6 +2470,20 @@ def open_calls(entries: Sequence[StoredRow], position: int) -> list[tuple[str, s
     ]
 
 
+def approved_call_started(entries: Sequence[StoredRow], position: int) -> bool:
+    """Whether a call of the step at ``position`` that asked a person has started and
+    has no result: it may still be running."""
+    steps, _ = _thread_steps(entries)
+    at = next(i for i, (step, _, _) in enumerate(steps) if step == position)
+    assistant, paired = steps[at][1], _paired(steps)[at]
+    started = started_calls(entries)
+    calls = assistant["tool_calls"]
+    return any(
+        index not in paired and (position, calls[index]["id"], calls[index]["name"]) in started
+        for index in asked_calls(assistant, paired)
+    )
+
+
 def refusal_not_stored(
     entries: Sequence[StoredRow], position: int, refusal: Mapping[str, Any]
 ) -> bool:
