@@ -979,6 +979,9 @@ application's decision: authorize first, and pass the person as `actor`.
 `cancel()` ends the plan. A turn that is already running goes on to its end, and
 its calls that need no approval still run. To stop that turn too, hand
 `advance()` a `RunContext` of your own and call `context.ledger.cancel()`.
+A plan with a shared budget takes no `RunContext`, so a turn of such a plan that
+is already running cannot be stopped from outside; its calls that need no
+approval still run.
 
 An approved call that a plan's step asked for does not start once that plan was
 cancelled or replaced. The model reads that, and an approval given later is

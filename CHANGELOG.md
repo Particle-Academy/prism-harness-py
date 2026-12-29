@@ -99,7 +99,8 @@
   refused with `approval_not_pending`. Only questions stored by this version name
   their plan: one an earlier version stored is acted on as before. A turn that is
   running when you cancel the plan goes on; cancel the ledger of its `RunContext`
-  to stop it.
+  to stop it. A plan with a shared budget takes no `RunContext`, so its running
+  turn cannot be stopped from outside.
 - **BREAKING CHANGE:** a model reply that gives two of its calls the same id is
   refused with the new error code `duplicate_tool_call_id`, two identical calls
   included. None of its calls runs, nobody is asked, and nothing of the reply is

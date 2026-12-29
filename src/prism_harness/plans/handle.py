@@ -231,7 +231,9 @@ class PlanHandle:
         its steps asked for that has not started never runs, also when a person
         approved it. A turn that is running goes on, calls that need nobody
         included. To stop that turn, cancel the ledger of the ``RunContext`` you
-        handed :meth:`advance`."""
+        handed :meth:`advance`. A plan with a shared budget takes no ``RunContext``,
+        so a turn of such a plan that is already running cannot be stopped from
+        outside; its calls that need no approval still run."""
         _actor(actor)
         plan = self._plans.mutate(
             self._session, lambda current: machine.cancel(current, self._plans.now())

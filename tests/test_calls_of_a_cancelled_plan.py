@@ -393,11 +393,15 @@ def test_a_call_of_an_ordinary_turn_runs(asked: str) -> None:
         # A turn that begins now knows of the cancel, with a message or without one.
         trip.calls(("weather", {"city": "Rome"}))
         trip.runtime.send(trip.session, "How is Rome?" if asked == "after-the-cancel" else "")
+    assert trip.ran == []
     [approval] = pending(trip)
     record_approval(trip.session, approval, True)
 
     assert trip.goes_on()[-1] == "Sunny"
     assert trip.ran == ["weather"]
+    # The call of the cancelled plan has the outcome it had, and only that one.
+    ended = [] if asked == "beside-the-plan" else [CANCELLED]
+    assert [text for text in outcomes(trip.session) if text != "Sunny"] == ended
 
 
 def test_a_call_of_the_next_plan_runs() -> None:
