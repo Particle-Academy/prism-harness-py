@@ -95,7 +95,9 @@ class SessionStore(Protocol):
 
         A read inside ``with_lock`` must give the newest committed value. A store
         on a database reads it so that a transaction begun earlier does not hand
-        back an older one.
+        back an older one. What was written there must stay written: inside a
+        transaction of the application that is rolled back later, a stored start
+        of a call would be lost.
 
         Returns the callback's value. Raises :class:`HarnessError` with code
         ``session_locked`` if the lock cannot be acquired within
