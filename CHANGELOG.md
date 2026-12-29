@@ -92,6 +92,14 @@
 
 ### Changed
 
+- **BREAKING CHANGE:** a model reply that gives two of its calls the same id is
+  refused with the new error code `duplicate_tool_call_id`, two identical calls
+  included. None of its calls runs, nobody is asked, and nothing of the reply is
+  stored; the next message is taken as usual. 0.5.5 ran two such calls when
+  neither needed approval, and an identical one once. Only a model client of your
+  own can hand over such a reply: prism-ai-core 0.13.0 refuses it. If yours
+  numbers the calls itself, give every call of a reply an id of its own. Steps
+  already stored with such ids are read as before.
 - A mode, or a send's own tool list, that names a tool no source supplies
   now offers the tools that are supplied, as the reference does. It raised
   `HarnessError` coded `tool_not_available` before. Inside an agent

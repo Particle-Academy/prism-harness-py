@@ -60,6 +60,9 @@ class ErrorCode(str, Enum):
     BUDGET_UNPRICED = "budget_unpriced"
     #: A failed model step is terminal and cannot authorize tool execution.
     MODEL_STEP_FAILED = "model_step_failed"
+    #: A model reply gave two of its tool calls one id: refused before any of them
+    #: runs, and nothing of the reply is stored.
+    DUPLICATE_TOOL_CALL_ID = "duplicate_tool_call_id"
     #: A stored payload could not be mapped back into a value object.
     UNMAPPABLE_CONTENT = "unmappable_content"
     #: A model's reply does not say which model made its tool calls.
@@ -297,6 +300,16 @@ class HarnessError(Exception):
             ErrorCode.MODEL_STEP_FAILED,
             f"Model step failed: {finish_reason}.",
             finish_reason=finish_reason,
+        )
+
+    @classmethod
+    def duplicate_tool_call_id(cls) -> HarnessError:
+        """A reply whose tool calls repeat an id, two identical calls included. A
+        call without an id repeats none."""
+        return cls(
+            ErrorCode.DUPLICATE_TOOL_CALL_ID,
+            "A provider step gave two of its tool calls the same id, so the step was refused "
+            "and nothing of the step was stored.",
         )
 
     @classmethod

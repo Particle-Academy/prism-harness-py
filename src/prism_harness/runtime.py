@@ -1771,6 +1771,14 @@ class AgentRuntime:
                     self._assert_document(schema, response)
                 return self._finish(session, run_id, called, finish_reason, text, run, None)
 
+            # Two calls under one id: no result and no answer could say whose it is.
+            # The whole reply is refused before any of it is stored, asked or run. A
+            # call without an id shares none, and a reply that failed runs nothing.
+            if finish_reason not in ("error", "unknown"):
+                ids = [call.id for call in received if not is_empty(call.id)]
+                if len(set(ids)) != len(ids):
+                    raise HarnessError.duplicate_tool_call_id()
+
             # A call without a name names no tool, so no person can decide it. The
             # whole reply is refused before any of it is stored, asked or run.
             for unnamed in received:

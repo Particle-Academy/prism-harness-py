@@ -574,6 +574,11 @@ The step, cost, and assistant response are recorded before the error is raised.
 Tools requested by that response are refused, with no pending approval authority,
 so approving or resuming later cannot execute them. A new turn can still be sent.
 
+A reply that gives two of its calls the same id, two identical calls included,
+ends the run with `duplicate_tool_call_id`. None of its calls runs, nobody is
+asked, and nothing of the reply is stored. A step already stored with such ids
+is read as described under [Approvals](#approvals).
+
 When an error ends a turn after tool calls were started,
 `getattr(error, "harness_started_calls", "")` names them. From Python 3.11 it is
 also a note, so a traceback shows it.
@@ -637,7 +642,7 @@ number, counts for that question.
 
 Each call is decided by its own approval:
 
-- **A call whose answer is not clear does not run.** If the paused step holds
+- **A call whose answer is not clear does not run.** If a stored step holds
   two tool calls with the same call id, none of its approval-gated calls runs,
   whatever was decided. Each gets `Tool call was not run because another call in
   this step has the same id`. A call also does not run when it is not clear
@@ -903,8 +908,8 @@ raises a `HarnessError` coded `approval_not_pending` for an approval id the run
 never issued, and writes nothing, so a made-up id cannot cancel a real one. The
 same decision sent again raises no error and writes nothing.
 
-Each call is decided by its own approval. When a step's tool call ids repeat
-(some providers reuse one id within a response; an empty id counts), the step
+Each call is decided by its own approval. When a stored step's tool call ids
+repeat (an application, or an earlier version, can have stored one), the step
 cannot say which decision answers which call: none of its gated calls runs,
 each is answered "Tool call was not run because another call in this step has
 the same id". Which call a result answers is matched by position, so a gated
