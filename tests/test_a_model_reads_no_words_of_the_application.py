@@ -112,8 +112,7 @@ def test_a_subagent_that_stopped_early(tmp_path: Path) -> None:
 def test_control_a_spent_budget_is_still_named(tmp_path: Path) -> None:
     text, _ = read_after(tmp_path, None, steps=2)
     assert text == (
-        "The [researcher] subagent stopped early: step budget exhausted (2 of 2 used). "
-        "Partial answer: So far."
+        "The [researcher] subagent stopped early: step budget exhausted. Partial answer: So far."
     )
 
 

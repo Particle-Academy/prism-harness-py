@@ -549,5 +549,10 @@ def test_a_handler_return_that_cannot_be_serialised_fails_the_call(value: Any) -
         if row.get("type") == "tool_result"
         for entry in row["tool_results"]
     ]
-    assert outcomes == ["The tool's result could not be serialised, so it was not recorded."]
+    assert outcomes == [
+        (
+            "The tool ran, but its result could not be written as JSON, so it is not shown. "
+            "Running it again may repeat what it did."
+        )
+    ]
     assert "SECRET-STORED" not in json.dumps(rows)

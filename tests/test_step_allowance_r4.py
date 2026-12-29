@@ -138,7 +138,7 @@ def test_a_host_context_with_a_forged_fractional_max_steps_is_framed() -> None:
     world.tool_context = forged
     world.fresh()
     following = delegate_in_a_turn(world)
-    assert "did not run: TypeError" in following
+    assert "did not run: ValueError" in following
     assert "The tool failed" not in following
     assert child_requests(world) == 0
 
