@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -211,12 +212,21 @@ def results(directory: Path) -> list[Any]:
     return [entry["result"] for row in rows(directory) for entry in row.get("tool_results") or []]
 
 
+#: How the process of a turn ends that no longer holds the lock on its session.
+LOCK_LOST = 7
+
+
 def _continue(directory: str, kind: type[FileSessionStore], ready: Any) -> None:
     session = conversation(kind(directory))
     client = runtime(Path(directory))
     if ready is not None:
         ready.wait(60)
-    client.send(session, "next")
+    try:
+        client.send(session, "next")
+    except HarnessError as error:
+        if error.code != "session_lock_lost":
+            raise
+        sys.exit(LOCK_LOST)
 
 
 def worker(directory: Path, kind: type[FileSessionStore], ready: Any = None) -> Any:
@@ -238,7 +248,8 @@ def test_two_turns_that_resume_one_approval(tmp_path: Path) -> None:
         for process in both:
             process.join(90)
 
-        assert [process.exitcode for process in both] == [0, 0]
+        # The lock keeps nobody out here, so one of them can find that it lost it.
+        assert sorted(process.exitcode or 0 for process in both) in ([0, 0], [0, LOCK_LOST])
         assert (starts(directory), paid(directory)) == (1, 1)
         read_open.append(len(list(directory.glob("read-open-*.txt"))))
     # Both turns read the call while it was open, in at least one round.
