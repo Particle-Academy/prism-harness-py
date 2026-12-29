@@ -369,10 +369,16 @@ def test_a_run_state_key_on_a_host_step_changes_nothing(key: str, which_run: str
     HOST step, with no run id, the session's prior run id, or another's,
     resumes exactly as the same step without it (the tools offered, the
     provider and model, what ran, the finish), and is laundered onto no row
-    the harness writes. The flagged control shows the key would act."""
+    the harness writes. One key is read: the tool names an application stored
+    with its step bound what that resume offers. They run nothing by
+    themselves: only the approved call ran. The flagged control shows the key
+    would act."""
     control = _host_step_resume(None, which_run, False)
     host = _host_step_resume(key, which_run, False)
-    assert host == {**control, "laundered": []}
+    expected = {**control, "laundered": []}
+    if key == "harness_tool_names":
+        expected["tools"] = [sorted(HOST_KEYS[key])]
+    assert host == expected
     if key == "harness_tool_names":
         forced = _host_step_resume(key, which_run, True)
         assert forced["tools"] != control["tools"]
