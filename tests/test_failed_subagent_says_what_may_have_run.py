@@ -1,7 +1,8 @@
 """What a parent reads of a subagent that failed: whether a call of it may have run.
 
 The model is scripted. Judged on the tool's own run count and the text the
-parent's tool call gets back; the application finds the error on the child's run.
+parent's tool call gets back; the application finds the class of the error on the
+child's run.
 """
 
 from __future__ import annotations
@@ -35,7 +36,8 @@ from prism_harness import (
 )
 
 MAY_HAVE_RUN = "The [researcher] subagent failed. Calls it made may have run."
-NO_CALL = "The [researcher] subagent failed before it made a call."
+NO_CALL = "The [researcher] subagent did not run: RuntimeError."
+RUN_FAILED = "RuntimeError: the run failed."
 
 
 def modes(asks: bool) -> ModeRegistry:
@@ -140,11 +142,11 @@ def test_a_subagent_that_failed_after_a_call_says_its_calls_may_have_run() -> No
 
     assert tree.ask() == MAY_HAVE_RUN
     assert tree.pay.ran == 1
-    # The application finds the error itself on the child's own run.
+    # The application finds the class of the error on the child's own run.
     run = tree.child().run()
     assert run is not None
-    assert (run["status"], run["failure"]) == ("failed", "the provider is down")
-    assert tree.failures() == [(tree.child().key(), "the provider is down")]
+    assert (run["status"], run["failure"]) == ("failed", RUN_FAILED)
+    assert tree.failures() == [(tree.child().key(), RUN_FAILED)]
 
 
 def test_a_subagent_that_failed_before_a_call_says_so() -> None:
@@ -178,11 +180,12 @@ def test_the_application_finds_the_error_of_a_run_that_did_not_begin() -> None:
 
     result = tree.run()
 
-    assert result.to_tool_result() == NO_CALL
+    failure = "HarnessError (mode_not_configured)"
+    assert result.to_tool_result() == f"The [researcher] subagent did not run: {failure}."
     assert [type(event) for event in tree.events] == [RunFailed]
     [event] = tree.events
     assert isinstance(event, RunFailed)
     assert (event.run_id, event.session_key) == (result.run_id, tree.child().key())
-    assert "[child]" in event.failure
+    assert event.failure == failure
     # Nothing began, so no run is stored for it.
     assert tree.child().run() is None

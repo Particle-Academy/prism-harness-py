@@ -1,5 +1,6 @@
 """When a store fails under a subagent or under ``complete_task``, the model reads a
-text of this package. The error itself goes to the events or to the log.
+text of this package. The events name the class of the error, and the log of a task
+source has the error itself.
 """
 
 from __future__ import annotations
@@ -162,7 +163,7 @@ def after_a_subagent(
 @pytest.mark.parametrize(
     ("fails", "text"),
     [
-        ("before", "The [researcher] subagent failed before it made a call."),
+        ("before", "The [researcher] subagent did not run: OSError."),
         ("after-a-call", "The [researcher] subagent failed. Calls it made may have run."),
         (
             "after-a-call-and-when-read-again",
@@ -175,7 +176,7 @@ def test_a_store_that_fails_under_a_subagent(
 ) -> None:
     said, failures = after_a_subagent(tmp_path, fails, monkeypatch)
     assert said == text
-    assert set(failures) == {ERROR}
+    assert failures and set(failures) <= {"OSError", "OSError: the run failed."}
 
 
 def test_control_a_subagent_whose_store_works(

@@ -38,7 +38,7 @@ from prism_harness.resume_rows import call_results, last_tool_step, owned_rows, 
 
 T = TypeVar("T")
 REPEATED = "Tool call was not run because another call in this step has the same id"
-INTERRUPTED = "Tool call was interrupted, it may have run"
+INTERRUPTED = "Tool call has no stored result, it may have run"
 
 
 # -- G-415 (0.5.x #93/#96/#97): a stored "harness" key earns a host row nothing --

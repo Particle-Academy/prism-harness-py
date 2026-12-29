@@ -260,10 +260,29 @@ def test_stores_and_replays_the_rows_the_corpus_records_for_this_port(case: dict
     assert produced == expected
 
 
+#: What Python says of a call that has no stored result has its own words here.
+OWN_TEXT = {
+    "thr-0019",
+    "thr-0030",
+    "thr-0031",
+    "thr-0049",
+    "thr-0050",
+    "thr-0054",
+    "thr-0055",
+    "thr-0056",
+}
+MAY_HAVE_RUN = "Tool call has no stored result, it may have run"
+MAY_HAVE_RUN_ELSEWHERE = "Tool call was interrupted, it may have run"
+
+
 def test_agrees_with_the_reference_and_the_typescript_port_on_every_recorded_row() -> None:
     for case in CORPUS["cases"]:
         if case["id"] in UNRECORDED:
             assert case["agrees"] is False, case["id"]
             continue
-        assert [case["rows"]["ts"], case["rows"]["py"]] == [case["rows"]["php"]] * 2, case["id"]
-        assert case["agrees"] is True, case["id"]
+        own = case["rows"]["py"]
+        if case["id"] in OWN_TEXT:
+            assert MAY_HAVE_RUN in own, case["id"]
+            own = own.replace(MAY_HAVE_RUN, MAY_HAVE_RUN_ELSEWHERE)
+        assert [case["rows"]["ts"], own] == [case["rows"]["php"]] * 2, case["id"]
+        assert case["agrees"] is (case["id"] not in OWN_TEXT), case["id"]
