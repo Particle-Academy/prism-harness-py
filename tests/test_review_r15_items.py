@@ -580,16 +580,15 @@ def test_the_replay_and_the_readers_are_linear_in_the_thread() -> None:
     assert large <= small * 4.5, (small, large)
 
 
-def test_a_4000_row_resume_reads_the_store_a_fixed_number_of_times() -> None:
-    """A resume over a long thread reads the thread document a bounded
-    number of times, whatever its length."""
+def _store_reads_of_a_resume(steps: int) -> int:
+    """How often one resume reads the thread document behind ``steps`` earlier steps."""
     world = Hooked()
     approval = approved_and_parked(world)
     store = FileSessionStore(world.directory)
     key = world.root().thread().key
     document = store.get(key)
     assert document is not None
-    history = _long_thread(1333)
+    history = _long_thread(steps)
     base = len(document["messages"])
     document["messages"] = [
         {"position": i + 1, "message": row, "run_id": None, "recorded_at": "2026-01-01"}
@@ -619,7 +618,15 @@ def test_a_4000_row_resume_reads_the_store_a_fixed_number_of_times() -> None:
         FileSessionStore.get = original  # type: ignore[method-assign]
     assert world.ran_with == [("echo", {"n": 1})]
     assert approval_decisions(world.fresh().root().thread().rows())[approval] is True
-    assert len(gets) <= 12, len(gets)
+    return len(gets)
+
+
+def test_a_4000_row_resume_reads_the_store_a_fixed_number_of_times() -> None:
+    """A resume reads the thread document as often behind 4000 rows as
+    behind three, and at most 13 times. One of them asks, before the run
+    begins, which plan steps the paused question was asked for."""
+    short, long = _store_reads_of_a_resume(1), _store_reads_of_a_resume(1333)
+    assert short == long <= 13, (short, long)
 
 
 # -- 3. a nested park ------------------------------------------------------------
