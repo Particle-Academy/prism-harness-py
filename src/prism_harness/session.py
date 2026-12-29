@@ -17,11 +17,12 @@ from typing import Any, Protocol, TypeGuard, TypeVar
 from prism_harness.address import ParticipantRef, SessionAddress
 from prism_harness.address_index import IndexedSessionStore, StoreAddressIndex, store_lock_rank
 from prism_harness.errors import HarnessError
+from prism_harness.leases import HOLDS, Fence, Hold, holds_on, same_place
 from prism_harness.plan_steps import read_steps
 from prism_harness.scope import as_scope
 from prism_harness.stores.base import SessionStore
 from prism_harness.tasks import DEFAULT_LEASE_SECONDS, StoreTaskSource
-from prism_harness.thread import _CONCURRENT, _LEASES, Thread, _put_fenced, _under_lease
+from prism_harness.thread import Thread, _put_fenced, _under_lease
 
 __all__ = ["Participant", "Session"]
 
@@ -71,9 +72,9 @@ class _TurnLease:
     run_id: str | None = None
 
 
-#: The run leases this context's turns hold, by session key. A nested turn on
+#: The run leases this context's turns hold, the newest last. A nested turn on
 #: the same session (a tool's own send) shares its outer turn's lease.
-_TURN_LEASES: ContextVar[dict[str, _TurnLease]] = ContextVar("_TURN_LEASES", default={})  # noqa: B039
+_TURN_LEASES: ContextVar[tuple[_TurnLease, ...]] = ContextVar("_TURN_LEASES", default=())
 
 
 def renew_turn_leases(run_id: str | None = None) -> None:
@@ -81,7 +82,7 @@ def renew_turn_leases(run_id: str | None = None) -> None:
     and before a tool (G-387 round 18, A10). A lease another worker took
     meanwhile (it lapsed) is left alone: the turn's next fenced write then
     finds it gone (G-414)."""
-    for lease in _TURN_LEASES.get().values():
+    for lease in _TURN_LEASES.get():
         if run_id is not None and lease.run_id is None:
             lease.run_id = run_id
         lease.session._renew_run_lease(lease)
@@ -372,6 +373,7 @@ class Session:
             store,
             f"{self.key()}:thread",
             None if source is None else (lambda: source.offers_now(self)),
+            self,
         )
 
     def _served_by(self, source: OfferSource) -> Session:
@@ -1303,18 +1305,17 @@ class Session:
         refused (it never waits on a running call, G-387 round 15): it runs
         beside the live run, holding no lease, and its write is refused
         ``run_live`` only if it would deny a call of the live run's step
-        (:data:`~prism_harness.thread._CONCURRENT`). A nested turn on the same
+        (:attr:`~prism_harness.leases.Hold.beside`). A nested turn on the same
         session in this context (a tool's own send) shares the outer turn's
         lease. Every write the runtime makes as its own while the lease is
         held is fenced by it."""
-        held = _TURN_LEASES.get()
-        if self.key() in held:
+        if self._turn_lease() is not None:
             yield
             return
         lease = _TurnLease(self, secrets.token_hex(16), max(1, int(ttl_seconds)))
         store = self._lock_store
         key = f"{self.key()}:lease"
-        beside: list[bool] = []
+        beside: list[Mapping[str, Any]] = []
         prior: list[object] = []
 
         def take() -> None:
@@ -1322,19 +1323,20 @@ class Session:
             if _live_lease(current):
                 if not new_message:
                     raise HarnessError.run_live()
-                beside.append(True)
+                beside.append(current or {})
                 return
             prior.append(current)
             store.put(key, _lease_record(lease))
 
         store.with_lock(key, take, 10, 5)
-        thread_key = f"{self.key()}:thread"
         if beside:
-            concurrent = _CONCURRENT.set({**_CONCURRENT.get(), thread_key: True})
+            live = beside[0].get("token")
+            token = live if isinstance(live, str) else None
+            holds = HOLDS.set((*HOLDS.get(), Hold(store, self.key(), token, beside=True)))
             try:
                 yield
             finally:
-                _CONCURRENT.reset(concurrent)
+                HOLDS.reset(holds)
             return
 
         def ours() -> bool:
@@ -1366,14 +1368,13 @@ class Session:
             # lease back as it found it).
             return fenced(write, False)
 
-        leases = _TURN_LEASES.set({**held, self.key(): lease})
-        fences = _LEASES.set(
-            {**_LEASES.get(), thread_key: fence, f"{self.key()}:state": state_fence}
-        )
+        leases = _TURN_LEASES.set((*_TURN_LEASES.get(), lease))
+        fences = {"thread": fence, "state": state_fence}
+        holds = HOLDS.set((*HOLDS.get(), Hold(store, self.key(), lease.token, fences)))
         try:
             yield
         finally:
-            _LEASES.reset(fences)
+            HOLDS.reset(holds)
             _TURN_LEASES.reset(leases)
 
             def drop() -> None:
@@ -1394,17 +1395,28 @@ class Session:
                     "A run lease could not be released; it lapses at its expiry."
                 )
 
-    def _inside_its_own_turn(self) -> bool:
-        """Whether a turn on this session is running in this context. A session of
-        the same key in another store is another session: its turns are its own."""
-        lease = _TURN_LEASES.get().get(self.key())
-        if lease is None:
-            return False
-        if lease.session._lock_store is self._lock_store:
-            return True
-        # Two objects may read one store: the turn's own lease is there then.
-        current = self._lock_store.get(f"{self.key()}:lease")
-        return isinstance(current, dict) and current.get("token") == lease.token
+    def _turn_lease(self) -> _TurnLease | None:
+        """The run lease the turn running on this session in this context holds. A
+        session of the same key in another store is another session."""
+        key = self.key()
+        for lease in reversed(_TURN_LEASES.get()):
+            if lease.session.key() == key and same_place(
+                lease.session._lock_store, lease.token, self._lock_store, key
+            ):
+                return lease
+        return None
+
+    def _beside_a_live_run(self) -> bool:
+        """Whether what this context writes on the session goes beside another live run."""
+        return any(hold.beside for hold in holds_on(self._lock_store, self.key()))
+
+    def _fence(self, what: str) -> Fence | None:
+        """The check a write of the harness of ``what`` (``thread`` or ``state``) runs
+        under: of the newest lease this context holds on the session."""
+        for hold in holds_on(self._lock_store, self.key()):
+            if what in hold.fences:
+                return hold.fences[what]
+        return None
 
     def _renew_run_lease(self, lease: _TurnLease) -> None:
         store = self._lock_store
@@ -1450,7 +1462,7 @@ class Session:
             # that turn its own token stays the fence; for anyone else (a
             # host's decision while the run runs) it is left standing, and
             # what would act on the run's step refuses ``run_live`` itself.
-            mine = _TURN_LEASES.get().get(self.key())
+            mine = self._turn_lease()
 
             def claim() -> str | None:
                 # Under the lease key's lock, as every lease write is (G-472
@@ -1482,20 +1494,13 @@ class Session:
 
                 return self._lock_store.with_lock(lease_key, checked, 10, 5)
 
-            entered = _LEASES.set(
-                {
-                    **_LEASES.get(),
-                    **(
-                        {f"{self.key()}:thread": held, f"{self.key()}:state": held}
-                        if fence is not None
-                        else {}
-                    ),
-                }
-            )
+            fences = {} if fence is None else {"thread": held, "state": held}
+            hold = Hold(self._lock_store, self.key(), fence, fences)
+            entered = HOLDS.set(HOLDS.get() if fence is None else (*HOLDS.get(), hold))
             try:
                 return callback(self)
             finally:
-                _LEASES.reset(entered)
+                HOLDS.reset(entered)
 
         return self._lock_store.with_lock(self.key(), run_it, ttl_seconds, wait_seconds)
 
@@ -1553,7 +1558,7 @@ class Session:
         # ours, checked under the lease key's lock in the same step. A turn that
         # lost the session (another worker took it) writes no run state, its
         # failure path included: ``session_lock_lost``, and nothing is written.
-        fence = _LEASES.get().get(f"{self.key()}:state")
+        fence = self._fence("state")
 
         def locked() -> dict[str, Any]:
             written: dict[str, Any] = self._durable.with_lock(self._mode_key(), write, 10, 5)

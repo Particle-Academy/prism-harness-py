@@ -7,9 +7,10 @@ from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Protocol
 
 from prism_harness.errors import HarnessError
+from prism_harness.leases import HOLDS, Fence
 from prism_harness.plain import host_row, stored_form, stored_ids_exact
 from prism_harness.resume_rows import (
     CALL_BINDING,
@@ -49,18 +50,6 @@ class _HarnessRecording:
 #: never counts as recorded from outside a run. A row a host records through
 #: :meth:`Thread.record` is always read as written from outside.
 _HARNESS_RECORDING = _HarnessRecording()
-
-#: A FENCE runs a thread write ATOMICALLY with the check that the lease the
-#: run took on the thread's session is still the session's (G-387 round 18,
-#: A1/G-414, G-472 W2b): under the lease key's own lock, so no other worker
-#: can take the lease between the check and the write. It raises
-#: :meth:`~prism_harness.errors.HarnessError.session_lock_lost` and writes
-#: nothing when the lease is gone.
-Fence = Callable[[Callable[[], Any]], Any]
-
-#: The leases this context holds, by THREAD key: each its :data:`Fence`. Set by :meth:`~prism_harness.session.Session.lock` for the
-#: callback it runs, and read only by the runtime's own writes.
-_LEASES: ContextVar[dict[str, Fence]] = ContextVar("_LEASES", default={})  # noqa: B039
 
 #: While a fence runs its write: whether the lease it checked is STILL ours.
 #: A store offering ``put_if_lease`` checks this again in the same step as
@@ -116,13 +105,6 @@ def _put_fenced(
     if not conditional(key, payload, lease, ttl_seconds):
         raise HarnessError.session_lock_lost()
 
-
-#: The threads this context's turns write BESIDE another run that is still
-#: live (its run lease unexpired; G-387 round 18, A10): a new message there
-#: may record its own rows, but a write that would move the conversation past
-#: a step with an open call (the live run's) is refused ``run_live`` and
-#: stores nothing.
-_CONCURRENT: ContextVar[dict[str, bool]] = ContextVar("_CONCURRENT", default={})  # noqa: B039
 
 #: The flag on a stored thread ENTRY (beside ``run_id``, never inside the
 #: message) saying the harness itself wrote the row, through its private
@@ -254,6 +236,14 @@ def _with_offer(
     return {**row, UNSUPPLIED_AT_PARK: unsupplied}
 
 
+class Holder(Protocol):
+    """What a thread asks the session that hands it out: the leases held on it."""
+
+    def _fence(self, what: str) -> Fence | None: ...
+
+    def _beside_a_live_run(self) -> bool: ...
+
+
 class Thread:
     """DURABLE by construction: it lives in the durable slot, so it is the one
     thing here a flushed cache cannot take away. The PHP reference keeps it as
@@ -272,6 +262,7 @@ class Thread:
         store: SessionStore,
         key: str,
         offer_probe: Callable[[], frozenset[str]] | None = None,
+        held_by: Holder | None = None,
     ) -> None:
         self._store = store
         self._key = key
@@ -279,6 +270,8 @@ class Thread:
         # by a write that parks a step. Set by the session that hands the
         # thread out, when a runtime serves it.
         self._offer_probe = offer_probe
+        # The session that hands the thread out: it knows the leases on it.
+        self._held_by = held_by
 
     @property
     def key(self) -> str:
@@ -439,7 +432,9 @@ class Thread:
             def rows(entries: list[ThreadMessage]) -> list[dict[str, Any]]:
                 return given
 
-        fence = None if kind is _BY_APPLICATION else _LEASES.get().get(self._key)
+        holder = self._held_by
+        fence = None if kind is _BY_APPLICATION or holder is None else holder._fence("thread")
+        beside = self._beside_a_live_run()
         # The session's offer, asked under the write's lock for a step that
         # parks: what is stored with the step below.
         offered = self._offer_probe
@@ -473,9 +468,7 @@ class Thread:
             # Every identifier as it is STORED, right before the write.
             for row in batch:
                 stored_ids_exact(row)
-            if _CONCURRENT.get().get(self._key) and any(
-                row.get("type") in SUPERSEDING for row in batch
-            ):
+            if beside and any(row.get("type") in SUPERSEDING for row in batch):
                 _assert_nothing_open(self._read(entries))
             recorded_at = datetime.now(timezone.utc).isoformat()
             # An entry that is no object has no position, and is kept as it is.
@@ -503,6 +496,12 @@ class Thread:
             written: list[ThreadMessage] = self._store.with_lock(self._key, lambda: fenced(append))
             return written
         return self._store.with_lock(self._key, append)
+
+    def _beside_a_live_run(self) -> bool:
+        if self._held_by is not None:
+            return self._held_by._beside_a_live_run()
+        # A thread nobody handed out says no store of its session: its key decides.
+        return any(hold.beside and f"{hold.key}:thread" == self._key for hold in HOLDS.get())
 
     def clear(self) -> None:
         """Forget the conversation.

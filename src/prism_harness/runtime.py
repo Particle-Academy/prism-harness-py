@@ -96,7 +96,6 @@ from prism_harness.subagents import (
 )
 from prism_harness.thread import (
     _BY_HARNESS,
-    _CONCURRENT,
     _HARNESS_RECORDING,
     Thread,
     ThreadMessage,
@@ -355,8 +354,9 @@ def current_turn_run(session_key: str | None = None) -> RunContext | None:
 #: How long a second worker waits for that lock before giving up without running anything.
 _RESOLUTION_WAIT_SECONDS = 30
 
-#: The sessions whose approved calls are being carried out in this context. A
-#: turn one of those calls starts on its own session is refused at once.
+#: The run leases (by token) of the turns whose approved calls are being carried out
+#: in this context. A turn one of those calls starts on its own session is refused at
+#: once.
 _CARRYING_OUT: ContextVar[frozenset[str]] = ContextVar(
     "prism_harness_carrying_out", default=frozenset()
 )
@@ -780,10 +780,10 @@ class AgentRuntime:
         if isinstance(prompt, str):
             prompt = stored_form(prompt)
         # A turn a tool starts on the session its own run is on.
-        nested = session._inside_its_own_turn()
+        nested = session._turn_lease()
         with outside_any_start(), session.run_lease(self.lock_ttl(session), prompt != ""):
-            if nested and (
-                session.key() in _CARRYING_OUT.get()
+            if nested is not None and (
+                nested.token in _CARRYING_OUT.get()
                 or _approved_waiting(session.thread()._entries())
             ):
                 # One of that run's calls has a person's yes. A turn here would
@@ -1157,7 +1157,7 @@ class AgentRuntime:
             # is refused while that run's step has an open call.
             answered = started is not None and bool(started["answers"])
             if (started is None or answered) and not (
-                prompt != "" and _CONCURRENT.get().get(thread.key)
+                prompt != "" and session._beside_a_live_run()
             ):
                 # Beside a new message, a subagent an approved call starts still
                 # spends from the budget of the run that asked for it.
@@ -2772,7 +2772,9 @@ class AgentRuntime:
             return resolve(live, bounded, judged) if left_out and not stopped else bounded
 
         options = self._settings(session)
-        token = _CARRYING_OUT.set(_CARRYING_OUT.get() | {session.key()})
+        lease = session._turn_lease()
+        carrying = set() if lease is None else {lease.token}
+        token = _CARRYING_OUT.set(_CARRYING_OUT.get() | carrying)
         try:
             return session.lock(
                 resolve,
