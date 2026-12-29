@@ -376,10 +376,9 @@ def test_what_is_sent_answers_each_call_with_the_result_the_readers_count() -> N
     """The step version 0.5.5 stored has calls A(x,
     echo, {d: 1}) and B(x, echo, {d: 2}) (one id, as a provider that numbers
     calls per response may issue); a host records a result row (x, echo, {d: 9}) and then a row
-    (x, echo, {d: 1}). Every reader counts row 1 as A's outcome and row 2 as
-    A's again (a repeated result); B has none. Sent: A answered with row 1's
-    result; row 2's never sent as B's; B answered once by what the harness
-    gives a call with no outcome."""
+    (x, echo, {d: 1}). Row 2 has exactly A's arguments, so A is answered with it;
+    row 1 can mean either call, so it is sent for neither, and B is answered
+    once with the text that it may have run."""
     session = a_session("guarded")
     requests: list[LlmRequest] = []
     counts: dict[str, int] = {}
@@ -407,8 +406,8 @@ def test_what_is_sent_answers_each_call_with_the_result_the_readers_count() -> N
         if m["type"] == "tool_result"
         for entry in m["tool_results"]
     ]
-    assert answers[0] == "first"
-    assert "second" not in answers
+    assert answers[0] == "second"
+    assert "first" not in answers
     assert len(answers) == 2
     assert misplaced(messages) == []
 
