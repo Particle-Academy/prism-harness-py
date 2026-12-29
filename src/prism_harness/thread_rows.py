@@ -1255,10 +1255,28 @@ def _written_for_another(entry: StoredRow, position: int) -> bool:
     return entry.harness and target != position
 
 
+def _replaced_by_an_early_version(row: Mapping[str, Any]) -> bool:
+    """Whether ``row`` has the shape in which a version before 0.5.4 said that a step
+    was replaced. That version stored no sign of who wrote a row, so it counts only
+    where every result says so: the most such a row can do is end a call unrun."""
+    results = row.get("tool_results")
+    return (
+        is_replaced_row(row)
+        and isinstance(results, list)
+        and bool(results)
+        and all(
+            isinstance(one, Mapping) and one.get("result") == REPLACED_BY_LATER_STEP
+            for one in results
+        )
+        and not row.get("tool_approval_responses")
+    )
+
+
 def _valid_marks(entries: Sequence[StoredRow]) -> dict[int, int]:
     """The rows (by index) whose mark is HONOURED, with the step it names.
 
-    Only a row the harness itself recorded, whose mark names an EARLIER row
+    Only a row the harness itself recorded (or one of an early version, see
+    :func:`_replaced_by_an_early_version`), whose mark names an EARLIER row
     that is a step with tool calls holding a call with each of the row's
     result's id and tool. Any other mark is ignored, and its row counts for
     the step whose segment holds it, failing closed.
@@ -1267,7 +1285,9 @@ def _valid_marks(entries: Sequence[StoredRow]) -> dict[int, int]:
     valid: dict[int, int] = {}
     for index, entry in enumerate(entries):
         target = _mark(entry.message)
-        if not entry.harness or target is None or target >= entry.position:
+        if target is None or target >= entry.position:
+            continue
+        if not (entry.harness or _replaced_by_an_early_version(entry.message)):
             continue
         step = by_position.get(target)
         if step is None or step.message.get("type") != "assistant":
