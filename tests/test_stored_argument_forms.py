@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 from test_runtime import a_session, guarded_runtime, once
 
-from prism_harness import Session, record_approval
+from prism_harness import HarnessError, Session, record_approval
 
 FORMS = ["map", "string"]
 
@@ -70,7 +70,7 @@ def results(session: Session) -> list[str]:
 @pytest.mark.parametrize("call_form", FORMS)
 @pytest.mark.parametrize("result_form", FORMS)
 @pytest.mark.parametrize("arguments", [{"value": "X"}, {}], ids=["named", "empty"])
-def test_a_later_call_with_an_earlier_calls_id_and_arguments_runs_once(
+def test_a_new_question_about_a_finished_call_is_refused_and_starts_nothing(
     call_form: str, result_form: str, arguments: dict[str, Any]
 ) -> None:
     session = a_session("guarded")
@@ -84,15 +84,44 @@ def test_a_later_call_with_an_earlier_calls_id_and_arguments_runs_once(
             step("a", stored(arguments, call_form), "apr_2"),
         ]
     )
-    record_approval(session, "apr_2", True)
+    with pytest.raises(HarnessError) as refused:
+        record_approval(session, "apr_2", True)
+    assert refused.value.code == "approval_not_pending"
     runtime = guarded_runtime(once([]), counts)
 
     for _ in range(3):
         runtime.send(session, "")
 
-    assert counts == {"echo": 1}
-    assert results(session).count("echo:first") == 1
-    assert sum(text.startswith("echo:") for text in results(session)) == 2
+    assert counts == {}
+    assert [text for text in results(session) if text.startswith("echo:")] == ["echo:first"]
+
+
+@pytest.mark.parametrize(
+    ("call_id", "result_id", "runs"),
+    [("b", None, 1), ("a", "call_2", 0)],
+    ids=["a-new-id", "the-same-id-and-a-new-result-id"],
+)
+def test_control_only_a_new_id_of_its_own_makes_the_same_call_a_new_one(
+    call_id: str, result_id: str | None, runs: int
+) -> None:
+    session = a_session("guarded")
+    counts: dict[str, int] = {}
+    first = step("a", {"value": "X"}, "apr_1")
+    first["tool_calls"][0]["result_id"] = "call_1"
+    again = step(call_id, {"value": "X"}, "apr_2")
+    again["tool_calls"][0]["result_id"] = result_id
+    session.thread().record([first, result("a", {"value": "X"}, "echo:first", "apr_1"), again])
+    refused = None
+    try:
+        record_approval(session, "apr_2", True)
+    except HarnessError as error:
+        refused = error.code
+    runtime = guarded_runtime(once([]), counts)
+    for _ in range(3):
+        runtime.send(session, "")
+
+    assert refused == (None if runs else "approval_not_pending")
+    assert counts.get("echo", 0) == runs
 
 
 @pytest.mark.parametrize("call_form", FORMS)
