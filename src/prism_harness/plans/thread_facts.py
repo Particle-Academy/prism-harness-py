@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from prism_harness.resume_rows import (
+    _step_approvals,
     ended_approval_ids,
     pending_approval_ids,
     repeats_paused_ids,
@@ -90,8 +91,14 @@ def approval_decisions(rows: Rows) -> dict[str, bool]:
         if row.get("type") == "tool_result"
         for response in _dicts(row.get("tool_approval_responses"))
     }
+    # No call of a step with a repeated id runs, whatever a person decided.
+    never = {
+        approval_id
+        for approval_id, step in _step_approvals(rows).items()
+        if repeats_paused_ids(rows[step])
+    }
     return {
-        approval_id: decision["approved"]
+        approval_id: decision["approved"] and approval_id not in never
         for approval_id, decision in standing_decisions(rows).items()
         if approval_id not in ended and approval_id in held
     }
