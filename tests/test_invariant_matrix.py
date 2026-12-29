@@ -755,6 +755,7 @@ def observed(scenario: str, outcome: str) -> dict[str, Any]:
 
     kept = prior["refs"] if prior["refs"] is not None else {"tree": None, "plan_ledger": None}
     work = world.child("worker")
+    approved = scenario == "mixed"
     values = {
         "P": prior,
         "A": {
@@ -769,10 +770,10 @@ def observed(scenario: str, outcome: str) -> dict[str, Any]:
         "E": {
             "approval": ((), approval is not None),
             "paused": False,
-            # In the ``mixed`` scenario a person said yes before the start.
+            # Where a person said yes before the start, the same yes changes nothing.
             **dict.fromkeys(
                 ("decision", "decision_same"),
-                "accepted" if scenario == "mixed" else "approval_not_pending",
+                "accepted" if approved else "approval_not_pending",
             ),
             # The exact bytes the store holds: the reference shape, the
             # ended approvals in call order.
@@ -795,8 +796,9 @@ def observed(scenario: str, outcome: str) -> dict[str, Any]:
         "Y": dict.fromkeys(READERS, True),
         "N": dict.fromkeys(READERS, False),
         "0": dict.fromkeys(READERS, None),
-        "R": {"resume": "child_binding_missing:0"},
-        "D": {"second_start": ("denied", True, 0)},
+        # With a yes that stands the resume and the start wait for the session's lock.
+        "R": {"resume": f"{'session_locked' if approved else 'child_binding_missing'}:0"},
+        "D": {"second_start": ("failed" if approved else "denied", True, 0)},
         "S": {"supersede": ("recorded", 0)},
         "H": {"host_turn": _HOST_TURN.get(outcome)},
         "L": {"run": later[0] if later else None},
@@ -1172,6 +1174,7 @@ def _resolution(phase: str, side: str, action: str) -> dict[str, Any]:
     approval = parked.pending_approvals[0].id
     record_approval(world.fresh().root(), approval, True)
     acted: list[str] = []
+    others: list[_Resolving] = []
 
     def act() -> None:
         if side == "same":
@@ -1203,6 +1206,7 @@ def _resolution(phase: str, side: str, action: str) -> dict[str, Any]:
             worker.join(60)
         acted.append("pending")
         world.waiting = (worker, found)  # type: ignore[attr-defined]
+        others.append(other)
 
     if phase == "parked":
         act()
@@ -1235,7 +1239,8 @@ def _resolution(phase: str, side: str, action: str) -> dict[str, Any]:
         # harness's marks count only with its own flag.
         "replaced": approval in superseded_approval_ids(world.fresh().root().thread().rows()),
         "decided": approval_decisions(world.fresh().root().thread().rows()).get(approval),
-        "ran": world.ran_with,
+        # In either worker.
+        "ran": [*world.ran_with, *(call for other in others for call in other.ran_with)],
         "sent": _sent_problems(world),
     }
 

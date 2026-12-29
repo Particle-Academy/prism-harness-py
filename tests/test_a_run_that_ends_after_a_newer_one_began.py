@@ -1,5 +1,6 @@
-"""Another worker runs a newer turn while an older one is still going. The older run ends last,
-and the record of the newer run stands. No threads: the newer turn runs at the chosen moment.
+"""A newer turn comes while an older one is still going. One that runs keeps its record, also
+when the older run ends last. One that comes while the older run stores its end is refused, and
+the record of the older run stands. No threads: the newer turn comes at the chosen moment.
 """
 
 from __future__ import annotations
@@ -42,7 +43,9 @@ class _Store(H.FileSessionStore):
 
 @pytest.mark.parametrize("ends", ["completed", "failed"])
 @pytest.mark.parametrize("newer", ["while-answering", "at-the-end", "control-never"])
-def test_the_record_of_the_newer_run_stands(tmp_path: Path, newer: str, ends: str) -> None:
+def test_the_record_of_the_run_that_took_place_stands(
+    tmp_path: Path, newer: str, ends: str
+) -> None:
     store = _Store(str(tmp_path))
     harness = H.PrismHarness(
         drivers={"files": lambda: store}, stores={"ephemeral": "files", "durable": "files"}
@@ -53,8 +56,14 @@ def test_the_record_of_the_newer_run_stands(tmp_path: Path, newer: str, ends: st
     def session() -> H.Session:
         return harness.for_(H.Participant("User", 1)).session("support")
 
+    refused: list[str] = []
+
     def newer_turn() -> None:
-        response = runtime.send(session(), "newer")
+        try:
+            response = runtime.send(session(), "newer")
+        except H.HarnessError as error:
+            refused.append(error.code)
+            return
         record = session().run() or {}
         assert record.get("id") == response.run_id
         records.append(record)
@@ -79,7 +88,8 @@ def test_the_record_of_the_newer_run_stands(tmp_path: Path, newer: str, ends: st
         runtime.send(session(), "older")
     stored = session().run() or {}
 
-    if newer == "control-never":
+    assert refused == (["session_locked"] if newer == "at-the-end" else [])
+    if newer != "while-answering":
         assert (stored.get("status"), prompts) == (ends, ["older"])
     else:
         assert (prompts, [stored]) == (["older", "newer"], records)

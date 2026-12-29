@@ -17,6 +17,7 @@ import pytest
 from prism_harness import (
     AgentRuntime,
     FileSessionStore,
+    HarnessError,
     LlmRequest,
     LlmResponse,
     LlmToolCall,
@@ -153,7 +154,7 @@ def office(tmp_path: Path, request: pytest.FixtureRequest) -> Office:
 
 
 @pytest.mark.parametrize("case", ["not-offered-here", "decided-meanwhile"])
-def test_a_call_another_turn_ran_meanwhile_keeps_its_own_result(office: Office, case: str) -> None:
+def test_a_turn_begun_while_an_approved_call_runs_is_refused(office: Office, case: str) -> None:
     office.decide(office.c1, True)
     if case == "not-offered-here":
         office.decide(office.c2, True)
@@ -161,17 +162,25 @@ def test_a_call_another_turn_ran_meanwhile_keeps_its_own_result(office: Office, 
     def meanwhile() -> None:
         if case == "decided-meanwhile":
             office.decide(office.c2, True)
-        office.send("")
+        with pytest.raises(HarnessError) as refused:
+            office.send("")
+        assert refused.value.code == "session_locked"
+        refusals.append(refused.value.code)
 
+    refusals: list[str] = []
     office.pay.meanwhile = meanwhile
     office.send("", ["pay"] if case == "not-offered-here" else None)
     office.send("next")
 
-    assert (office.pay.ran, office.report.ran) == (1, 1)
+    assert refusals == ["session_locked"]
+    # The turn that carries out the approvals runs the other call too, where it has its tool.
+    offered = case == "decided-meanwhile"
+    said = "report ran" if offered else "Not run: report is not available to this run."
+    assert (office.pay.ran, office.report.ran) == (1, 1 if offered else 0)
     assert office.stored("c1") == {"pay ran"}
-    assert office.stored("c2") == {"report ran"}
-    # The other turn's request, this turn's own, and the next message's.
-    assert office.read("c2") == ["report ran"] * 3
+    assert office.stored("c2") == {said}
+    # This turn's request and the next message's.
+    assert office.read("c2") == [said] * 2
 
 
 def test_a_call_not_offered_and_run_by_nobody_reads_as_not_run(office: Office) -> None:

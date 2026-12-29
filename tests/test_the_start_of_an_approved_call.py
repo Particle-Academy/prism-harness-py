@@ -18,6 +18,7 @@ from typing import Any, TypeVar
 import pytest
 from test_runtime import GUARDED, CountingTool, once
 
+import prism_harness.session as session_module
 from prism_harness import (
     AgentRuntime,
     FileSessionStore,
@@ -286,7 +287,7 @@ def test_a_start_that_cannot_be_stored_leaves_the_approval_for_the_next_turn(
 
 
 def test_a_turn_that_ends_before_the_start_is_stored_leaves_the_approval_for_the_next(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     approved(tmp_path)
     ending = worker(tmp_path, EndingStore)
@@ -295,6 +296,10 @@ def test_a_turn_that_ends_before_the_start_is_stored_leaves_the_approval_for_the
     assert ending.exitcode == 9
     assert (starts(tmp_path), paid(tmp_path), decisions(tmp_path)) == (0, 0, [True])
 
+    # The turn that ended there gave nothing back: its lease runs out.
+    session = conversation(FileSessionStore(str(tmp_path)))
+    later = session_module.lease_now() + runtime(tmp_path).lock_ttl(session) + 1
+    monkeypatch.setattr(session_module, "lease_now", lambda: later)
     runtime(tmp_path).send(conversation(FileSessionStore(str(tmp_path))), "next")
     runtime(tmp_path).send(conversation(FileSessionStore(str(tmp_path))), "next")
 

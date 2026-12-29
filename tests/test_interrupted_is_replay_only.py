@@ -4,8 +4,8 @@ A call the harness recorded as started, with no result, is shown to the model
 as "Tool call has no stored result, it may have run". That answer is built for the
 request and never stored: the call's real result, when it lands, is its one
 stored outcome. Two workers share one session through a host lock driver that
-honours ``ttl_seconds`` (a lease that lapses); the approved call outlives the
-lease, and a second worker resumes while it runs. Entered at the public seam:
+honours ``ttl_seconds`` (a lock that lapses); the approved call outlives the
+lock, and a second worker that resumes while it runs is refused. Entered at the public seam:
 ``PrismHarness`` drivers, ``AgentRuntime.send`` and ``record_approval``.
 """
 
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import tempfile
 from collections.abc import Callable
+from contextvars import Context
 from typing import Any, TypeVar
 
 import pytest
@@ -113,34 +114,32 @@ def test_a_second_worker_never_stores_interrupted_for_a_call_still_running() -> 
 
     second_requests: list[LlmRequest] = []
     second_echo = Echo()
+    refused: list[str] = []
 
     def second_worker() -> None:
-        clock[0] += 1000  # the call outlives the first worker's lease
-        AgentRuntime(
-            client=once([], second_requests),
-            modes=GUARDED,
-            tools=ToolRegistry().register(second_echo).register(Shout()),
-        ).send(worker_session(), "")
+        clock[0] += 1000  # the call outlives the first worker's lock
+        try:
+            AgentRuntime(
+                client=once([], second_requests),
+                modes=GUARDED,
+                tools=ToolRegistry().register(second_echo).register(Shout()),
+            ).send(worker_session(), "")
+        except HarnessError as error:
+            refused.append(error.code)
 
     first = worker_session()
     runtime = AgentRuntime(
         client=once([LlmToolCall("p", "echo", {"value": "P"})]),
         modes=GUARDED,
-        tools=ToolRegistry().register(Echo(second_worker)).register(Shout()),
+        # A context of its own, as another process has.
+        tools=ToolRegistry().register(Echo(lambda: Context().run(second_worker))).register(Shout()),
     )
     approval = runtime.send(first, "go").pending_approvals[0].id
     record_approval(first, approval, True)
     runtime.send(first, "")
 
-    assert second_echo.runs == 0
-    # The second worker was shown the call as interrupted, and stored nothing.
-    assert any(
-        e["tool_call_id"] == "p" and e["result"] == INTERRUPTED
-        for request in second_requests
-        for m in request.messages
-        if m["type"] == "tool_result"
-        for e in m["tool_results"]
-    )
+    # The first worker's turn is live, so the second one is refused and stores nothing.
+    assert (refused, second_requests, second_echo.runs) == (["run_live"], [], 0)
     # The real result is the call's one stored outcome.
     assert outcomes(worker_session(), "p") == ["echo:P"]
 

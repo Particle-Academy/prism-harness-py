@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from test_runtime import once
 
+import prism_harness.session as session_module
 from prism_harness import (
     AgentRuntime,
     HarnessError,
@@ -33,7 +34,10 @@ NOT_STARTED = "Not run: the call could not be started."
 
 
 class Store(FileSessionStore):
-    """Counts how often it is used once it is ``watched``; the uses in ``failing`` fail."""
+    """Counts how often it is used once it is ``watched``; the uses in ``failing`` fail.
+
+    A row of a turn takes four uses: the lease, the conversation, the lease once more in
+    the step that writes, and the write."""
 
     failing: frozenset[int] = frozenset()
     watched = False
@@ -59,14 +63,14 @@ class Store(FileSessionStore):
     [
         ("chat", "pay", {1}, MODE_READ, KEPT),
         ("chat", "pay", {1, 2}, MODE_READ, NOT_KNOWN),
-        ("chat", "pay", {1, *range(4, 99)}, MODE_READ, KEPT),
+        ("chat", "pay", {1, *range(6, 99)}, MODE_READ, KEPT),
         ("chat", "pay", ALWAYS, MODE_READ, NOT_KNOWN),
         ("chat", "refusing", {1}, REFUSED, NOT_KNOWN),
-        ("chat", "refusing", range(3, 99), REFUSED, KEPT),
+        ("chat", "refusing", range(5, 99), REFUSED, KEPT),
         ("chat", "refusing", ALWAYS, REFUSED, NOT_KNOWN),
         ("asking", "pay", {1}, MODE_READ, KEPT),
         ("asking", "pay", {1, 2}, MODE_READ, NOT_KNOWN),
-        ("asking", "pay", {1, *range(4, 99)}, MODE_READ, KEPT),
+        ("asking", "pay", {1, *range(6, 99)}, MODE_READ, KEPT),
         ("asking", "pay", ALWAYS, MODE_READ, NOT_KNOWN),
     ],
     ids=[
@@ -84,7 +88,13 @@ class Store(FileSessionStore):
     ],
 )
 def test_the_first_error_is_raised_and_no_finished_call_runs_again(
-    tmp_path: Path, mode: str, second: str, failing: Any, error: str, first: str
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: str,
+    second: str,
+    failing: Any,
+    error: str,
+    first: str,
 ) -> None:
     store, ran, requests = Store(tmp_path), list[int](), list[LlmRequest]()
     store.failing = frozenset(failing)
@@ -121,6 +131,9 @@ def test_the_first_error_is_raised_and_no_finished_call_runs_again(
     assert ran == [1]
 
     store.watched = False
+    # The turn that failed may not have been able to give its lease back: it runs out.
+    later = session_module.lease_now() + runtime.lock_ttl(session) + 1
+    monkeypatch.setattr(session_module, "lease_now", lambda: later)
     runtime.send(session, "next")
     runtime.send(session, "more")
     results = [r for row in requests[-1].messages for r in row.get("tool_results", [])]

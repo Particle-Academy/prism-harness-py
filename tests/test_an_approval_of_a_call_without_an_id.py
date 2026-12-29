@@ -239,7 +239,7 @@ def test_an_approved_call_runs_once_in_later_sends(tmp_path: Path, shape: str) -
 def test_an_approved_call_runs_once_when_another_send_comes_first(
     tmp_path: Path, shape: str
 ) -> None:
-    came_first = 0
+    refused = 0
     for writes in range(20):
         office = Office(tmp_path / str(writes), shape, FIRST)
         [asked] = office.send("go")
@@ -247,8 +247,13 @@ def test_an_approved_call_runs_once_when_another_send_comes_first(
         ran: list[int] = []
 
         def another(office: Office = office, ran: list[int] = ran) -> None:
+            nonlocal refused
             ran.append(len(office.pay.received))
-            office.send("", LapsedStore(str(office.directory)))
+            try:
+                office.send("", LapsedStore(str(office.directory)))
+            except HarnessError as error:
+                assert error.code == "session_locked"
+                refused += 1
             ran.append(len(office.pay.received))
 
         office.store.before, office.store.writes = another, writes
@@ -258,13 +263,14 @@ def test_an_approved_call_runs_once_when_another_send_comes_first(
 
         assert office.pay.received == [FIRST]
         assert office.read() == ["paid 1"]
-        came_first += ran == [0, 1]
         if not ran:
             break
-    # Each write of the send had another send right before it, and at least one
-    # of those ran the call that this send was about to start.
+        # The other send starts nothing: the call is for the send that carries it out.
+        assert ran[0] == ran[1]
+    # Each write of the send had another send right before it, and one that came while
+    # this send carried out the approval was refused.
     assert ran == []
-    assert came_first >= 1
+    assert refused >= 1
 
 
 @pytest.mark.parametrize("shape", SHAPES)
