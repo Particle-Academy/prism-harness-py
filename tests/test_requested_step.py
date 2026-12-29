@@ -125,8 +125,8 @@ def test_a_row_between_the_park_and_the_decision_never_runs_a_same_id_call(
     world.fresh().runtime.send(world.root(), "")
 
     assert world.ran_with == []
-    # Any decision that was recorded is a denial: nothing reads approved.
-    assert all(not approved for approved, _ in stored_decisions(world.root()).values())
+    # Each decision is stored as it was given, and nothing reads approved.
+    assert all(approved is True for approved, _ in stored_decisions(world.root()).values())
     assert all(v is False for v in approval_decisions(rows(world.root())).values())
 
 

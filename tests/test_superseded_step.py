@@ -351,7 +351,9 @@ def test_a_repeated_approval_id_across_distinct_calls_fails_closed() -> None:
         if row.get("type") == "tool_result"
         for response in row.get("tool_approval_responses", [])
     ]
-    assert decisions and all(response["approved"] is False for response in decisions)
+    # Stored as it was given, and an approval of neither call.
+    assert decisions and all(response["approved"] is True for response in decisions)
+    assert approval_decisions(rows(world.root())) == {"apr_same": False}
 
 
 @pytest.mark.parametrize("how", ["record_approval", "decide"])

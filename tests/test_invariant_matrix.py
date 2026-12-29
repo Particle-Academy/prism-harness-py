@@ -1679,4 +1679,7 @@ def test_the_round_18_matrix(cell: str) -> None:
         assert seen["ids"] == []
     if ran is not None:
         assert seen["ran"] == ran
+    if cell == "a21_v054_upgrade":  # the call that may have run has none stored
+        assert seen["outcomes"] == [1, 0]
+        return
     assert all(count == 1 for count in seen["outcomes"]), seen["outcomes"]

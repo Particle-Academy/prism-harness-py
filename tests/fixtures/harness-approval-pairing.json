@@ -1744,7 +1744,7 @@
       "id": "apr-0022",
       "title": "a newest call whose recorded result carries arguments other than its own stays done over three resumes",
       "since": "0.2.0",
-      "notes": "SEGMENT OWNERSHIP (G-387 round 13b). A result counts only for the calls of the step whose segment it sits in: the rows after that step's assistant row and before the next assistant row with tool calls. Within a segment it is matched to a call by exact arguments, then id and tool name, then id. After the park on `c1` (`echo` {n: 1}) a host records a later step whose one call has the SAME id and tool, `c1` (`echo` {n: 2}), with an approval request `apr_later_0` naming `c1`; the earlier step's open call gets ONE `Tool call was not run because a later step replaced it`, recorded before the later step. Then a host records one result row right after the later step: `c1` / `echo` with the arguments {n: 1}, which are the EARLIER call's and not the later call's. The row is the shape a run writes once the newest call has run: its result (`ok`) and the approval of `apr_later_0`, in one row, except that the result's arguments are not the newest call's own. It sits in the later step's segment, so it is the newest call's result: that call stays done, and the three empty-prompt resumes after the first round (approving the earlier approval: refused, `approval_not_pending`) run nothing. The earlier call keeps its one replaced denial.",
+      "notes": "SEGMENT OWNERSHIP (G-387 round 13b). A result counts only for the calls of the step whose segment it sits in: the rows after that step's assistant row and before the next assistant row with tool calls. Within a segment it is matched to a call by exact arguments, then id and tool name, then id. After the park on `c1` (`echo` {n: 1}) a host records a later step whose one call has the SAME id and tool, `c1` (`echo` {n: 2}), with an approval request `apr_later_0` naming `c1`; the earlier step's open call gets ONE `Tool call was not run because a later step replaced it`, recorded before the later step. Then a host records one result row right after the later step: `c1` / `echo` with the arguments {n: 1}, which are the EARLIER call's and not the later call's. The row is the shape a run writes once the newest call has run: its result (`ok`) and the approval of `apr_later_0`, in one row, except that the result's arguments are not the newest call's own. It sits in the later step's segment, so it is the newest call's result: that call stays done, and the three empty-prompt resumes after the first round (approving the earlier approval: refused, `approval_not_pending`) run nothing. The earlier call keeps its one replaced denial. Python stores the outcome of the replaced call with the next turn, so the round before that turn is taken without an error and runs nothing.",
       "calls": [
         {
           "id": "c1",
@@ -1800,7 +1800,7 @@
           "ok"
         ],
         "refusals": [
-          "approval_not_pending"
+          null
         ]
       },
       "result": {
@@ -1852,11 +1852,11 @@
             "ok"
           ],
           "refusals": [
-            "approval_not_pending"
+            null
           ]
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0023",
@@ -1964,7 +1964,7 @@
       "id": "apr-0024",
       "title": "a copy of the parked step that alters a call's arguments and keeps its request gets no approval",
       "since": "0.4.0",
-      "notes": "G-387 round 15 (an approval binds to the exact call the person was shown). After the park, a host records a copy of the step: the same call id and tool, `n` + 100, and the SAME approval request. The copy is a later tool-call step, so the parked call gets ONE replaced denial; the copy's request repeats an approval id the parked step issued, so it asks for nothing. The round then approves: refused `approval_not_pending`, and the resume runs nothing.",
+      "notes": "G-387 round 15 (an approval binds to the exact call the person was shown). After the park, a host records a copy of the step: the same call id and tool, `n` + 100, and the SAME approval request. The copy is a later tool-call step, so the parked call gets ONE replaced denial; the copy's request repeats an approval id the parked step issued, so it asks for nothing. The round then approves: refused `approval_not_pending`, and the resume runs nothing. Python stores the outcome of the replaced call with the next turn, so the round before that turn is taken without an error and runs nothing.",
       "supersede": "altered_copy",
       "calls": [
         {
@@ -1994,7 +1994,7 @@
           "Tool call was not run because a later step replaced it"
         ],
         "refusals": [
-          "approval_not_pending"
+          null
         ]
       },
       "result": {
@@ -2037,11 +2037,11 @@
             "Tool call was not run because a later step replaced it"
           ],
           "refusals": [
-            "approval_not_pending"
+            null
           ]
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0025",

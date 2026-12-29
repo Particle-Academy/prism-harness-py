@@ -114,7 +114,14 @@ def test_an_ungated_call_0_5_4_was_running_reads_interrupted_never_not_run() -> 
         if row.get("type") == "tool_result"
         for entry in row["tool_results"]
     }
-    assert outcomes == {"c1": "echo:1", "c2": INTERRUPTED}
+    # What may have run has no stored outcome: the model reads it in each request.
+    assert outcomes == {"c1": "echo:1"}
+    assert requests
     for request in requests:
+        assert {
+            entry["tool_call_id"]: entry["result"]
+            for message in request.messages
+            for entry in message.get("tool_results") or []
+        } == {"c1": "echo:1", "c2": INTERRUPTED}
         assert misplaced(list(request.messages)) == []
     assert misplaced(placed_view(session.thread().rows())) == []

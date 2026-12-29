@@ -3,9 +3,9 @@
 1. An approval reads ENDED when ANY result row after its own request row and
    before the next assistant row carries ``harness_ended_by_start`` naming
    it, not only the first row that carries its call id (P1, P1b).
-3. On a step whose call ids repeat, every recorded decision is a DENIAL with
-   the G-392 text, and results are matched to calls BY POSITION, never through
-   a map keyed by call id: a gated call that shares its id with an UNGATED call
+3. On a step whose call ids repeat, a decision is stored as it was given and
+   approves nothing: no gated call of it runs. Results are matched to calls BY
+   POSITION, never through a map keyed by call id: a gated call that shares its id with an UNGATED call
    is still pending, so a runner start ends it with its own approval, and a
    resume denies it (P3, four variants; P4).
 4. The Session object that committed a start cannot re-enter that start's
@@ -165,14 +165,13 @@ def test_a_resume_denies_the_gated_call_with_the_repeated_id_text(order: str) ->
 
 
 @pytest.mark.parametrize("order", ORDERS)
-def test_a_decision_on_a_mixed_repeated_step_is_recorded_as_a_denial(order: str) -> None:
+def test_a_yes_on_a_mixed_repeated_step_is_stored_as_given_and_approves_nothing(order: str) -> None:
     world = Recording()
     approval = park_mixed(world, order)
     record_approval(world.fresh().child("worker"), approval, True)
 
-    assert stored_decisions(world) == [
-        {"approval_id": approval, "approved": False, "reason": REPEATED}
-    ]
+    assert stored_decisions(world) == [{"approval_id": approval, "approved": True, "reason": None}]
+    assert approval_decisions(child_rows(world)) == {approval: False}
 
 
 @pytest.mark.parametrize("order", ORDERS)
@@ -202,18 +201,18 @@ def test_a_gated_call_without_an_id_beside_an_ungated_one_asks_nobody(order: str
     assert marks(world) == []
 
 
-# -- 3 (P4 / I1). every decision on a repeated-id step is a denial ---------------
+# -- 3 (P4 / I1). no decision on a repeated-id step approves a call ---------------
 
 
-def test_every_decision_on_a_repeated_id_step_is_recorded_as_a_denial() -> None:
+def test_each_decision_on_a_repeated_id_step_is_stored_as_given_and_approves_nothing() -> None:
     world = Recording()
     approvals = child_parked_on(world, ("dup", "echo", {"n": 1}), ("dup", "echo", {"n": 2}))
     record_approval(world.fresh().child("worker"), approvals[0], True)
     record_approval(world.fresh().child("worker"), approvals[1], False, "no")
 
     assert stored_decisions(world) == [
-        {"approval_id": approvals[0], "approved": False, "reason": REPEATED},
-        {"approval_id": approvals[1], "approved": False, "reason": REPEATED},
+        {"approval_id": approvals[0], "approved": True, "reason": None},
+        {"approval_id": approvals[1], "approved": False, "reason": "no"},
     ]
     assert approval_decisions(child_rows(world)) == dict.fromkeys(approvals, False)
 

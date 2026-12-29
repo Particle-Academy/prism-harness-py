@@ -8,8 +8,8 @@
   call. A host row recorded INSIDE the runtime's write window (here from the
   store, re-entering on the same thread) naming the run id is outside, like
   any caller's.
-- Item 8: a new message denies approved calls that have not run yet, even
-  when that turn then fails.
+- Item 8: an approved call that has not run yet is carried out once before a
+  new message, even when that turn then fails.
 """
 
 from __future__ import annotations
@@ -37,7 +37,6 @@ from prism_harness import (
 from prism_harness.resume_rows import (
     REPLACED_STEP,
     SUPERSEDED,
-    SUPERSEDED_RESULT,
     pending_approval_ids,
 )
 from prism_harness.stores.file import FileSessionStore
@@ -236,7 +235,7 @@ def test_a_host_row_recorded_inside_the_runtimes_write_window_is_outside(
 # -- item 8: a new message's denials stand when its turn fails --------------------
 
 
-def test_a_new_message_denies_approved_unrun_calls_even_when_its_turn_fails() -> None:
+def test_a_new_message_carries_an_approved_call_out_once_even_when_its_turn_fails() -> None:
     world = Recording()
     _, approvals = park(world, ("c1", "echo", {"n": 1}))
     record_approval(world.fresh().root(), approvals[0], True)
@@ -247,10 +246,12 @@ def test_a_new_message_denies_approved_unrun_calls_even_when_its_turn_fails() ->
     world.on_request = down
     with pytest.raises(OSError):
         world.fresh().runtime.send(world.root(), "Something else.")
-    world.text("Done.")
-    world.fresh().runtime.send(world.root(), "")
+    assert world.ran_with == [("echo", {"n": 1})]
+    for text in ("Done.", "Again."):
+        world.text(text)
+        world.fresh().runtime.send(world.root(), "")
 
-    assert world.ran_with == []
+    assert world.ran_with == [("echo", {"n": 1})]
     results = [
         entry["result"]
         for row in rows(world.root())
@@ -258,4 +259,4 @@ def test_a_new_message_denies_approved_unrun_calls_even_when_its_turn_fails() ->
         for entry in row["tool_results"]
         if entry["tool_call_id"] == "c1"
     ]
-    assert results == [SUPERSEDED_RESULT]
+    assert results == ["echo:1"]
