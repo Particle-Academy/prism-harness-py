@@ -6,7 +6,7 @@ stored, byte for byte, at the moment its ungated ``lookup`` (c2) was running in
 the step that also parked the gated ``echo`` (c1): the user row and the step,
 nothing else. The worker then died. ``lookup`` DID run (it was running), so
 the resume must never tell the model it did not: its one outcome is
-"interrupted, it may have run", the gated call runs once when approved, and
+that it may have run, the gated call runs once when approved, and
 ``lookup`` never runs again.
 
 Entered at the real seam: the stored thread a 0.5.4 worker left, a person's
@@ -32,10 +32,10 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
+from prism_harness.resume_rows import pending_approval_ids, placed_view
 from prism_harness.stores.file import FileSessionStore
-from prism_harness.thread_rows import pending_approval_ids, placed_view
 
-INTERRUPTED = "Tool call was interrupted, it may have run"
+INTERRUPTED = "Tool call has no stored result, it may have run"
 
 #: The thread document v0.5.4 stored (lanec-py/upgrade, scenario B), verbatim.
 THREAD_V054 = json.loads(
@@ -114,7 +114,14 @@ def test_an_ungated_call_0_5_4_was_running_reads_interrupted_never_not_run() -> 
         if row.get("type") == "tool_result"
         for entry in row["tool_results"]
     }
-    assert outcomes == {"c1": "echo:1", "c2": INTERRUPTED}
+    # What may have run has no stored outcome: the model reads it in each request.
+    assert outcomes == {"c1": "echo:1"}
+    assert requests
     for request in requests:
+        assert {
+            entry["tool_call_id"]: entry["result"]
+            for message in request.messages
+            for entry in message.get("tool_results") or []
+        } == {"c1": "echo:1", "c2": INTERRUPTED}
         assert misplaced(list(request.messages)) == []
     assert misplaced(placed_view(session.thread().rows())) == []

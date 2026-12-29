@@ -45,9 +45,9 @@ from prism_harness import (
     ToolRegistry,
 )
 from prism_harness.plans import budget
+from prism_harness.resume_rows import pending_approval_ids
 from prism_harness.run_trees import RunTrees, membership
 from prism_harness.runtime import current_turn_run
-from prism_harness.thread_rows import pending_approval_ids
 
 
 @pytest.fixture(autouse=True)
@@ -437,6 +437,25 @@ def test_a_resumed_root_delegates_in_the_tree_its_parked_run_began() -> None:
         "tree": {"session": ada.key(), "run": first},
         "plan_ledger": None,
     }
+
+
+def test_a_copy_of_the_parked_step_leaves_a_resumed_root_in_its_tree() -> None:
+    rig = Rig()
+    ada = rig.session("ada")
+    rig.calls(("weather", {"city": "Rome"}))
+    parked = rig.runtime.send(ada, "Go")
+    [step] = [m.message for m in ada.thread().messages() if m.message.get("tool_calls")]
+    ada.thread().record([deepcopy(step)])
+
+    rig.runtime.decide(ada, parked.pending_approvals[0].id, True)
+    rig.calls(("survey", {"task": "Survey."}))
+    rig.text("Survey answer.")
+    rig.text("Ada done.")
+    rig.runtime.send(ada, "")
+
+    assert rig.ran == ["weather"]
+    refs = rig.session("ada", "chat::sub::survey").child_refs()
+    assert refs is not None and refs["tree"] == {"session": ada.key(), "run": parked.run_id}
 
 
 def test_a_top_level_session_bound_by_its_host_keeps_resuming_after_it_parks() -> None:

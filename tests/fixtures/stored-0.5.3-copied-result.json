@@ -1,0 +1,131 @@
+{
+ "one result, twice": {
+  "made_by": "prism-ai-harness 0.5.3, through its public paths",
+  "rows": [
+   {
+    "message": {
+     "content": "go",
+     "type": "user"
+    },
+    "position": 1,
+    "recorded_at": "2026-12-24T18:42:23.243910+00:00",
+    "run_id": "a329bf88-fc90-44f8-815a-2818dee17c09"
+   },
+   {
+    "message": {
+     "additional_content": {},
+     "content": "",
+     "harness_tool_names": [
+      "echo"
+     ],
+     "tool_approval_requests": [
+      {
+       "approval_id": "apr_63b47c74830f4c08abf0e97600a6be44",
+       "arguments_format": 1,
+       "tool_call_id": "c"
+      },
+      {
+       "approval_id": "apr_93c97410761b4e709527c8cd713eafd3",
+       "arguments_format": 1,
+       "tool_call_id": "c"
+      },
+      {
+       "approval_id": "apr_5d2f29bbd6d5438fa1b4c16061492fd4",
+       "arguments_format": 1,
+       "tool_call_id": "d"
+      }
+     ],
+     "tool_calls": [
+      {
+       "arguments": {},
+       "id": "c",
+       "name": "echo",
+       "reasoning_id": null,
+       "reasoning_summary": null,
+       "result_id": null
+      },
+      {
+       "arguments": {},
+       "id": "c",
+       "name": "echo",
+       "reasoning_id": null,
+       "reasoning_summary": null,
+       "result_id": null
+      },
+      {
+       "arguments": {
+        "value": 25
+       },
+       "id": "d",
+       "name": "echo",
+       "reasoning_id": null,
+       "reasoning_summary": null,
+       "result_id": null
+      }
+     ],
+     "type": "assistant"
+    },
+    "position": 2,
+    "recorded_at": "2026-12-24T18:42:23.244244+00:00",
+    "run_id": "a329bf88-fc90-44f8-815a-2818dee17c09"
+   },
+   {
+    "message": {
+     "tool_results": [
+      {
+       "args": {},
+       "result": "paid",
+       "tool_call_id": "c",
+       "tool_name": "echo"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 3,
+    "recorded_at": "2026-12-24T18:42:23.244580+00:00",
+    "run_id": null
+   },
+   {
+    "message": {
+     "tool_approval_responses": [],
+     "tool_results": [
+      {
+       "args": {},
+       "artifacts": [],
+       "result": "paid",
+       "tool_call_id": "c",
+       "tool_call_result_id": null,
+       "tool_name": "echo"
+      },
+      {
+       "args": {
+        "value": 25
+       },
+       "artifacts": [],
+       "result": "No approval response provided",
+       "tool_call_id": "d",
+       "tool_call_result_id": null,
+       "tool_name": "echo"
+      }
+     ],
+     "type": "tool_result"
+    },
+    "position": 4,
+    "recorded_at": "2026-12-24T18:42:23.246724+00:00",
+    "run_id": "2e09b6fd-5166-470a-878e-156471748d3b"
+   },
+   {
+    "message": {
+     "additional_content": {},
+     "content": "Done.",
+     "tool_approval_requests": [],
+     "tool_calls": [],
+     "type": "assistant"
+    },
+    "position": 5,
+    "recorded_at": "2026-12-24T18:42:23.247348+00:00",
+    "run_id": "2e09b6fd-5166-470a-878e-156471748d3b"
+   }
+  ]
+ }
+}

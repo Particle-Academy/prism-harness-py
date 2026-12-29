@@ -5,19 +5,19 @@ A paused step is resumed within what it recorded when it parked: its record
 of the calls no source supplied (``harness_unsupplied``) and, on the
 harness's own row, the tool names it offered. The resuming runtime's offer
 can only narrow that, never grant. So a resume is REFUSED
-``offer_probe_required``, with nothing written and nothing run, when the
-step can not be judged that way:
+``offer_probe_required``, with nothing written and nothing run, when its
+record is there and cannot judge the step:
 
-- it has no record, and is a host row or carries no recorded names;
-- its record cannot be read (null, not a list, an entry that does not
-  resolve);
-- its record contradicts the row's own recorded names (a call whose tool is
-  outside them, not in the record).
+- it cannot be read (null, not a list, an entry that does not resolve);
+- it contradicts the row's own recorded names (a call whose tool is outside
+  them, not in the record).
 
 A step with no record whose harness row carries valid names resumes within
-those names (a tool outside them is answered not offered). A new message
-still supersedes a refused step. And whatever runtime resumes (another one,
-no runtime registered), a call the park recorded unsupplied never runs.
+those names (a tool outside them is answered not offered). A step with neither
+says nothing about its tools, as an earlier version stored it: a person's yes to
+its call carries the call out, once, also beside a new message. And whatever
+runtime resumes (another one, no runtime registered), a call the park recorded
+unsupplied never runs.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from test_repeated_call_ids_in_a_step import approved_calls
 from test_runtime import CountingTool
 
 from prism_harness import (
@@ -152,6 +153,20 @@ def _refused_resume(world: World, counts: dict[str, int], approvals: list[str]) 
     assert counts.get("x", 0) == 0
 
 
+def _carried_out(
+    world: World, counts: dict[str, int], approvals: list[str], prompt: str = ""
+) -> None:
+    for approval in approvals:
+        record_approval(world.session(), approval, True)
+    assert approved_calls(world.session()) == [("x", {})]
+    _runtime(counts, "free", "x").send(world.session(), prompt)
+    assert counts.get("x", 0) == 1
+    assert world.outcomes()["c1"] == ["x:"]
+    _runtime(counts, "free", "x").send(world.session(), "")
+    assert counts.get("x", 0) == 1
+    assert world.outcomes()["c1"] == ["x:"]
+
+
 def _drop_record(row: dict[str, Any]) -> None:
     row.pop("harness_unsupplied", None)
 
@@ -172,7 +187,6 @@ EDITS: dict[str, Callable[[dict[str, Any]], None]] = {
     ),
     # The row's own names lack x, so x must be in the record.
     "record-emptied": lambda row: row.update(harness_unsupplied=[]),
-    "record-and-names-dropped": _drop_record_and_names,
 }
 
 
@@ -184,23 +198,33 @@ def test_a_runtime_park_whose_record_cannot_judge_it_refuses_the_resume(edit: st
     _refused_resume(world, counts, approvals)
 
 
-@pytest.mark.parametrize("edit", ["record-dropped", "record-null", "record-text"])
+def test_a_runtime_park_with_neither_record_nor_names_is_carried_out_once_approved() -> None:
+    counts: dict[str, int] = {}
+    world, approvals = _parked_by_the_runtime(counts)
+    world.edit(_drop_record_and_names)
+    _carried_out(world, counts, approvals)
+
+
+@pytest.mark.parametrize("edit", ["record-null", "record-text"])
 def test_a_host_park_whose_record_cannot_judge_it_refuses_the_resume(edit: str) -> None:
     counts: dict[str, int] = {}
     world, approvals = _parked_by_a_host(counts)
-    world.edit(_drop_record if edit == "record-dropped" else EDITS[edit])
+    world.edit(EDITS[edit])
     _refused_resume(world, counts, approvals)
 
 
-def test_a_refused_step_is_still_superseded_by_a_new_message() -> None:
+def test_a_host_park_with_no_record_is_carried_out_once_approved() -> None:
     counts: dict[str, int] = {}
     world, approvals = _parked_by_a_host(counts)
     world.edit(_drop_record)
-    for approval in approvals:
-        record_approval(world.session(), approval, True)
-    _runtime(counts, "free", "x").send(world.session(), "something else")
-    assert counts.get("x", 0) == 0
-    assert world.outcomes()["c1"][0].startswith("Tool call was not run")
+    _carried_out(world, counts, approvals)
+
+
+def test_a_new_message_beside_the_yes_carries_the_call_of_a_step_with_no_record_out() -> None:
+    counts: dict[str, int] = {}
+    world, approvals = _parked_by_a_host(counts)
+    world.edit(_drop_record)
+    _carried_out(world, counts, approvals, "something else")
 
 
 def test_a_runtime_park_with_no_record_resumes_within_its_recorded_names() -> None:
@@ -211,7 +235,7 @@ def test_a_runtime_park_with_no_record_resumes_within_its_recorded_names() -> No
         record_approval(world.session(), approval, True)
     _runtime(counts, "free", "x").send(world.session(), "")
     assert counts.get("x", 0) == 0
-    assert world.outcomes()["c1"] == [NOT_OFFERED]
+    assert world.outcomes()["c1"] == ["Not run: x is not available to this run."]
 
 
 def test_another_runtime_resuming_with_none_registered_never_runs_what_the_park_lacked() -> None:

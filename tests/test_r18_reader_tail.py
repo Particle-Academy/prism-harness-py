@@ -3,8 +3,8 @@ reference's fifth-edition shapes; harness-thread-rows thr-0055, thr-0056).
 
 - A step at the TAIL of the thread (nothing follows it) whose call has no
   outcome is left OPEN for a reader: nothing has answered it. Every request
-  answers it: a resume sends "Tool call was interrupted, it may have run",
-  and a new message supersedes the step, storing the replaced result first.
+  answers it: a resume and a new message both send "Tool call has no stored
+  result, it may have run".
 - Arguments that cannot be used (not JSON, not a map) are shown to a reader
   and to the client alike as core records them: ``"]"`` with
   ``arguments_malformed``. Never ``{}`` and never the model's text; the flag
@@ -19,7 +19,7 @@ from test_review_r16_items import misplaced
 from test_runtime import a_session, guarded_runtime
 
 from prism_harness import LlmRequest, LlmResponse
-from prism_harness.thread_rows import INTERRUPTED_RESULT, SUPERSEDED_RESULT, placed_rows
+from prism_harness.resume_rows import INTERRUPTED_RESULT, placed_rows
 
 TAIL: list[dict[str, Any]] = [
     {"type": "user", "content": "Weather?", "harness": True},
@@ -100,12 +100,12 @@ def test_a_resume_request_answers_the_tail_call_interrupted_and_flags_unusable_a
     assert misplaced(list(requests[-1].messages)) == []
 
 
-def test_a_new_message_stores_the_replaced_result_and_sends_it() -> None:
+def test_a_new_message_sends_that_a_call_of_the_applications_step_may_have_run() -> None:
     session, runtime, requests = _world()
 
     runtime.send(session, "Something else.")
 
-    assert _sent(requests[-1]) == ([("]", True)], [SUPERSEDED_RESULT])
+    assert _sent(requests[-1]) == ([("]", True)], [INTERRUPTED_RESULT])
     stored = [
         entry["result"]
         for row in session.thread().rows()
@@ -113,4 +113,4 @@ def test_a_new_message_stores_the_replaced_result_and_sends_it() -> None:
         for entry in row.get("tool_results", [])
         if entry.get("tool_call_id") == "h1"
     ]
-    assert stored == [SUPERSEDED_RESULT]
+    assert stored == []

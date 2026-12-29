@@ -47,9 +47,9 @@ from prism_harness import (
     record_approval,
 )
 from prism_harness.plans.service import Plans
+from prism_harness.resume_rows import pending_approval_ids
 from prism_harness.run_starts import StartRefused
 from prism_harness.runtime import current_turn_run, current_turn_run_id
-from prism_harness.thread_rows import pending_approval_ids
 
 
 @pytest.fixture(autouse=True)

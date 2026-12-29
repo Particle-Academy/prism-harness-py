@@ -10,10 +10,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from prism_harness.thread_rows import (
+from prism_harness.resume_rows import (
+    _step_approvals,
     ended_approval_ids,
     pending_approval_ids,
-    repeats_call_ids,
+    repeats_paused_ids,
     requested_step,
     standing_decisions,
     step_requests,
@@ -90,8 +91,14 @@ def approval_decisions(rows: Rows) -> dict[str, bool]:
         if row.get("type") == "tool_result"
         for response in _dicts(row.get("tool_approval_responses"))
     }
+    # No call of a step with a repeated id runs, whatever a person decided.
+    never = {
+        approval_id
+        for approval_id, step in _step_approvals(rows).items()
+        if repeats_paused_ids(rows[step])
+    }
     return {
-        approval_id: decision["approved"]
+        approval_id: decision["approved"] and approval_id not in never
         for approval_id, decision in standing_decisions(rows).items()
         if approval_id not in ended and approval_id in held
     }
@@ -120,7 +127,7 @@ def approved_calls_awaiting_result(rows: Rows, name: str, digest: str) -> int:
                         response["approval_id"], True
                     ) and (response.get("approved") is True)
     for row in [] if at is None else [rows[at]]:
-        if repeats_call_ids(row):
+        if repeats_paused_ids(row):
             # No call of a step with a repeated id is approved (G-392).
             return 0
         approved = {approval_id for approval_id, yes in decided.items() if yes}

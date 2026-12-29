@@ -7,11 +7,11 @@ registered later: the resume answers it "Tool call was not run because its
 tool is not offered" and runs no handler. Whether a tool was supplied is
 what the parked step's own stored offer says, written in the same leased
 write as the step, and read only on a step the harness wrote. A new message
-is accepted and supersedes the step, as for any parked step.
+is accepted, and the call reads the same.
 
 A step with no stored offer (an older worker's, or a host's) fails closed
-only when the tool is not supplied at the resume; supplied, it keeps the
-rule it had.
+only when the tool is not supplied at the resume; supplied, a person's yes
+carries its call out.
 
 Entered at the real seams: ``AgentRuntime.send``, ``record_approval`` and
 ``thread().record`` as a host.
@@ -24,6 +24,7 @@ import tempfile
 from typing import Any
 
 import pytest
+from test_repeated_call_ids_in_a_step import approved_calls
 from test_runtime import CountingTool
 
 from prism_harness import (
@@ -40,7 +41,6 @@ from prism_harness import (
 )
 
 NOT_OFFERED = "Tool call was not run because its tool is not offered"
-SUPERSEDED = "Tool call was not run because a later step replaced it"
 
 MODES = ModeRegistry(
     {
@@ -115,7 +115,7 @@ def test_a_call_parked_while_its_tool_was_unsupplied_never_runs_once_it_is_suppl
     assert world.outcomes() == {"c1": [NOT_OFFERED]}
 
 
-def test_a_new_message_is_accepted_and_supersedes_the_unsupplied_call() -> None:
+def test_a_new_message_is_accepted_and_the_unsupplied_call_never_runs() -> None:
     world = _World()
     approval = world.park("echo")
     record_approval(world.session(), approval, True)
@@ -124,7 +124,7 @@ def test_a_new_message_is_accepted_and_supersedes_the_unsupplied_call() -> None:
 
     assert response.finish_reason == "stop"
     assert world.counts == {}
-    assert world.outcomes() == {"c1": [SUPERSEDED]}
+    assert world.outcomes() == {"c1": [NOT_OFFERED]}
 
 
 def test_a_host_row_claiming_the_tool_was_supplied_does_not_make_the_call_runnable() -> None:
@@ -195,22 +195,27 @@ def _without_offer(world: _World) -> None:
 
 
 @pytest.mark.parametrize("supplied", [("echo", "lookup"), ("echo",)], ids=["supplied", "not"])
-def test_a_step_with_no_stored_offer_and_no_names_refuses_the_resume(
+def test_a_step_with_no_stored_offer_and_no_names_runs_only_a_supplied_tool(
     supplied: tuple[str, ...],
 ) -> None:
-    """Neither a record nor recorded names: the step cannot be judged by what
-    it recorded at the park, and the resuming runtime's offer never grants,
-    so the resume is refused, whatever that runtime supplies."""
+    """Neither a record nor recorded names: what was supplied at the park is not
+    known, so a person's yes carries the call out where this run supplies the tool,
+    once. Where it does not, nothing runs."""
     world = _World()
     approval = world.park("echo")
     _without_offer(world)
     record_approval(world.session(), approval, True)
 
-    with pytest.raises(HarnessError) as error:
-        world.runtime(*supplied).send(world.session(), "")
+    assert approved_calls(world.session()) == [("lookup", {"q": 1})]
 
-    assert str(getattr(error.value.code, "value", error.value.code)) == "offer_probe_required"
-    assert world.counts == {}
+    for _ in range(2):
+        world.runtime(*supplied).send(world.session(), "")
+        if "lookup" in supplied:
+            assert world.counts == {"lookup": 1}
+            assert world.outcomes() == {"c1": ["lookup:"]}
+        else:
+            assert world.counts == {}
+            assert world.outcomes() == {"c1": ["Not run: lookup is not available to this run."]}
 
 
 def test_a_step_with_no_record_but_its_names_resumes_within_them() -> None:
@@ -228,4 +233,4 @@ def test_a_step_with_no_record_but_its_names_resumes_within_them() -> None:
     world.runtime("echo", "lookup").send(world.session(), "")
 
     assert world.counts == {}
-    assert world.outcomes() == {"c1": [NOT_OFFERED]}
+    assert world.outcomes() == {"c1": ["Not run: lookup is not available to this run."]}

@@ -17,12 +17,13 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from test_repeated_call_ids import (
+from test_repeated_call_ids_in_a_step import (
     Recording,
     child_parked_on,
     park,
     rows,
     start_again,
+    stored_park,
 )
 
 from prism_harness import HarnessError, Session, record_approval
@@ -31,13 +32,13 @@ from prism_harness.plans.thread_facts import (
     approved_calls_awaiting_result,
     pending_approval_calls,
 )
-from prism_harness.thread_rows import (
-    approval_tool_scope,
+from prism_harness.resume_rows import (
     decided_unresolved_ids,
     paused_approval_row,
     pending_approval_ids,
     requested_step,
 )
+from prism_harness.resume_rows import paused_tool_scope as approval_tool_scope
 from prism_harness.tool_policy import args_digest
 
 
@@ -114,7 +115,7 @@ def test_a_row_between_the_park_and_the_decision_never_runs_a_same_id_call(
     kind: str, how: str
 ) -> None:
     world = Recording()
-    _, approvals = park(world, *SAME_ID)
+    _, approvals = stored_park(world, *SAME_ID)
     insert(world.fresh().root(), kind)
 
     decide_all(world, world.fresh().root(), approvals, how)
@@ -124,15 +125,15 @@ def test_a_row_between_the_park_and_the_decision_never_runs_a_same_id_call(
     world.fresh().runtime.send(world.root(), "")
 
     assert world.ran_with == []
-    # Any decision that was recorded is a denial: nothing reads approved.
-    assert all(not approved for approved, _ in stored_decisions(world.root()).values())
+    # Each decision is stored as it was given, and nothing reads approved.
+    assert all(approved is True for approved, _ in stored_decisions(world.root()).values())
     assert all(v is False for v in approval_decisions(rows(world.root())).values())
 
 
 @pytest.mark.parametrize("kind", sorted(INSERTED))
 def test_a_row_between_the_decision_and_the_resume_never_runs_a_same_id_call(kind: str) -> None:
     world = Recording()
-    _, approvals = park(world, *SAME_ID)
+    _, approvals = stored_park(world, *SAME_ID)
     decide_all(world, world.fresh().root(), approvals, "record_approval")
     insert(world.fresh().root(), kind)
     world.text("Done.")
@@ -180,7 +181,7 @@ def test_every_reader_selects_the_same_step(kind: str) -> None:
     """The decision checks, the guard, the resolver's decisions and the plan
     readers agree on the step: either the parked one, or none."""
     world = Recording()
-    _, approvals = park(world, *SAME_ID)
+    _, approvals = stored_park(world, *SAME_ID)
     insert(world.fresh().root(), kind)
     stored = rows(world.fresh().root())
     step = requested_step(stored)

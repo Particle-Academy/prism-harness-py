@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Container, Iterable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
 from prism_harness.address import validate_agent
 from prism_harness.errors import HarnessError
 from prism_harness.registration import RegistrationCollision, registration_owner
+from prism_harness.subagents import Subagent
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from prism_harness.session import Session
@@ -202,6 +204,7 @@ class ToolRegistry:
         session: Session | None = None,
         *,
         strict: bool = False,
+        absent: Container[str] = (),
     ) -> dict[str, HarnessTool]:
         """Resolve the named tools for a session.
 
@@ -211,7 +214,9 @@ class ToolRegistry:
         """
         return {
             name: entry.tool
-            for name, entry in self.resolve_detailed(names, session, strict=strict).items()
+            for name, entry in self.resolve_detailed(
+                names, session, **_only_where_they_say_something(strict, absent)
+            ).items()
         }
 
     def resolve_detailed(
@@ -220,16 +225,24 @@ class ToolRegistry:
         session: Session | None = None,
         *,
         strict: bool = False,
+        absent: Container[str] = (),
     ) -> dict[str, ResolvedTool]:
         """As the reference resolves: a name no source supplies is LEFT OUT,
         never granted, so a mode naming such a tool is offered the rest.
         Inside an agent namespace a name the namespace does not register is
         refused, and ``strict=True`` refuses any such name, with
-        ``tool_not_available``."""
+        ``tool_not_available``.
+
+        ``absent`` are names the session's mode has no subagent under, though another
+        mode has: a factory that cannot build one of these supplies nothing. It is
+        passed only where the names asked for hold such a one, so an override without
+        the keyword serves every other run, and refuses that one before any call."""
         if session is not None and session.agent != self._agent:
             if self._agent is not None:
                 raise ValueError("Harness registry/session agent mismatch.")
-            return self.for_agent(session.agent).resolve_detailed(names, session, strict=strict)
+            return self.for_agent(session.agent).resolve_detailed(
+                names, session, **_only_where_they_say_something(strict, absent)
+            )
         provided: dict[str, HarnessTool] = {}
         metadata = self._metadata.copy()
 
@@ -268,7 +281,12 @@ class ToolRegistry:
                     f"{name} (needs a session to build)", available
                 )
 
-            built = factory(session)
+            try:
+                built = factory(session)
+            except Exception:
+                if name in absent:
+                    continue
+                raise
             if self._strict() and built.name != name:
                 raise ValueError(f"Session-bound tool factory [{name}] returned [{built.name}].")
             if built.name != name:
@@ -281,6 +299,24 @@ class ToolRegistry:
             resolved[name] = ResolvedTool(built, self._factory_owners[name], "factory")
 
         return resolved
+
+
+def _only_where_they_say_something(strict: bool, absent: Container[str]) -> dict[str, Any]:
+    """The keywords of ``resolve_detailed`` that are not at their default, so that an
+    application's override with fewer keywords is asked for no more than it can do."""
+    given: dict[str, Any] = {"strict": True} if strict else {}
+    return {**given, "absent": absent} if absent else given
+
+
+def subagent_of(tool: object) -> Subagent | None:
+    """The subagent a tool runs, through whatever this package wrapped it in, or None
+    for a tool that is none (or a tool class of the application, which does not say)."""
+    while tool is not None:
+        subagent = getattr(tool, "_subagent", None)
+        if isinstance(subagent, Subagent):
+            return subagent
+        tool = tool._tool if isinstance(tool, (AuthorizedTool, ScopedTool)) else None
+    return None
 
 
 class ScopedTool:
@@ -356,11 +392,21 @@ class AuthorizedTool:
         tier = getattr(self._tool, "tier", None)
         return tier if isinstance(tier, str) else None
 
-    def handle(self, args: dict[str, Any]) -> Any:
-        if not self._authorizer.allows_call(self._session, self._tool, args):
-            raise HarnessError.call_not_authorized(self._tool.name)
+    def allowed_now(self, session: Session) -> list[HarnessTool]:
+        """This tool when the offer policy still allows it, or nothing."""
+        return self._authorizer.allowed(session, {self.name: self._tool})
 
-        return self._tool.handle(args)
+    def asked(self, args: dict[str, Any]) -> tuple[HarnessTool, bool]:
+        """The tool itself, and whether the call policy allows this call of it."""
+        return self._tool, bool(self._authorizer.allows_call(self._session, self._tool, args))
+
+    def handle(self, args: dict[str, Any]) -> Any:
+        # The policy gets a copy: what it changes there does not reach the tool.
+        tool, allowed = self.asked(deepcopy(args))
+        if not allowed:
+            raise HarnessError.call_not_authorized(tool.name)
+
+        return tool.handle(args)
 
 
 class ToolAuthorizer:

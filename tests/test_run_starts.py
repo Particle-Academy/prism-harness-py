@@ -303,18 +303,13 @@ def test_a_host_context_stop_refuses_the_subagent_tool_inside_a_turn(code: str) 
     assert tree_records(world) == {}
 
 
-@pytest.mark.parametrize(
-    ("task", "reason"),
-    [(7, "the task is not text"), ("\u200b\u3000 \t", "the task is empty")],
-)
-def test_a_task_that_is_not_text_or_blank_refuses_the_tool_inside_a_turn(
-    task: object, reason: str
-) -> None:
+@pytest.mark.parametrize("task", [7, "\u200b\u3000 \t"])
+def test_a_task_that_is_not_text_or_blank_refuses_the_tool_inside_a_turn(task: object) -> None:
     world = World()
 
     following = delegate_in_a_turn(world, {"task": task})
 
-    assert f"The [worker] subagent did not run: {reason}." in following
+    assert "The [worker] subagent did not start: its task has to be text." in following
     assert child_requests(world) == 0
     assert child_records(world) == {}
     assert tree_records(world) == {}

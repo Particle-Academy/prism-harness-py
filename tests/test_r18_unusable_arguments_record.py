@@ -40,7 +40,7 @@ from prism_harness import (
 )
 from prism_harness.thread_rows import UNUSABLE_ARGUMENTS_RECORD
 
-NOT_AN_OBJECT = "Not run: the arguments for lookup are not a JSON object."
+MAY_HAVE_RUN = "Tool call has no stored result, it may have run"
 
 
 class Lookup:
@@ -189,4 +189,6 @@ def test_a_stored_marked_record_never_becomes_a_call_that_runs(
     runtime.send(session, "")
 
     assert lookup.received == []
-    assert NOT_AN_OBJECT in json.dumps(requests[0].messages)
+    # The application recorded the step, so it may have run the call itself.
+    [read] = [e["result"] for m in requests[0].messages for e in m.get("tool_results") or []]
+    assert read == MAY_HAVE_RUN

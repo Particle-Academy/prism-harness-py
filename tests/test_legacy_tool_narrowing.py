@@ -45,12 +45,15 @@ def test_explicit_legacy_narrowing_and_native_defaults(
     pending = harness.for_agent("support") if named else harness
     session = pending.for_(Participant("test", "narrowing")).session("tools")
 
+    ran: list[str] = []
+
     class Tool:
         def __init__(self, name: str) -> None:
             self.name = name
 
         def handle(self, args: dict[str, object]) -> str:
-            raise AssertionError("No handler may run")
+            ran.append(self.name)
+            return "ran"
 
     tools = ToolRegistry().register(Tool("inside")).register(Tool("outside"))
     tools.for_agent("support").register(Tool("inside"), "support").register(
@@ -90,3 +93,4 @@ def test_explicit_legacy_narrowing_and_native_defaults(
     else:
         turn()
         assert requests == [expected]
+    assert ran == []

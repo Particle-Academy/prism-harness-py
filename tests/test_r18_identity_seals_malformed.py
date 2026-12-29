@@ -20,7 +20,8 @@ from typing import Any
 
 import pytest
 
-from prism_harness.thread_rows import UNUSABLE_ARGUMENTS_RECORD, as_ran
+from prism_harness.resume_rows import as_ran
+from prism_harness.thread_rows import UNUSABLE_ARGUMENTS_RECORD
 
 RAW = 'ZQXRAW{"a": '
 MALFORMED = [{"id": "c1", "result_id": "r1", "name": "t", "arguments": RAW}]

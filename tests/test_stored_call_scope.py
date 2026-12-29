@@ -28,7 +28,7 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
-from prism_harness.thread_rows import unusable_stored_calls
+from prism_harness.resume_rows import unusable_paused_calls as unusable_stored_calls
 
 MODES = ModeRegistry(
     {

@@ -29,7 +29,7 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
-from prism_harness.thread_rows import SUPERSEDED_RESULT, pending_approval_ids
+from prism_harness.resume_rows import SUPERSEDED_RESULT, pending_approval_ids
 
 
 def _parked() -> tuple[Any, AgentRuntime, dict[str, int], str]:
@@ -105,7 +105,7 @@ def test_a_host_row_that_is_only_a_copy_replaces_nothing(shape: str, when: str) 
 
 
 def test_a_host_row_with_a_call_of_its_own_still_replaces_the_step() -> None:
-    session, _, counts, approval = _parked()
+    session, runtime, counts, approval = _parked()
     session.thread().record(
         [
             {
@@ -115,8 +115,10 @@ def test_a_host_row_with_a_call_of_its_own_still_replaces_the_step() -> None:
             }
         ]
     )
-    assert _denials(session) == [SUPERSEDED_RESULT]
+    assert _denials(session) == []
     assert approval not in pending_approval_ids(session.thread().rows())
+    runtime.send(session, "")
+    assert _denials(session) == [SUPERSEDED_RESULT]
     assert counts == {}
 
 
@@ -124,7 +126,7 @@ def test_the_public_rows_view_drops_a_row_that_is_only_a_copy() -> None:
     """``Thread.rows()`` drops a host row that is nothing but a copy, as the
     reference's view does; ``Thread.messages()`` (the stored history, the
     reference's ``storedMessages()``) keeps it as stored."""
-    from prism_harness.thread_rows import COPIED_ROW
+    from prism_harness.resume_rows import COPIED_ROW
 
     session, _, _, approval = _parked()
     step = _step(session)

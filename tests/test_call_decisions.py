@@ -132,6 +132,7 @@ def test_a_call_policy_is_never_asked_about_unusable_arguments(arguments: Any) -
 
     assert asked == []
     assert ran == []
+    assert any(entry.message.get("tool_calls") for entry in session.thread().messages())
 
 
 @pytest.mark.parametrize(
@@ -161,6 +162,7 @@ def test_a_call_policy_that_raises_never_runs_the_call() -> None:
     _send(runtime, session, "go")
 
     assert ran == []
+    assert any(entry.message.get("tool_calls") for entry in session.thread().messages())
 
 
 def test_a_call_policy_that_raises_at_resume_never_runs_the_approved_call() -> None:

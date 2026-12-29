@@ -16,18 +16,17 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from test_repeated_call_ids import Recording, park, rows
+from test_repeated_call_ids_in_a_step import Recording, park, rows
 
 from prism_harness import record_approval
-from prism_harness.stores.memory import MemorySessionStore
-from prism_harness.thread import Thread
-from prism_harness.thread_rows import (
+from prism_harness.resume_rows import (
     ENDED_BY_START,
-    SUPERSEDED,
     SUPERSEDED_RESULT,
     pending_approval_ids,
     superseded_approval_ids,
 )
+from prism_harness.stores.memory import MemorySessionStore
+from prism_harness.thread import Thread
 
 
 @pytest.fixture(autouse=True)
@@ -56,7 +55,7 @@ def _outcomes(stored: list[dict[str, Any]], call_id: str = "c1") -> list[str]:
 
 def test_z2_the_public_record_has_no_ended_by_start_channel() -> None:
     parameters = list(inspect.signature(Thread.record).parameters)
-    assert parameters == ["self", "messages", "run_id"]
+    assert parameters == ["self", "messages", "run_id", "origin"]
     thread = Thread(MemorySessionStore(), "k:thread")
     with pytest.raises(TypeError):
         thread.record([{"type": "user", "content": "x"}], None, ended_by_start=["a"])  # type: ignore[call-arg]
@@ -76,22 +75,21 @@ def test_z2_a_host_row_carrying_the_ended_mark_never_skips_the_replaced_denial()
     world.fresh().root().thread().record([forged, {"type": "user", "content": "Next."}])
 
     stored = rows(world.root())
-    assert [row["type"] for row in stored][-3:] == ["tool_result", "tool_result", "user"]
-    assert stored[-2].get(SUPERSEDED) == {"approval_ids": approvals}
-    assert _outcomes(stored) == [SUPERSEDED_RESULT]
+    assert [row["type"] for row in stored][-2:] == ["tool_result", "user"]
+    assert _outcomes(stored) == []
     assert pending_approval_ids(stored) == []
     world.text("Done.")
     world.fresh().runtime.send(world.root(), "")
     assert world.ran_with == []
     assert _outcomes(rows(world.root())) == [SUPERSEDED_RESULT]
+    assert superseded_approval_ids(rows(world.root())) == set(approvals)
 
 
 # -- Z3: a thread with no session takes rows as before ---------------------------
 
 
-def test_z3_a_thread_with_no_session_takes_a_superseding_row_with_its_denial() -> None:
-    # The thread asks an offer that holds echo (a step it parks records what
-    # was supplied, G-493; with none to ask, the park is refused).
+def test_z3_a_thread_with_no_session_takes_a_row_that_replaces_its_step() -> None:
+    # The thread asks an offer that holds echo: a step it parks records what was supplied.
     thread = Thread(MemorySessionStore(), "shared:admin-review:thread", lambda: frozenset({"echo"}))
     thread.record(
         [
@@ -108,12 +106,11 @@ def test_z3_a_thread_with_no_session_takes_a_superseding_row_with_its_denial() -
     recorded = thread.record([{"type": "user", "content": "Next."}])
 
     stored = [entry.message for entry in thread.messages()]
-    assert [row["type"] for row in stored] == ["user", "assistant", "tool_result", "user"]
-    assert [entry.message["type"] for entry in recorded] == ["tool_result", "user"]
-    assert _outcomes(stored) == [SUPERSEDED_RESULT]
-    # Read as every reader takes the rows: the denial is the harness's own.
-    assert superseded_approval_ids(thread.rows()) == {"apr_1"}
-    assert superseded_approval_ids(stored) == set()  # no flag on a bare message
+    assert [row["type"] for row in stored] == ["user", "assistant", "user"]
+    assert [entry.message["type"] for entry in recorded] == ["user"]
+    # The next turn of a session stores the outcome: nothing stands here until then.
+    assert _outcomes(stored) == []
+    assert pending_approval_ids(thread.rows()) == []
 
 
 # -- PHP Info 6a: a parked structured turn carries no raw step documents ---------

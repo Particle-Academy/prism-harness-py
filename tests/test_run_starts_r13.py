@@ -3,9 +3,9 @@
 1. An approval reads ENDED when ANY result row after its own request row and
    before the next assistant row carries ``harness_ended_by_start`` naming
    it, not only the first row that carries its call id (P1, P1b).
-3. On a step whose call ids repeat, every recorded decision is a DENIAL with
-   the G-392 text, and results are matched to calls BY POSITION, never through
-   a map keyed by call id: a gated call that shares its id with an UNGATED call
+3. On a step whose call ids repeat, a decision is stored as it was given and
+   approves nothing: no gated call of it runs. Results are matched to calls BY
+   POSITION, never through a map keyed by call id: a gated call that shares its id with an UNGATED call
    is still pending, so a runner start ends it with its own approval, and a
    resume denies it (P3, four variants; P4).
 4. The Session object that committed a start cannot re-enter that start's
@@ -27,9 +27,10 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
-from test_repeated_call_ids import (
+from test_repeated_call_ids_in_a_step import (
     REPEATED,
     Recording,
+    again,
     child_parked_on,
     rows,
     say,
@@ -44,7 +45,6 @@ from test_step_allowance import World, rewrite_paused_row
 from test_step_allowance_r6 import dead_approval_child
 
 from prism_harness import (
-    HarnessError,
     RunBudget,
     RunContext,
     Session,
@@ -54,11 +54,7 @@ from prism_harness import (
 )
 from prism_harness.plans.service import Plans
 from prism_harness.plans.thread_facts import approval_decisions, pending_approval_calls
-from prism_harness.thread_rows import (
-    ENDED_BY_START,
-    ended_approval_ids,
-    pending_approval_ids,
-)
+from prism_harness.resume_rows import ENDED_BY_START, ended_approval_ids, pending_approval_ids
 
 
 @pytest.fixture(autouse=True)
@@ -93,45 +89,32 @@ UNGATED_FIRST = "ungated-first"
 
 
 def mixed(call_id: str, order: str) -> tuple[tuple[str, str, dict[str, Any]], ...]:
-    """A step whose gated ``echo`` shares its id with the ungated ``lookup``."""
+    """A step whose gated ``echo`` has the id of the ungated ``lookup``."""
     gated = (call_id, "echo", {"n": 1})
     ungated = (call_id, "lookup", {"n": 9})
     return (gated, ungated) if order == GATED_FIRST else (ungated, gated)
 
 
-def park_mixed(world: Recording, call_id: str, order: str) -> str:
-    """The worker child, started by the runner, parks on the mixed step: the
-    ungated call runs at once (its result row carries the shared id) and the
-    gated one asks for one approval."""
-    parent = world.root()
-    subagent = world.runtime.mode_for(parent).subagents["worker"]
-    say(world, *mixed(call_id, order))
-    SubagentRunner(world.harness, world.runtime).run(
-        subagent, parent, RunContext.root("root", RunBudget(8)), "root", "go"
-    )
-    approvals = pending_approval_ids(rows(world.child("worker")))
-    assert len(approvals) == 1
-    assert world.ran_with == [("lookup", {"n": 9})]
-    return approvals[0]
+def park_mixed(world: Recording, order: str) -> str:
+    """The worker child waits at the mixed step, as version 0.5.5 stored it: the
+    ungated call has its result (under the shared id) and a person was asked
+    about the gated one."""
+    [approval] = child_parked_on(world, *mixed("dup", order))
+    assert pending_approval_ids(rows(world.child("worker"))) == [approval]
+    assert world.ran_with == []
+    return approval
 
 
-VARIANTS = [
-    pytest.param("dup", GATED_FIRST, id="dup-gated-first"),
-    pytest.param("dup", UNGATED_FIRST, id="dup-ungated-first"),
-    pytest.param("", GATED_FIRST, id="empty-gated-first"),
-    pytest.param("", UNGATED_FIRST, id="empty-ungated-first"),
-]
+ORDERS = [GATED_FIRST, UNGATED_FIRST]
 
 
 # -- 1 and 3. a start ends the gated call whatever shares its id (P1, P3) --------
 
 
-@pytest.mark.parametrize(("call_id", "order"), VARIANTS)
-def test_a_start_ends_a_gated_call_that_shares_its_id_with_an_ungated_one(
-    call_id: str, order: str
-) -> None:
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_start_ends_a_gated_call_that_shares_its_id_with_an_ungated_one(order: str) -> None:
     world = Recording()
-    approval = park_mixed(world, call_id, order)
+    approval = park_mixed(world, order)
     # A person approves while the approval is answerable.
     record_approval(world.fresh().child("worker"), approval, True)
 
@@ -141,29 +124,29 @@ def test_a_start_ends_a_gated_call_that_shares_its_id_with_an_ungated_one(
     assert marks(world) == [{"approval_ids": [approval]}]
     assert approval in ended_approval_ids(stored)
     assert approval_decisions(stored).get(approval) is not True
+    # The same yes again raises nothing, stores nothing and runs nothing.
+    before = [entry.message for entry in world.fresh().child("worker").thread().messages()]
+    record_approval(world.fresh().child("worker"), approval, True)
+    after = [entry.message for entry in world.fresh().child("worker").thread().messages()]
+    assert after == before
     assert ("echo", {"n": 1}) not in world.ran_with
-    with pytest.raises(HarnessError) as caught:
-        record_approval(world.fresh().child("worker"), approval, True)
-    assert caught.value.code == "approval_not_pending"
 
 
-@pytest.mark.parametrize(("call_id", "order"), VARIANTS)
-def test_the_pending_approval_names_the_gated_call_not_its_ungated_twin(
-    call_id: str, order: str
-) -> None:
+@pytest.mark.parametrize("order", ORDERS)
+def test_the_pending_approval_names_the_gated_call_not_its_ungated_twin(order: str) -> None:
     """The plan's view of what a person is asked about (TS I-5)."""
     world = Recording()
-    approval = park_mixed(world, call_id, order)
+    approval = park_mixed(world, order)
 
     (pending,) = pending_approval_calls(child_rows(world))
     assert pending["id"] == approval
     assert pending["name"] == "echo"
 
 
-@pytest.mark.parametrize(("call_id", "order"), VARIANTS)
-def test_a_resume_denies_the_gated_call_with_the_repeated_id_text(call_id: str, order: str) -> None:
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_resume_denies_the_gated_call_with_the_repeated_id_text(order: str) -> None:
     world = Recording()
-    approval = park_mixed(world, call_id, order)
+    approval = park_mixed(world, order)
     record_approval(world.fresh().child("worker"), approval, True)
     world.text("Done.")
 
@@ -182,32 +165,55 @@ def test_a_resume_denies_the_gated_call_with_the_repeated_id_text(call_id: str, 
     assert approval_decisions(stored).get(approval) is False
 
 
-@pytest.mark.parametrize(("call_id", "order"), VARIANTS)
-def test_a_decision_on_a_mixed_repeated_step_is_recorded_as_a_denial(
-    call_id: str, order: str
-) -> None:
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_yes_on_a_mixed_repeated_step_is_stored_as_given_and_approves_nothing(order: str) -> None:
     world = Recording()
-    approval = park_mixed(world, call_id, order)
+    approval = park_mixed(world, order)
     record_approval(world.fresh().child("worker"), approval, True)
 
-    assert stored_decisions(world) == [
-        {"approval_id": approval, "approved": False, "reason": REPEATED}
-    ]
+    assert stored_decisions(world) == [{"approval_id": approval, "approved": True, "reason": None}]
+    assert approval_decisions(child_rows(world)) == {approval: False}
 
 
-# -- 3 (P4 / I1). every decision on a repeated-id step is a denial ---------------
-
-
-@pytest.mark.parametrize("call_id", ["dup", ""], ids=["same-id", "empty-id"])
-def test_every_decision_on_a_repeated_id_step_is_recorded_as_a_denial(call_id: str) -> None:
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_gated_call_without_an_id_beside_an_ungated_one_asks_nobody(order: str) -> None:
     world = Recording()
-    approvals = child_parked_on(world, (call_id, "echo", {"n": 1}), (call_id, "echo", {"n": 2}))
+    parent = world.root()
+    subagent = world.runtime.mode_for(parent).subagents["worker"]
+    say(world, *mixed("", order))
+    world.text("Child answer.")
+    SubagentRunner(world.harness, world.runtime).run(
+        subagent, parent, RunContext.root("root", RunBudget(8)), "root", "go"
+    )
+
+    assert world.ran_with == [("lookup", {"n": 9})]
+    stored = child_rows(world)
+    assert not any(row.get("tool_approval_requests") for row in stored)
+    assert {
+        entry["tool_name"]: entry["result"]
+        for row in stored
+        if row.get("type") == "tool_result"
+        for entry in row["tool_results"]
+    } == {"echo": again("echo"), "lookup": "lookup:9"}
+
+    start_again(world)
+
+    assert world.ran_with == [("lookup", {"n": 9})]
+    assert marks(world) == []
+
+
+# -- 3 (P4 / I1). no decision on a repeated-id step approves a call ---------------
+
+
+def test_each_decision_on_a_repeated_id_step_is_stored_as_given_and_approves_nothing() -> None:
+    world = Recording()
+    approvals = child_parked_on(world, ("dup", "echo", {"n": 1}), ("dup", "echo", {"n": 2}))
     record_approval(world.fresh().child("worker"), approvals[0], True)
     record_approval(world.fresh().child("worker"), approvals[1], False, "no")
 
     assert stored_decisions(world) == [
-        {"approval_id": approvals[0], "approved": False, "reason": REPEATED},
-        {"approval_id": approvals[1], "approved": False, "reason": REPEATED},
+        {"approval_id": approvals[0], "approved": True, "reason": None},
+        {"approval_id": approvals[1], "approved": False, "reason": "no"},
     ]
     assert approval_decisions(child_rows(world)) == dict.fromkeys(approvals, False)
 
@@ -229,17 +235,12 @@ def test_a_unique_id_step_still_records_each_decision_as_given() -> None:
 
 def test_one_name_under_one_id_with_unusable_arguments_never_runs_or_reads_approved() -> None:
     """Gemini-style ids: two ``echo`` calls share the id ``echo``, one with
-    arguments that are not a JSON object. Neither runs, and no approval on
-    the step reads approved after a start."""
+    arguments that are not a JSON object. A stored step that asks about both:
+    neither runs, and no approval on it reads approved after a start."""
     world = Recording()
-    parent = world.root()
-    subagent = world.runtime.mode_for(parent).subagents["worker"]
-    say(world, ("echo", "echo", {"n": 1}), ("echo", "echo", "not an object"))  # type: ignore[arg-type]
-    world.text("Child answer.")
-    SubagentRunner(world.harness, world.runtime).run(
-        subagent, parent, RunContext.root("root", RunBudget(8)), "root", "go"
-    )
+    child_parked_on(world, ("echo", "echo", {"n": 1}), ("echo", "echo", "not an object"))  # type: ignore[arg-type]
     approvals = pending_approval_ids(child_rows(world))
+    assert approvals
     for approval in approvals:
         record_approval(world.fresh().child("worker"), approval, True)
     unanswerable(world)
@@ -472,9 +473,10 @@ def test_a_start_that_fails_after_its_task_row_keeps_its_records() -> None:
 # -- new channels ------------------------------------------------------------------
 
 
-def test_a_repeated_id_among_the_requests_alone_records_denials() -> None:
+def test_a_decision_for_a_call_with_two_questions_is_stored_as_given() -> None:
     """A stored step whose calls are unique but whose requests both name one
-    call (written by another writer): every decision on it is a denial."""
+    call (written by another writer): the decision is stored as the person gave it. Only
+    the call with two questions stops."""
     world = Recording()
     approvals = child_parked_on(world, ("a", "echo", {"n": 1}), ("b", "echo", {"n": 2}))
 
@@ -486,8 +488,9 @@ def test_a_repeated_id_among_the_requests_alone_records_denials() -> None:
     record_approval(world.fresh().child("worker"), approvals[0], True)
 
     assert stored_decisions(world) == [
-        {"approval_id": approvals[0], "approved": False, "reason": REPEATED}
+        {"approval_id": approvals[0], "approved": True, "reason": None}
     ]
+    assert world.ran_with == []
 
 
 def test_a_start_whose_task_row_is_written_hands_its_tree_hold_over() -> None:

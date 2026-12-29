@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -48,56 +49,39 @@ class RunBudget:
 
     max_steps: int
     max_cost_usd: float | None = None
-    max_seconds: int | None = None
+    max_seconds: float | None = None
     max_output_tokens_per_call: int | None = None
 
     def __post_init__(self) -> None:
-        # A step cap that is not a whole number is no cap: NaN compares false
-        # with everything and an infinity never runs out, so either would
-        # remove the limit it claims to set (G-387). Refused, never coerced.
-        steps = self.max_steps
-        if isinstance(steps, bool) or not isinstance(steps, int):
-            raise TypeError("max_steps must be a whole number.")
-        if steps < 0:
-            raise ValueError("max_steps must be zero or more.")
+        # A value that no spending can reach would be no cap at all.
+        if not _is_amount(self.max_steps) or self.max_steps % 1:
+            raise ValueError("A step budget must be a whole, non-negative number of steps.")
+        if self.max_cost_usd is not None and not _is_amount(self.max_cost_usd):
+            raise ValueError("A cost budget must be a finite, non-negative number of USD or null.")
+        if self.max_seconds is not None and not _is_amount(self.max_seconds):
+            raise ValueError(
+                "A time budget must be a finite, non-negative number of seconds or null."
+            )
+        # Kept as plain numbers: every later sum and comparison is made on them.
+        object.__setattr__(self, "max_steps", int(self.max_steps))
+        for name in ("max_cost_usd", "max_seconds"):
+            limit = getattr(self, name)
+            if limit is not None and not isinstance(limit, (int, float)):
+                object.__setattr__(self, name, float(limit))
         output = self.max_output_tokens_per_call
         if output is not None and (
             isinstance(output, bool) or not isinstance(output, int) or output < 1
         ):
             raise ValueError("Output ceilings must be positive integers or null.")
-        # A time or cost cap that is not a finite number is no cap either: NaN
-        # compares false with everything, an infinity never runs out, and a
-        # negative one reads as spent by one path and as no limit by another.
-        # Refused where the host builds the budget, never coerced (G-387).
-        for name in ("max_cost_usd", "max_seconds"):
-            if not _limit_ok(getattr(self, name)):
-                raise ValueError(f"{name} must be a finite number, zero or more, or null.")
 
     @classmethod
     def from_config(cls, config: dict[str, Any], default_steps: int = 8) -> RunBudget:
-        output = config.get("max_output_tokens_per_call")
-        if output is not None and (
-            isinstance(output, bool) or not isinstance(output, int) or output < 1
-        ):
-            raise ValueError("Output ceilings must be positive integers or null.")
         steps = config.get("max_steps")
-        if steps is None:
-            steps = default_steps
-        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
-            # A declaration that is not a whole number is refused, never read
-            # as the default: a typo must not raise the cap it meant to set.
-            raise ValueError("A subagent's max_steps must be a whole number, zero or more.")
-        for name in ("max_cost_usd", "max_seconds"):
-            # Checked before conversion: int() of an infinity raises an
-            # OverflowError, and a declaration that cannot be read is refused
-            # the same way however it fails.
-            if not _limit_ok(config.get(name)):
-                raise ValueError(f"A subagent's {name} must be a finite number, zero or more.")
         return cls(
-            max_steps=steps,
-            max_cost_usd=_float_or_none(config.get("max_cost_usd")),
-            max_seconds=_int_or_none(config.get("max_seconds")),
-            max_output_tokens_per_call=output,
+            max_steps=default_steps if steps is None else steps,
+            max_cost_usd=config.get("max_cost_usd"),
+            max_seconds=config.get("max_seconds"),
+            max_output_tokens_per_call=config.get("max_output_tokens_per_call"),
         )
 
     def nested_within(self, parent: RunBudget, ledger: RunLedger) -> RunBudget:
@@ -129,15 +113,14 @@ class RunBudget:
             max_steps=min(parent.max_steps, ledger.steps + self.max_steps),
             max_cost_usd=_lesser(
                 parent.max_cost_usd,
-                None if self.max_cost_usd is None else ledger.cost_usd + self.max_cost_usd,
+                None if self.max_cost_usd is None else ledger.cost_usd + float(self.max_cost_usd),
             ),
-            max_seconds=_int_or_none(
-                _lesser(
-                    None if parent.max_seconds is None else float(parent.max_seconds),
-                    None
-                    if self.max_seconds is None
-                    else int(ledger.elapsed_seconds()) + self.max_seconds,
-                )
+            # Never cut to whole seconds: half a second would become none.
+            max_seconds=_lesser(
+                parent.max_seconds,
+                None
+                if self.max_seconds is None
+                else int(ledger.elapsed_seconds()) + self.max_seconds,
             ),
             max_output_tokens_per_call=(
                 parent.max_output_tokens_per_call
@@ -148,6 +131,15 @@ class RunBudget:
                 )
             ),
         )
+
+
+class _Cancel:
+    """Whether a run was cancelled, and what for: one for each ledger, or one for
+    two of them (:meth:`RunLedger._cancelled_with`)."""
+
+    def __init__(self) -> None:
+        self.on = False
+        self.reason: str | None = None
 
 
 class RunLedger:
@@ -168,10 +160,10 @@ class RunLedger:
         self.root_run_id = root_run_id
         self._started_at = time.monotonic() if started_at is None else started_at
         self._steps = 0
+        self._calls = 0
         self._cost_usd = 0.0
         self._unmetered_runs = 0
-        self._cancelled = False
-        self._cancel_reason: str | None = None
+        self._cancel = _Cancel()
         # Spend by agent label, inside this one account. A label is not a
         # second ledger: every charge also lands in the tree's total above.
         self._agent_cost: dict[str, float] = {}
@@ -186,6 +178,11 @@ class RunLedger:
         return self._steps
 
     @property
+    def calls(self) -> int:
+        """The tool calls the tree's finished runs have started."""
+        return self._calls
+
+    @property
     def cost_usd(self) -> float:
         return self._cost_usd
 
@@ -195,17 +192,25 @@ class RunLedger:
 
     @property
     def cancelled(self) -> bool:
-        return self._cancelled
+        return self._cancel.on
 
     @property
     def cancel_reason(self) -> str | None:
-        return self._cancel_reason
+        return self._cancel.reason
+
+    def _cancelled_with(self, other: RunLedger) -> None:
+        """From here a cancel of either ledger is one of both. What each has spent
+        stays its own."""
+        self._cancel = other._cancel
 
     def elapsed_seconds(self) -> float:
         return time.monotonic() - self._started_at
 
     def record_steps(self, steps: int) -> None:
         self._steps += max(0, steps)
+
+    def record_calls(self, calls: int) -> None:
+        self._calls += max(0, calls)
 
     def agent_cost_usd(self, agent: str) -> float:
         """What calls labelled with ``agent`` have spent in this tree."""
@@ -234,17 +239,18 @@ class RunLedger:
         a cost budget that can never trip -- enforced in the documentation,
         absent at runtime, and indistinguishable from a tree that genuinely
         spent nothing. Counted separately so :meth:`exhaustion` can say the cap
-        is UNENFORCEABLE instead of quietly failing open.
+        is UNENFORCEABLE instead of quietly failing open. A cost that is no
+        finite number of zero or more says as little, and counts as None.
         """
-        if usd is None:
+        if usd is None or not _is_amount(usd):
             self._unmetered_runs += 1
             if agent is not None:
                 self._agent_unmetered[agent] = self._agent_unmetered.get(agent, 0) + 1
             return
 
-        self._cost_usd += max(0.0, usd)
+        self._cost_usd += float(usd)
         if agent is not None:
-            self._agent_cost[agent] = self._agent_cost.get(agent, 0.0) + max(0.0, usd)
+            self._agent_cost[agent] = self._agent_cost.get(agent, 0.0) + float(usd)
 
     def cancel(self, reason: str = "cancelled") -> None:
         """Stop the tree.
@@ -255,8 +261,8 @@ class RunLedger:
         protect, so the in-flight call is allowed to finish and the NEXT step is
         refused.
         """
-        self._cancelled = True
-        self._cancel_reason = reason
+        self._cancel.on = True
+        self._cancel.reason = reason
 
     def remaining_cost(self, budget: RunBudget) -> float | None:
         if budget.max_cost_usd is None:
@@ -267,6 +273,17 @@ class RunLedger:
         if budget.max_seconds is None:
             return None
         return max(0, int(budget.max_seconds - self.elapsed_seconds()))
+
+    def _stopped(self, budget: RunBudget) -> bool:
+        """Whether the tree was cancelled or its time is over: no call starts then."""
+        return self._cancel.on or (
+            budget.max_seconds is not None and self.elapsed_seconds() >= budget.max_seconds
+        )
+
+    def _told(self, reason: str) -> str:
+        """``reason`` as a model may read it: the application's own words for a
+        cancel are not for it. They stay on ``cancel_reason``."""
+        return "its run was cancelled" if self._cancel.on else reason
 
     def exhaustion(self, budget: RunBudget) -> str | None:
         """Why the tree may not spend again -- or None when it may.
@@ -283,7 +300,7 @@ class RunLedger:
         if code == "cancelled":
             # The host's own reason, for the host's own response and logs. The
             # subagent runner never passes it on: it reads exhaustion_code().
-            return self._cancel_reason or "cancelled"
+            return self._cancel.reason or "cancelled"
 
         if code == "steps":
             return f"step budget exhausted ({self._steps} of {budget.max_steps} used)"
@@ -325,7 +342,7 @@ class RunLedger:
 
         A time or cost limit that is not a finite number (forged past the
         constructor) is read as spent, never as no limit."""
-        if self._cancelled:
+        if self._cancel.on:
             return "cancelled"
         steps: Any = budget.max_steps
         if not _finite_limit(steps) or self._steps >= steps:
@@ -581,27 +598,17 @@ def _lesser(a: float | None, b: float | None) -> float | None:
     return min(a, b)
 
 
-def _limit_ok(value: Any) -> bool:
-    """Whether a time or cost limit is usable: absent, or a finite number of
-    zero or more. A limit that is PRESENT but anything else (text such as
-    ``"NAN"``, ``"INF"``, ``"0,50"`` or a quoted ``"60"``, a boolean, a list) is
-    a configuration error, never read as "no limit" (G-387 round 9)."""
-    if value is None:
-        return True
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    return math.isfinite(value) and value >= 0
-
-
 def _finite_limit(value: Any) -> bool:
     """Whether a limit read at run time is a finite number. One forged past the
     constructor (NaN, an infinity, a non-number) is read as spent."""
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
 
 
-def _int_or_none(value: Any) -> int | None:
-    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
-
-
-def _float_or_none(value: Any) -> float | None:
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+def _is_amount(value: Any) -> bool:
+    """A finite number of zero or more. ``True`` and text are no numbers here."""
+    if isinstance(value, bool):
+        return False
+    try:
+        return bool(0 <= value <= sys.float_info.max)
+    except (TypeError, ValueError, ArithmeticError):
+        return False

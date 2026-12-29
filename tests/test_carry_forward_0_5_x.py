@@ -17,6 +17,7 @@ import pytest
 from test_host_provider_content import STEP_CONTENT
 from test_review_r16_items import misplaced
 from test_runtime import GUARDED, CountingTool, a_session, guarded_runtime, once
+from written_by_0_5_5 import a_step
 
 from prism_harness import (
     AgentRuntime,
@@ -33,11 +34,14 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
-from prism_harness.thread_rows import call_results, last_tool_step, owned_rows, step_calls
 
 T = TypeVar("T")
 REPEATED = "Tool call was not run because another call in this step has the same id"
-INTERRUPTED = "Tool call was interrupted, it may have run"
+CALL_AGAIN = (
+    "Not run: this step has more than one call without an id. "
+    "Call echo again, in a reply of its own."
+)
+INTERRUPTED = "Tool call has no stored result, it may have run"
 
 
 # -- G-415 (0.5.x #93/#96/#97): a stored "harness" key earns a host row nothing --
@@ -125,7 +129,8 @@ def test_a_forged_result_in_a_repeated_id_step_on_a_spent_run_leaves_one_outcome
     """Two identical approval-gated calls with the empty id, on Anthropic, in a
     run with no steps left; a host records a result naming the call before the
     decision; both approvals are decided and the run resumed (once, or three
-    times). Nothing runs; the repeated-id denial is stored ONCE; each call
+    times). A yes to the call that has the result is refused, a no is taken.
+    Nothing runs; the open call's text is stored ONCE; each call
     reads exactly one outcome; every request sent, and the next turn's, is
     valid. (PHP's two defects of that seed: (a) the spent resume ends the
     settled calls, (b) the harness's own ending row adds to, never replaces,
@@ -136,12 +141,12 @@ def test_a_forged_result_in_a_repeated_id_step_on_a_spent_run_leaves_one_outcome
     requests: list[LlmRequest] = []
     calls = [LlmToolCall("", "echo", {"value": "P"}), LlmToolCall("", "echo", {"value": "P"})]
     runtime = AgentRuntime(
-        client=once(calls, requests),
+        client=once([], requests),
         modes=SPENT,
         tools=ToolRegistry().register(CountingTool("echo", counts)),
     )
-    pending = runtime.send(session, "go").pending_approvals
-    assert len(pending) == 2
+    approvals = a_step(session, calls)
+    assert len(approvals) == 2
 
     session.thread().record(
         [
@@ -158,8 +163,13 @@ def test_a_forged_result_in_a_repeated_id_step_on_a_spent_run_leaves_one_outcome
             }
         ]
     )
-    for approval in pending:
-        record_approval(session, approval.id, approved)
+    refused: list[tuple[str, str]] = []
+    for approval in approvals:
+        try:
+            record_approval(session, approval, approved)
+        except HarnessError as error:
+            refused.append((approval, error.code))
+    assert refused == ([(approvals[0], "approval_not_pending")] if approved else [])
     for _ in range(resumes):
         runtime.send(session, "")
     runtime.send(session, "Later.")
@@ -172,12 +182,17 @@ def test_a_forged_result_in_a_repeated_id_step_on_a_spent_run_leaves_one_outcome
         if row.get("type") == "tool_result"
         for entry in row["tool_results"]
     ]
-    assert stored.count(REPEATED) == 1
-    assert sorted(stored) == sorted(["forged", REPEATED])
-    step = last_tool_step(rows)
-    assert step is not None
-    paired = call_results(step_calls(rows[step]), owned_rows(rows, step))
-    assert sorted(entry["result"] for entry in paired.values()) == sorted(["forged", REPEATED])
+    unrun = CALL_AGAIN if approved else REPEATED
+    assert stored.count(unrun) == 1
+    # The row with the open call's text repeats the result the step already had.
+    assert set(stored) == {"forged", unrun}
+    read = [
+        entry["result"]
+        for message in requests[-1].messages
+        if message["type"] == "tool_result"
+        for entry in message["tool_results"]
+    ]
+    assert sorted(read) == sorted(["forged", unrun])
     assert [misplaced(list(request.messages)) for request in requests] == [[]] * len(requests)
 
 
@@ -372,25 +387,17 @@ def test_a_second_worker_never_stores_interrupted_for_a_call_still_running(secon
 
 
 def test_what_is_sent_answers_each_call_with_the_result_the_readers_count() -> None:
-    """The review's probe at the real seam: the model's step has calls A(x,
+    """The step version 0.5.5 stored has calls A(x,
     echo, {d: 1}) and B(x, echo, {d: 2}) (one id, as a provider that numbers
-    calls per response may issue; the runtime's own row, so G-418 leaves it
-    as issued); a host records a result row (x, echo, {d: 9}) and then a row
-    (x, echo, {d: 1}). Every reader counts row 1 as A's outcome and row 2 as
-    A's again (a repeated result); B has none. Sent: A answered with row 1's
-    result; row 2's never sent as B's; B answered once by what the harness
-    gives a call with no outcome."""
+    calls per response may issue); a host records a result row (x, echo, {d: 9}) and then a row
+    (x, echo, {d: 1}). Row 2 has exactly A's arguments, so A is answered with it;
+    row 1 can mean either call, so it is sent for neither, and B is answered
+    once with the text that it may have run."""
     session = a_session("guarded")
     requests: list[LlmRequest] = []
     counts: dict[str, int] = {}
-    runtime = guarded_runtime(
-        once(
-            [LlmToolCall("x", "echo", {"d": 1}), LlmToolCall("x", "echo", {"d": 2})],
-            requests,
-        ),
-        counts,
-    )
-    runtime.send(session, "go")
+    runtime = guarded_runtime(once([], requests), counts)
+    a_step(session, [LlmToolCall("x", "echo", {"d": 1}), LlmToolCall("x", "echo", {"d": 2})])
 
     def result(args: dict[str, Any], text: str) -> dict[str, Any]:
         return {
@@ -413,8 +420,8 @@ def test_what_is_sent_answers_each_call_with_the_result_the_readers_count() -> N
         if m["type"] == "tool_result"
         for entry in m["tool_results"]
     ]
-    assert answers[0] == "first"
-    assert "second" not in answers
+    assert answers[0] == "second"
+    assert "first" not in answers
     assert len(answers) == 2
     assert misplaced(messages) == []
 

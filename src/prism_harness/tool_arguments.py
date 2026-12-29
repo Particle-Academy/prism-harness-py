@@ -121,7 +121,7 @@ def _can_be_sent_back(root: dict[str, Any]) -> bool:
                 elif isinstance(item, str):
                     if _has_lone_surrogate(item):
                         return False
-                elif isinstance(item, (list, dict)):
+                elif isinstance(item, (list, tuple, dict)):
                     if depth >= _MAX_ARGUMENT_DEPTH:
                         return False
                     following.append(item)

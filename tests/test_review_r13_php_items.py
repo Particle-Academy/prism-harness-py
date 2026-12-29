@@ -8,8 +8,8 @@
   call. A host row recorded INSIDE the runtime's write window (here from the
   store, re-entering on the same thread) naming the run id is outside, like
   any caller's.
-- Item 8: a new message denies approved calls that have not run yet, even
-  when that turn then fails.
+- Item 8: an approved call that has not run yet is carried out once before a
+  new message, even when that turn then fails.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
-from test_repeated_call_ids import Recording, park, rows, say
+from test_repeated_call_ids_in_a_step import Recording, park, rows, say
 from test_structured import a_session, scripted
 
 from prism_harness import (
@@ -34,8 +34,12 @@ from prism_harness import (
     ToolRegistry,
     record_approval,
 )
+from prism_harness.resume_rows import (
+    REPLACED_STEP,
+    SUPERSEDED,
+    pending_approval_ids,
+)
 from prism_harness.stores.file import FileSessionStore
-from prism_harness.thread_rows import SUPERSEDED, SUPERSEDED_RESULT, pending_approval_ids
 
 
 @pytest.fixture(autouse=True)
@@ -210,17 +214,28 @@ def test_a_host_row_recorded_inside_the_runtimes_write_window_is_outside(
         for request in row.get("tool_approval_requests") or []
     ]
     assert len(approvals) == 1
-    assert [row[SUPERSEDED] for row in stored if SUPERSEDED in row] == [{"approval_ids": approvals}]
+    assert not any(REPLACED_STEP in row or SUPERSEDED in row for row in stored)
     assert pending_approval_ids(stored) == []
-    with pytest.raises(HarnessError) as caught:
-        record_approval(world.fresh().root(), approvals[0], True)
-    assert caught.value.code == "approval_not_pending"
+    # An answer is taken without an error and runs nothing. The next turn stores the outcome.
+    record_approval(world.fresh().root(), approvals[0], True)
+    for _ in range(2):
+        world.text("Done.")
+        world.fresh().runtime.send(world.root(), "")
+        stored = rows(world.fresh().root())
+        assert [
+            entry["result"]
+            for row in stored
+            if row.get("type") == "tool_result"
+            for entry in row["tool_results"]
+            if entry["tool_call_id"] == "c1"
+        ] == ["Tool call was not run because a later step replaced it"]
+        assert world.ran.count("echo") == 0
 
 
 # -- item 8: a new message's denials stand when its turn fails --------------------
 
 
-def test_a_new_message_denies_approved_unrun_calls_even_when_its_turn_fails() -> None:
+def test_a_new_message_carries_an_approved_call_out_once_even_when_its_turn_fails() -> None:
     world = Recording()
     _, approvals = park(world, ("c1", "echo", {"n": 1}))
     record_approval(world.fresh().root(), approvals[0], True)
@@ -231,10 +246,12 @@ def test_a_new_message_denies_approved_unrun_calls_even_when_its_turn_fails() ->
     world.on_request = down
     with pytest.raises(OSError):
         world.fresh().runtime.send(world.root(), "Something else.")
-    world.text("Done.")
-    world.fresh().runtime.send(world.root(), "")
+    assert world.ran_with == [("echo", {"n": 1})]
+    for text in ("Done.", "Again."):
+        world.text(text)
+        world.fresh().runtime.send(world.root(), "")
 
-    assert world.ran_with == []
+    assert world.ran_with == [("echo", {"n": 1})]
     results = [
         entry["result"]
         for row in rows(world.root())
@@ -242,4 +259,4 @@ def test_a_new_message_denies_approved_unrun_calls_even_when_its_turn_fails() ->
         for entry in row["tool_results"]
         if entry["tool_call_id"] == "c1"
     ]
-    assert results == [SUPERSEDED_RESULT]
+    assert results == ["echo:1"]

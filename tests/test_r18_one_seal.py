@@ -38,7 +38,8 @@ from prism_harness import (
     PrismHarness,
     ToolRegistry,
 )
-from prism_harness.thread_rows import UNUSABLE_ARGUMENTS_RECORD, as_ran
+from prism_harness.resume_rows import as_ran
+from prism_harness.thread_rows import UNUSABLE_ARGUMENTS_RECORD
 
 RAW = 'ZQXRAW{"a": '
 USABLE = '{"a": 1}'

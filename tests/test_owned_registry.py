@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from itertools import permutations
 from pathlib import Path
 
@@ -27,13 +28,24 @@ from prism_harness import (
     ToolRegistry,
 )
 
+#: Each run of a lookup, by name; read after every test.
+LOOKUPS_RUN: list[str] = []
+
 
 class Lookup:
     def __init__(self, name: str = "lookup") -> None:
         self.name = name
 
     def handle(self, args: dict[str, object]) -> str:
-        raise AssertionError("A registry check must never run a handler")
+        LOOKUPS_RUN.append(self.name)
+        return "ran"
+
+
+@pytest.fixture(autouse=True)
+def no_registry_check_runs_a_handler() -> Iterator[None]:
+    LOOKUPS_RUN.clear()
+    yield
+    assert LOOKUPS_RUN == []
 
 
 def test_same_owner_static_factory_collision_refused() -> None:

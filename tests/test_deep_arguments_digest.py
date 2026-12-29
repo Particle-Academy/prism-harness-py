@@ -173,12 +173,19 @@ def test_a_denied_deep_call_never_runs_and_the_session_moves_on() -> None:
     assert rig.ran == []
 
 
-def test_an_approved_deep_call_runs_once() -> None:
+def test_an_approved_call_whose_arguments_cannot_be_copied_never_runs() -> None:
     rig = Rig(nested(DEEPEST))
 
     first = rig.agent.send(rig.session, "go")
     record_approval(rig.session, first.pending_approvals[0].id, True)
     rig.agent.send(rig.session, "")
 
-    assert len(rig.ran) == 1
-    assert rig.kinds() == ["tool_approval_asked", "tool_approved"]
+    results = [
+        entry["result"]
+        for row in rig.session.thread().rows()
+        for entry in row.get("tool_results") or []
+    ]
+    assert results == ["Not run: the arguments for echo could not be copied."]
+    assert rig.kinds() == ["tool_approval_asked", "tool_denied"]
+    rig.agent.send(rig.session, "and now?")
+    assert rig.ran == []

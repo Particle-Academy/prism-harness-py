@@ -250,18 +250,25 @@ def test_a_session_that_was_never_a_child_uses_its_mode() -> None:
 # -- 3. a budget that is not a finite whole number never removes the cap ---
 
 
-@pytest.mark.parametrize("steps", [math.nan, math.inf, -math.inf, -1, 2.0, 2.5, True, None, "8"])
+@pytest.mark.parametrize("steps", [math.nan, math.inf, -math.inf, -1, 2.5, True, None, "8"])
 def test_a_run_budget_refuses_a_max_steps_that_is_not_a_whole_number(steps: object) -> None:
     with pytest.raises((TypeError, ValueError)):
         RunBudget(steps)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("steps", [math.nan, math.inf, "8", 2.0])
+@pytest.mark.parametrize("steps", [math.nan, math.inf, "8"])
 def test_a_subagent_declaration_that_is_not_a_whole_number_is_refused(steps: object) -> None:
     from prism_harness.subagents import subagent_from_config
 
     with pytest.raises((TypeError, ValueError)):
         subagent_from_config("worker", {"mode": "work", "max_steps": steps})
+
+
+def test_a_whole_number_of_steps_written_as_a_float_counts_as_that_number() -> None:
+    from prism_harness.subagents import subagent_from_config
+
+    assert RunBudget(2.0).max_steps == 2  # type: ignore[arg-type]
+    assert subagent_from_config("worker", {"mode": "work", "max_steps": 2.0}).budget.max_steps == 2
 
 
 @pytest.mark.parametrize("steps", [math.nan, math.inf])

@@ -21,14 +21,16 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from prism_harness.events import HarnessEvents, PlanBudgetExhausted, PlanUpdated
+from prism_harness.plan_steps import plan_key as _key
 from prism_harness.plans import budget, machine, view
 from prism_harness.plans.ids import PlanIds
 from prism_harness.plans.limits import PlanLimits
 from prism_harness.plans.refusal import PlanRefused, PlansDisabled
 from prism_harness.plans.thread_facts import approval_decisions, pending_approval_calls
+from prism_harness.resume_rows import paused_approval_row
 from prism_harness.run_trees import saved_refs
 from prism_harness.stores.base import SessionStore
-from prism_harness.thread_rows import paused_approval_row
+from prism_harness.thread_rows import replaced_approvals
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from prism_harness.modes import ModeRegistry
@@ -91,6 +93,8 @@ class Plans:
         self._budget = budget.settings(self._config.get("budget"))
         #: Turns spending from a shared plan budget, by run id, until they settle.
         self._budget_turns: dict[str, dict[str, Any]] = {}
+        #: Runs that spend from the hold of another one, by run id, until they settle.
+        self._spends_with: dict[str, str] = {}
         #: Sessions whose advance() is running the turn of the step it claimed.
         self._advancing: dict[str, int] = {}
         self._index_store = index_store
@@ -188,9 +192,15 @@ class Plans:
         plan = self.load(session)
         if not machine.is_live(plan):
             return plan
-        rows = session.thread().rows()
+        rows, _, entries = session.thread()._snapshot()
         pending = [] if superseding else pending_approval_calls(rows)
-        decided = approval_decisions(rows)
+        # An answer to a call a later row replaced starts nothing, so it moves no plan.
+        replaced = replaced_approvals(entries)
+        decided = {
+            approval_id: approved
+            for approval_id, approved in approval_decisions(rows).items()
+            if approval_id not in replaced
+        }
         return self.mutate(
             session,
             lambda current: machine.reconcile(
@@ -368,8 +378,13 @@ class Plans:
     def ledger_of(self, run_id: str) -> dict[str, str] | None:
         """The shared plan ledger a run spends from, as the session key the plan
         belongs to and the plan id; None when it spends from none."""
-        turn = self._budget_turns.get(run_id)
+        turn = self._budget_turns.get(self._spends_with.get(run_id, run_id))
         return None if turn is None else {"session": turn["ledger"], "plan": turn["plan"]}
+
+    def spends_with(self, run_id: str, holder: str) -> None:
+        """What ``run_id`` spends is counted by the hold of the turn ``holder``, which
+        settles it. A subagent it starts belongs to the same plan budget."""
+        self._spends_with[run_id] = holder
 
     def active_ledger(self) -> dict[str, str] | None:
         """The shared plan ledger of the plan turn running in this context, for a
@@ -498,10 +513,15 @@ class Plans:
         """Replace a finished turn's hold with what it spent."""
         run = session.run()
         run_id = run.get("id") if isinstance(run, dict) else None
-        turn = self._budget_turns.get(run_id) if isinstance(run_id, str) else None
+        if isinstance(run_id, str):
+            self.settle_run(session, run_id)
+
+    def settle_run(self, session: Session, run_id: str) -> None:
+        """The same for a run named by its id."""
+        self._spends_with.pop(run_id, None)
+        turn = self._budget_turns.get(run_id)
         if turn is None or turn["session"] != session.key():
             return
-        assert isinstance(run_id, str)
         del self._budget_turns[run_id]
         try:
             _ACTIVE_LEDGER.reset(turn["token"])
@@ -603,10 +623,6 @@ class Plans:
                 handed += 1
         store.put(HEARTBEAT_KEY, {"at": now})
         return handed
-
-
-def _key(session_key: str) -> str:
-    return f"{session_key}:plan"
 
 
 def _budget_key(session_key: str) -> str:

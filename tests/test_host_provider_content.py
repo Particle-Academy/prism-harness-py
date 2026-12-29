@@ -1,4 +1,4 @@
-"""A host row's provider-native content is sent only when it is the row's own (G-415).
+"""A host row's provider-native content is sent only when it is the row's own.
 
 An assistant row can carry provider-native content in ``additional_content``
 (Anthropic ``content_blocks`` and thinking, OpenAI ``output_items``), which a
@@ -15,6 +15,7 @@ the model receives is checked.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 import pytest
@@ -34,7 +35,7 @@ STEP_CONTENT: dict[str, Any] = {
 }
 
 HOST_ROWS: dict[str, list[dict[str, Any]]] = {
-    # Every tool-shaped item counts (G-387 round 18, coordinator ruling): an
+    # Every tool-shaped item counts: an
     # unknown one that is not the row's call fails the match closed.
     "a note carrying a custom tool call item": [
         {
@@ -173,21 +174,19 @@ OWN: dict[str, list[dict[str, Any]]] = {
             },
         }
     ],
-    # Two ids: a host row carrying ONE id on two calls sends the second call
-    # nowhere (G-418, tests/test_g418_duplicate_item_ids.py).
     "a row whose content holds exactly its own tool calls": [
         {
             "type": "assistant",
             "content": "Checking.",
             "tool_calls": [
                 {"id": "h1", "name": "shout", "arguments": {}},
-                {"id": "h2", "name": "shout", "arguments": {"value": "b"}},
+                {"id": "h1", "name": "shout", "arguments": {"value": "b"}},
             ],
             "additional_content": {
                 "content_blocks": [
                     {"type": "text", "text": "Checking."},
                     {"type": "tool_use", "id": "h1", "name": "shout", "input": {}},
-                    {"type": "tool_use", "id": "h2", "name": "shout", "input": {"value": "b"}},
+                    {"type": "tool_use", "id": "h1", "name": "shout", "input": {"value": "b"}},
                 ]
             },
         },
@@ -196,7 +195,7 @@ OWN: dict[str, list[dict[str, Any]]] = {
             "tool_results": [
                 {"tool_call_id": "h1", "tool_name": "shout", "args": {}, "result": "ok"},
                 {
-                    "tool_call_id": "h2",
+                    "tool_call_id": "h1",
                     "tool_name": "shout",
                     "args": {"value": "b"},
                     "result": "ok",
@@ -213,7 +212,16 @@ def test_a_host_row_with_its_own_content_is_sent_with_it(case: str) -> None:
 
     for rows in sent_rows(requests):
         assert rows, case
-        assert all(row["additional_content"] == OWN[case][0]["additional_content"] for row in rows)
+        for row in rows:
+            # A second call under one id has an id of its own in the request, and so has
+            # its block. Nothing else in the content differs.
+            ids = [call["id"] for call in row.get("tool_calls") or []]
+            assert len(set(ids)) == len(ids)
+            content = deepcopy(OWN[case][0]["additional_content"])
+            blocks = [b for b in content["content_blocks"] if b["type"] == "tool_use"]
+            for block, call_id in zip(blocks, ids, strict=True):
+                block["id"] = call_id
+            assert row["additional_content"] == content
 
 
 def test_a_row_the_harness_recorded_is_sent_unchanged() -> None:

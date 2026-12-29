@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 from test_concurrent_supersede import Hooked
-from test_repeated_call_ids import say
+from test_repeated_call_ids_in_a_step import say
 from test_review_r16_items import Both
 
 from prism_harness import HarnessError

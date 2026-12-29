@@ -6,7 +6,9 @@
   a model change another worker makes while a turn runs survives it.
 - E2: a paused call to a tool the mode lists but nothing supplies is answered
   "Tool call was not run because its tool is not offered", recorded once, and
-  never runs, not even when a person approves a request for it.
+  never runs, not even when a person approves a request for it. One nobody was
+  asked about, in a step the application stored, may have been run by it: the
+  model reads that, and it never runs here.
 
 Entered at the real seams: ``AgentRuntime.send``, ``thread().record`` and
 ``record_approval``.
@@ -36,7 +38,7 @@ from prism_harness import (
     record_approval,
 )
 
-NOT_OFFERED = "Tool call was not run because its tool is not offered"
+MAY_HAVE_RUN = "Tool call has no stored result, it may have run"
 
 
 def _sessions() -> tuple[Any, Any]:
@@ -117,6 +119,7 @@ def test_w2b_no_worker_takes_the_lease_between_the_check_and_the_write() -> None
             racer[0].join(timeout=10)
 
     assert seen, "the racing worker never ran"
+    assert counts == {"shout": 1}
     held = seen[0]
     assert isinstance(held, dict) and held.get("token") != "other-worker"
 
@@ -154,13 +157,11 @@ def test_w2a_a_model_change_made_while_the_turn_runs_survives_the_lease() -> Non
     assert open_session().model() == "m2"
 
 
-def test_e2_a_listed_tool_nothing_supplies_is_answered_not_offered_and_never_runs() -> None:
+def test_e2_a_listed_tool_nothing_supplies_never_runs_and_may_have_run() -> None:
     """The mode lists every tool ("*"); a host step calls ``ghost``, which no
     source supplies, once with no request and once with a request a person
-    approves. Both are answered "not offered" at the resume, their one
-    outcome, and neither runs. A tool the mode does not list at all (in a
-    mode with its own list) is no such case: its open call reads
-    interrupted, as any other."""
+    approves. Neither runs. The mode asks nobody about that tool, so the
+    application may have run both itself, and that is what the model reads."""
     session = a_session("guarded")
     counts: dict[str, int] = {}
     requests: list[LlmRequest] = []
@@ -217,8 +218,7 @@ def test_e2_a_listed_tool_nothing_supplies_is_answered_not_offered_and_never_run
         if row.get("type") == "tool_result":
             for entry in row.get("tool_results", []):
                 outcomes.setdefault(entry["tool_call_id"], []).append(entry["result"])
-    assert outcomes["h2"] == [NOT_OFFERED]
-    assert outcomes["h3"] == [NOT_OFFERED]
+    assert not {"h2", "h3"} & set(outcomes)  # their own results may still come
     sent = [
         entry["result"]
         for message in requests[-1].messages
@@ -226,19 +226,22 @@ def test_e2_a_listed_tool_nothing_supplies_is_answered_not_offered_and_never_run
         for entry in message["tool_results"]
         if entry["tool_call_id"] in ("h2", "h3")
     ]
-    assert sent == [NOT_OFFERED, NOT_OFFERED]
+    assert sent == [MAY_HAVE_RUN, MAY_HAVE_RUN]
 
 
-def test_e2_a_tool_the_mode_does_not_list_is_not_offered_once_its_step_parks() -> None:
-    """Round 18 (G-493): the park write records the call whose tool the
-    session's offer did not hold, listed by the mode or not, so it is
-    answered not offered and never runs, as the PHP reference answers it
-    (it read interrupted before the park recorded the offer)."""
+def test_e2_a_tool_the_mode_does_not_list_never_runs_once_its_step_parks() -> None:
+    """The park write records the call whose tool the session's offer did not
+    hold, listed by the mode or not, so it never runs. Nobody was asked about it
+    and the application stored the step, so the model reads that it may have run."""
     session = a_session("guarded")
     counts: dict[str, int] = {}
-    runtime = guarded_runtime(
-        lambda request: LlmResponse(text="Done.", finish_reason="stop"), counts
-    )
+    requests: list[LlmRequest] = []
+
+    def client(request: LlmRequest) -> LlmResponse:
+        requests.append(request)
+        return LlmResponse(text="Done.", finish_reason="stop")
+
+    runtime = guarded_runtime(client, counts)
     runtime.send(session, "hi")
     session.thread().record(
         [
@@ -258,11 +261,11 @@ def test_e2_a_tool_the_mode_does_not_list_is_not_offered_once_its_step_parks() -
     record_approval(session, "apr_h", True)
     runtime.send(session, "")
 
-    outcomes = {
+    told = {
         entry["tool_call_id"]: entry["result"]
-        for row in session.thread().rows()
+        for row in requests[-1].messages
         if row.get("type") == "tool_result"
         for entry in row.get("tool_results", [])
     }
     assert counts == {"echo": 1}
-    assert outcomes["h2"] == NOT_OFFERED
+    assert told == {"h1": "echo:x", "h2": MAY_HAVE_RUN}

@@ -55,7 +55,7 @@ FILTER's exit code. Redirect to a file, echo `$?`, then look.
   the task out while its holder still believes it holds it. Nothing errored and
   no per-language test could see it: the reference cannot even ask (`claim()`
   declares `?int`) and each language asserts against the value its own code
-  produced. `suites/agent-task-claim` atc-0017 found it. G-40, closed.
+  produced. `suites/agent-task-claim` atc-0017 found it.
   **Check every route into a lease, not only the typed one** -- the reference's
   own guard was defeated from inside its shipped config file, by an `(int)`
   cast. `Session.tasks()` is the equivalent route here and has its own test.

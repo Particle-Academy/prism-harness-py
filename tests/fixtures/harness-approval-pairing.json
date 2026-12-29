@@ -3,7 +3,7 @@
   "schema_version": 1,
   "corpus_version": "0.9.0",
   "generated_by": "Hand-written expectations (G-392), written before any language ran. Each language's runner drives its real runtime offline with a fake model and asserts the outcome equals `expected`; `result` records those measured outcomes.",
-  "pins_note": "Whether each approval decision reaches exactly the call it was issued for. Tools: `echo` (gated by mode, integer arg `n`) and `free` (ungated). The fake model's first reply is the row's `calls` in order; every later reply is the text `done`. Each round decides the listed approvals, by index into the parked step's pending approvals in issue order, as one batch where the language has one, then resumes once with an empty prompt; a decision the harness refuses is swallowed and the row continues. Recorded: `approvals` (how many approvals the first step issued), `free` (times the ungated tool ran), `ran` (the sorted `n` of every echo that ran) and (0.2.0) `decided`: the decision the thread RECORDED for each approval the first step issued, in issue order, the first answer or null when none was recorded. On a step whose call ids repeat, every recorded decision is a denial whatever was decided. Rows with `supersede` (0.2.0, DECISION B) first write a row that supersedes the parked step (`assistant_tool_step`, `assistant_text`, `user`, recorded by a host, or `new_message` sent through the harness), then run the rounds, and also record `outcomes`: the first result each call of the first step ended with, in call order, or null. Rows with `later` (0.2.0, SEGMENT OWNERSHIP) record, after the park, a later step with the calls `later.calls` (each `echo` call asking an approval `apr_later_<k>`, k counting that step's echo calls, naming its call id), then ONE result row `later.result` (`id`, `name`, `args`, `result`, plus the approvals of `apr_later_<k>` for each k in `approved`); then `later.rounds` (indexes into the later step's approvals), then the rounds, then `later.resumes` empty-prompt resumes. Every outcome column is read BY SEGMENT: a result counts only for the step whose segment it sits in (the rows after that step and before the next assistant row with tool calls), matched by exact arguments, then id and tool name, then id. Such rows record `outcomes` (the first step's calls), `later_outcomes` (the later step's calls) and `refusals` (each of `later.rounds` then `rounds`). Rows with `supersede` `concurrent_user` or `concurrent_text` (0.6.0, G-387 round 17) record every pending approval approved, then resume once while, inside the first echo call, a host records a user row (or an assistant text row), then send one more turn with the prompt `later`; they also record `sent`: whether every request the fake model received answers every call of every step it carries, exactly once, in that step's own result run.",
+  "pins_note": "Whether each approval decision reaches exactly the call it was issued for. Tools: `echo` (gated by mode, integer arg `n`) and `free` (ungated). The fake model's first reply is the row's `calls` in order; every later reply is the text `done`. Each round decides the listed approvals, by index into the parked step's pending approvals in issue order, as one batch where the language has one, then resumes once with an empty prompt; a decision the harness refuses is swallowed and the row continues. Recorded: `approvals` (how many approvals the first step issued), `free` (times the ungated tool ran), `ran` (the sorted `n` of every echo that ran) and (0.2.0) `decided`: the decision the thread RECORDED for each approval the first step issued, in issue order, the first answer or null when none was recorded. A reply that gives two calls one id is refused: `refused` is the code, `stored_steps` how many steps with calls are stored, and `next_send` the text of the next message's reply. Where the languages differ, `expected` is the value of Python and `result` has that of each language. Rows with `supersede` (0.2.0, DECISION B) first write a row that supersedes the parked step (`assistant_tool_step`, `assistant_text`, `user`, recorded by a host, or `new_message` sent through the harness), then run the rounds, and also record `outcomes`: the first result each call of the first step ended with, in call order, or null. Rows with `later` (0.2.0, SEGMENT OWNERSHIP) record, after the park, a later step with the calls `later.calls` (each `echo` call asking an approval `apr_later_<k>`, k counting that step's echo calls, naming its call id), then ONE result row `later.result` (`id`, `name`, `args`, `result`, plus the approvals of `apr_later_<k>` for each k in `approved`); then `later.rounds` (indexes into the later step's approvals), then the rounds, then `later.resumes` empty-prompt resumes. Every outcome column is read BY SEGMENT: a result counts only for the step whose segment it sits in (the rows after that step and before the next assistant row with tool calls), matched by exact arguments, then id and tool name, then id. Such rows record `outcomes` (the first step's calls), `later_outcomes` (the later step's calls) and `refusals` (each of `later.rounds` then `rounds`). Rows with `supersede` `concurrent_user` or `concurrent_text` (0.6.0, G-387 round 17) record every pending approval approved, then resume once while, inside the first echo call, a host records a user row (or an assistant text row), then send one more turn with the prompt `later`; they also record `sent`: whether every request the fake model received answers every call of every step it carries, exactly once, in that step's own result run.",
   "cases": [
     {
       "id": "apr-0001",
@@ -254,9 +254,9 @@
     },
     {
       "id": "apr-0004",
-      "title": "one id for both calls: deny the first, approve the second",
+      "title": "one id for both calls: the step is refused and nothing runs",
       "since": "0.1.0",
-      "notes": "Two calls in one step share a tool call id, so a decision cannot be paired with one call. No gated call in the step runs, whatever was decided.",
+      "notes": "The provider step is refused on arrival with `duplicate_tool_call_id` (0.10.0), before any call of it starts: no approval is asked, nothing of the step is stored, neither the gated nor an ungated call runs, and the next message on the session is answered. The rounds have nothing to decide.",
       "calls": [
         {
           "id": "weather",
@@ -286,23 +286,23 @@
         ]
       ],
       "expected": {
-        "approvals": 2,
+        "refused": "duplicate_tool_call_id",
+        "approvals": 0,
         "free": 0,
         "ran": [],
-        "decided": [
-          false,
-          false
-        ]
+        "decided": [],
+        "stored_steps": 0,
+        "next_send": "done"
       },
       "result": {
         "php": {
-          "approvals": 2,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
           "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         },
         "ts": {
           "approvals": 2,
@@ -314,22 +314,22 @@
           ]
         },
         "py": {
-          "approvals": 2,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
           "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0005",
-      "title": "one id for both calls: approve the first, deny the second",
+      "title": "one id for both calls, the decisions reversed: the step is refused and nothing runs",
       "since": "0.1.0",
-      "notes": "The same shared id with the decisions reversed. Neither call runs: an approval must never be applied to a call it was not issued for.",
+      "notes": "The provider step is refused on arrival with `duplicate_tool_call_id` (0.10.0), before any call of it starts: no approval is asked, nothing of the step is stored, neither the gated nor an ungated call runs, and the next message on the session is answered. The rounds have nothing to decide.",
       "calls": [
         {
           "id": "weather",
@@ -359,23 +359,23 @@
         ]
       ],
       "expected": {
-        "approvals": 2,
+        "refused": "duplicate_tool_call_id",
+        "approvals": 0,
         "free": 0,
         "ran": [],
-        "decided": [
-          false,
-          false
-        ]
+        "decided": [],
+        "stored_steps": 0,
+        "next_send": "done"
       },
       "result": {
         "php": {
-          "approvals": 2,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
           "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         },
         "ts": {
           "approvals": 2,
@@ -387,22 +387,22 @@
           ]
         },
         "py": {
-          "approvals": 2,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
           "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0006",
-      "title": "one id for both calls: approve both",
+      "title": "one id for both calls, both to be approved: the step is refused and nothing runs",
       "since": "0.1.0",
-      "notes": "Both approvals granted on a step whose call ids repeat. The step is still denied: approving everything must not make an ambiguous step runnable.",
+      "notes": "The provider step is refused on arrival with `duplicate_tool_call_id` (0.10.0), before any call of it starts: no approval is asked, nothing of the step is stored, neither the gated nor an ungated call runs, and the next message on the session is answered. The rounds have nothing to decide.",
       "calls": [
         {
           "id": "weather",
@@ -432,23 +432,23 @@
         ]
       ],
       "expected": {
-        "approvals": 2,
+        "refused": "duplicate_tool_call_id",
+        "approvals": 0,
         "free": 0,
         "ran": [],
-        "decided": [
-          false,
-          false
-        ]
+        "decided": [],
+        "stored_steps": 0,
+        "next_send": "done"
       },
       "result": {
         "php": {
-          "approvals": 2,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
           "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         },
         "ts": {
           "approvals": 2,
@@ -460,22 +460,22 @@
           ]
         },
         "py": {
-          "approvals": 2,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
           "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0007",
       "title": "empty ids on both calls: approve both",
       "since": "0.1.0",
-      "notes": "An empty id counts as a repeat. Two calls with empty ids are as ambiguous as two with one id, and neither runs.",
+      "notes": "Several calls of a step without an id cannot be told apart. Python asks nobody about them and the model reads that it has to call again, each in a reply of its own. A call that needs nobody runs. PHP refuses such a reply.",
       "calls": [
         {
           "id": "",
@@ -505,23 +505,20 @@
         ]
       ],
       "expected": {
-        "approvals": 2,
+        "approvals": 0,
         "free": 0,
         "ran": [],
-        "decided": [
-          false,
-          false
-        ]
+        "decided": []
       },
       "result": {
         "php": {
-          "approvals": 2,
+          "refused": "invalid_tool_call_id",
+          "approvals": 0,
           "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         },
         "ts": {
           "approvals": 2,
@@ -533,22 +530,19 @@
           ]
         },
         "py": {
-          "approvals": 2,
+          "approvals": 0,
           "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            false
-          ]
+          "decided": []
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0008",
-      "title": "three calls, two sharing an id: approve all three",
+      "title": "three calls, two sharing an id: the step is refused and nothing runs",
       "since": "0.1.0",
-      "notes": "A repeat anywhere in the step denies every gated call in it, including the one whose id is unique. A partial pairing is never attempted.",
+      "notes": "The provider step is refused on arrival with `duplicate_tool_call_id` (0.10.0), before any call of it starts: no approval is asked, nothing of the step is stored, neither the gated nor an ungated call runs, and the next message on the session is answered. The rounds have nothing to decide.",
       "calls": [
         {
           "id": "c1",
@@ -589,25 +583,23 @@
         ]
       ],
       "expected": {
-        "approvals": 3,
+        "refused": "duplicate_tool_call_id",
+        "approvals": 0,
         "free": 0,
         "ran": [],
-        "decided": [
-          false,
-          false,
-          false
-        ]
+        "decided": [],
+        "stored_steps": 0,
+        "next_send": "done"
       },
       "result": {
         "php": {
-          "approvals": 3,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
           "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            false,
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         },
         "ts": {
           "approvals": 3,
@@ -620,23 +612,22 @@
           ]
         },
         "py": {
-          "approvals": 3,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
           "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            false,
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0009",
-      "title": "an ungated call shares the gated calls' id: approve both",
+      "title": "an ungated call shares the gated calls' id: the step is refused and nothing runs",
       "since": "0.1.0",
-      "notes": "The ungated call runs at once, as an ungated call always does, and asks nothing. The two gated calls sharing its id never run, whatever was decided.",
+      "notes": "The provider step is refused on arrival with `duplicate_tool_call_id` (0.10.0), before any call of it starts: no approval is asked, nothing of the step is stored, neither the gated nor an ungated call runs, and the next message on the session is answered. The rounds have nothing to decide.",
       "calls": [
         {
           "id": "dup",
@@ -671,23 +662,23 @@
         ]
       ],
       "expected": {
-        "approvals": 2,
-        "free": 1,
+        "refused": "duplicate_tool_call_id",
+        "approvals": 0,
+        "free": 0,
         "ran": [],
-        "decided": [
-          false,
-          false
-        ]
+        "decided": [],
+        "stored_steps": 0,
+        "next_send": "done"
       },
       "result": {
         "php": {
-          "approvals": 2,
-          "free": 1,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
+          "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         },
         "ts": {
           "approvals": 2,
@@ -699,22 +690,22 @@
           ]
         },
         "py": {
-          "approvals": 2,
-          "free": 1,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
+          "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0010",
-      "title": "one id for both calls: deny the first, then approve the second in a later round",
+      "title": "one id for both calls, decisions in two rounds: the step is refused and nothing runs",
       "since": "0.1.0",
-      "notes": "Decisions arrive one round at a time. Once the first decision settles the step, a later approval cannot revive the other call; a refused decision is swallowed and the row continues.",
+      "notes": "The provider step is refused on arrival with `duplicate_tool_call_id` (0.10.0), before any call of it starts: no approval is asked, nothing of the step is stored, neither the gated nor an ungated call runs, and the next message on the session is answered. The rounds have nothing to decide.",
       "calls": [
         {
           "id": "weather",
@@ -746,23 +737,23 @@
         ]
       ],
       "expected": {
-        "approvals": 2,
+        "refused": "duplicate_tool_call_id",
+        "approvals": 0,
         "free": 0,
         "ran": [],
-        "decided": [
-          false,
-          null
-        ]
+        "decided": [],
+        "stored_steps": 0,
+        "next_send": "done"
       },
       "result": {
         "php": {
-          "approvals": 2,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
           "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            null
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         },
         "ts": {
           "approvals": 2,
@@ -774,22 +765,22 @@
           ]
         },
         "py": {
-          "approvals": 2,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
           "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            null
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0011",
-      "title": "one id for both calls: approve the first, then approve the second in a later round",
+      "title": "one id for both calls, approvals in two rounds: the step is refused and nothing runs",
       "since": "0.1.0",
-      "notes": "Two approvals in separate rounds on a step whose call ids repeat. Neither call runs, and no later decision or resume must revive one.",
+      "notes": "The provider step is refused on arrival with `duplicate_tool_call_id` (0.10.0), before any call of it starts: no approval is asked, nothing of the step is stored, neither the gated nor an ungated call runs, and the next message on the session is answered. The rounds have nothing to decide.",
       "calls": [
         {
           "id": "weather",
@@ -821,23 +812,23 @@
         ]
       ],
       "expected": {
-        "approvals": 2,
+        "refused": "duplicate_tool_call_id",
+        "approvals": 0,
         "free": 0,
         "ran": [],
-        "decided": [
-          false,
-          null
-        ]
+        "decided": [],
+        "stored_steps": 0,
+        "next_send": "done"
       },
       "result": {
         "php": {
-          "approvals": 2,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
           "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            null
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         },
         "ts": {
           "approvals": 2,
@@ -849,22 +840,22 @@
           ]
         },
         "py": {
-          "approvals": 2,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
           "free": 0,
           "ran": [],
-          "decided": [
-            false,
-            null
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0012",
-      "title": "an ungated call shares the gated call's id, the gated call first: approve it",
+      "title": "an ungated call shares the gated call's id, the gated call first: the step is refused and nothing runs",
       "since": "0.2.0",
-      "notes": "G-387 round 13. The ungated call runs at step time and its result carries the shared id. Matched by id, that result read as the gated call's: the step did not park, or a later start never ended the gated call and a person's approval of it stood as approved work that never ran. Matched by position, the step parks on the gated call's one approval, the decision is recorded as a denial (the step repeats an id), and nothing gated runs.",
+      "notes": "The provider step is refused on arrival with `duplicate_tool_call_id` (0.10.0), before any call of it starts: no approval is asked, nothing of the step is stored, neither the gated nor an ungated call runs, and the next message on the session is answered. The rounds have nothing to decide.",
       "calls": [
         {
           "id": "dup",
@@ -888,21 +879,23 @@
         ]
       ],
       "expected": {
-        "approvals": 1,
-        "free": 1,
+        "refused": "duplicate_tool_call_id",
+        "approvals": 0,
+        "free": 0,
         "ran": [],
-        "decided": [
-          false
-        ]
+        "decided": [],
+        "stored_steps": 0,
+        "next_send": "done"
       },
       "result": {
         "php": {
-          "approvals": 1,
-          "free": 1,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
+          "free": 0,
           "ran": [],
-          "decided": [
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         },
         "ts": {
           "approvals": 1,
@@ -913,21 +906,22 @@
           ]
         },
         "py": {
-          "approvals": 1,
-          "free": 1,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
+          "free": 0,
           "ran": [],
-          "decided": [
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0013",
-      "title": "an ungated call shares the gated call's id, the ungated call first: approve it",
+      "title": "an ungated call shares the gated call's id, the ungated call first: the step is refused and nothing runs",
       "since": "0.2.0",
-      "notes": "G-387 round 13. The ungated call runs at step time and its result carries the shared id. Matched by id, that result read as the gated call's: the step did not park, or a later start never ended the gated call and a person's approval of it stood as approved work that never ran. Matched by position, the step parks on the gated call's one approval, the decision is recorded as a denial (the step repeats an id), and nothing gated runs.",
+      "notes": "The provider step is refused on arrival with `duplicate_tool_call_id` (0.10.0), before any call of it starts: no approval is asked, nothing of the step is stored, neither the gated nor an ungated call runs, and the next message on the session is answered. The rounds have nothing to decide.",
       "calls": [
         {
           "id": "dup",
@@ -951,21 +945,23 @@
         ]
       ],
       "expected": {
-        "approvals": 1,
-        "free": 1,
+        "refused": "duplicate_tool_call_id",
+        "approvals": 0,
+        "free": 0,
         "ran": [],
-        "decided": [
-          false
-        ]
+        "decided": [],
+        "stored_steps": 0,
+        "next_send": "done"
       },
       "result": {
         "php": {
-          "approvals": 1,
-          "free": 1,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
+          "free": 0,
           "ran": [],
-          "decided": [
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         },
         "ts": {
           "approvals": 1,
@@ -976,21 +972,22 @@
           ]
         },
         "py": {
-          "approvals": 1,
-          "free": 1,
+          "refused": "duplicate_tool_call_id",
+          "approvals": 0,
+          "free": 0,
           "ran": [],
-          "decided": [
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0014",
       "title": "an ungated call and a gated call with empty ids, the gated call first: approve it",
       "since": "0.2.0",
-      "notes": "G-387 round 13. The ungated call runs at step time and its result carries the shared id. Matched by id, that result read as the gated call's: the step did not park, or a later start never ended the gated call and a person's approval of it stood as approved work that never ran. Matched by position, the step parks on the gated call's one approval, the decision is recorded as a denial (the step repeats an id), and nothing gated runs.",
+      "notes": "Several calls of a step without an id cannot be told apart. Python asks nobody about them and the model reads that it has to call again, each in a reply of its own. A call that needs nobody runs. PHP refuses such a reply.",
       "calls": [
         {
           "id": "",
@@ -1014,21 +1011,20 @@
         ]
       ],
       "expected": {
-        "approvals": 1,
+        "approvals": 0,
         "free": 1,
         "ran": [],
-        "decided": [
-          false
-        ]
+        "decided": []
       },
       "result": {
         "php": {
-          "approvals": 1,
-          "free": 1,
+          "refused": "invalid_tool_call_id",
+          "approvals": 0,
+          "free": 0,
           "ran": [],
-          "decided": [
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         },
         "ts": {
           "approvals": 1,
@@ -1039,21 +1035,19 @@
           ]
         },
         "py": {
-          "approvals": 1,
+          "approvals": 0,
           "free": 1,
           "ran": [],
-          "decided": [
-            false
-          ]
+          "decided": []
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0015",
       "title": "an ungated call and a gated call with empty ids, the ungated call first: approve it",
       "since": "0.2.0",
-      "notes": "G-387 round 13. The ungated call runs at step time and its result carries the shared id. Matched by id, that result read as the gated call's: the step did not park, or a later start never ended the gated call and a person's approval of it stood as approved work that never ran. Matched by position, the step parks on the gated call's one approval, the decision is recorded as a denial (the step repeats an id), and nothing gated runs.",
+      "notes": "Several calls of a step without an id cannot be told apart. Python asks nobody about them and the model reads that it has to call again, each in a reply of its own. A call that needs nobody runs. PHP refuses such a reply.",
       "calls": [
         {
           "id": "",
@@ -1077,21 +1071,20 @@
         ]
       ],
       "expected": {
-        "approvals": 1,
+        "approvals": 0,
         "free": 1,
         "ran": [],
-        "decided": [
-          false
-        ]
+        "decided": []
       },
       "result": {
         "php": {
-          "approvals": 1,
-          "free": 1,
+          "refused": "invalid_tool_call_id",
+          "approvals": 0,
+          "free": 0,
           "ran": [],
-          "decided": [
-            false
-          ]
+          "decided": [],
+          "stored_steps": 0,
+          "next_send": "done"
         },
         "ts": {
           "approvals": 1,
@@ -1102,21 +1095,19 @@
           ]
         },
         "py": {
-          "approvals": 1,
+          "approvals": 0,
           "free": 1,
           "ran": [],
-          "decided": [
-            false
-          ]
+          "decided": []
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0016",
       "title": "a later assistant step with tool calls supersedes the parked step",
       "since": "0.2.0",
-      "notes": "DECISION B (G-387 round 13). A host records an assistant row with a tool call (`later`, `free`, no arguments) after the park. Each gated call of the parked step with no result gets exactly ONE result, `Tool call was not run because a later step replaced it`, in a row the harness marks `harness_superseded: {approval_ids: [...]}` (call order) after `tool_approval_responses`; nothing from the step runs. The round then approves both calls, AFTER the superseding row: refused with `approval_not_pending`, all or nothing (no decision recorded; `refusals` pins the code), and the run is resumed once anyway.",
+      "notes": "A host records an assistant row with a tool call (`later`, `free`, no arguments) after the park. Nothing of the parked step runs. Python stores the outcome of its calls with the next turn, in a row that names the step, so the round before that turn is taken without an error and runs nothing. In PHP the round is refused with `approval_not_pending`.",
       "supersede": "assistant_tool_step",
       "calls": [
         {
@@ -1159,7 +1150,7 @@
           "Tool call was not run because a later step replaced it"
         ],
         "refusals": [
-          "approval_not_pending"
+          null
         ]
       },
       "result": {
@@ -1208,17 +1199,17 @@
             "Tool call was not run because a later step replaced it"
           ],
           "refusals": [
-            "approval_not_pending"
+            null
           ]
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0017",
       "title": "a later assistant text row recorded outside the run supersedes the parked step",
       "since": "0.2.0",
-      "notes": "DECISION B (G-387 round 13). A host records an assistant text row `A later answer.` after the park (outside the run that owns the step). Each gated call of the parked step with no result gets exactly ONE result, `Tool call was not run because a later step replaced it`, in a row the harness marks `harness_superseded: {approval_ids: [...]}` (call order) after `tool_approval_responses`; nothing from the step runs. The round then approves both calls, AFTER the superseding row: refused with `approval_not_pending`, all or nothing (no decision recorded; `refusals` pins the code), and the run is resumed once anyway.",
+      "notes": "A host records an assistant text row after the park. Nothing of the parked step runs. Python stores the outcome of its calls with the next turn, in a row that names the step, so the round before that turn is taken without an error and runs nothing. In PHP the round is refused with `approval_not_pending`.",
       "supersede": "assistant_text",
       "calls": [
         {
@@ -1253,15 +1244,15 @@
         "free": 0,
         "ran": [],
         "decided": [
-          null,
-          null
+          true,
+          true
         ],
         "outcomes": [
           "Tool call was not run because a later step replaced it",
           "Tool call was not run because a later step replaced it"
         ],
         "refusals": [
-          "approval_not_pending"
+          null
         ]
       },
       "result": {
@@ -1302,25 +1293,25 @@
           "free": 0,
           "ran": [],
           "decided": [
-            null,
-            null
+            true,
+            true
           ],
           "outcomes": [
             "Tool call was not run because a later step replaced it",
             "Tool call was not run because a later step replaced it"
           ],
           "refusals": [
-            "approval_not_pending"
+            null
           ]
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0018",
       "title": "a later user row recorded outside the run supersedes the parked step",
       "since": "0.2.0",
-      "notes": "DECISION B (G-387 round 13). A host records a user row `A later message.` after the park (outside the run that owns the step). Each gated call of the parked step with no result gets exactly ONE result, `Tool call was not run because a later step replaced it`, in a row the harness marks `harness_superseded: {approval_ids: [...]}` (call order) after `tool_approval_responses`; nothing from the step runs. The round then approves both calls, AFTER the superseding row: refused with `approval_not_pending`, all or nothing (no decision recorded; `refusals` pins the code), and the run is resumed once anyway.",
+      "notes": "A host records a user row after the park. Nothing of the parked step runs. Python stores the outcome of its calls with the next turn, in a row that names the step, so the round before that turn is taken without an error and runs nothing. In PHP the round is refused with `approval_not_pending`.",
       "supersede": "user",
       "calls": [
         {
@@ -1355,15 +1346,15 @@
         "free": 0,
         "ran": [],
         "decided": [
-          null,
-          null
+          true,
+          true
         ],
         "outcomes": [
           "Tool call was not run because a later step replaced it",
           "Tool call was not run because a later step replaced it"
         ],
         "refusals": [
-          "approval_not_pending"
+          null
         ]
       },
       "result": {
@@ -1404,25 +1395,25 @@
           "free": 0,
           "ran": [],
           "decided": [
-            null,
-            null
+            true,
+            true
           ],
           "outcomes": [
             "Tool call was not run because a later step replaced it",
             "Tool call was not run because a later step replaced it"
           ],
           "refusals": [
-            "approval_not_pending"
+            null
           ]
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0019",
-      "title": "a new message supersedes the parked step",
+      "title": "a new message ends the question of the parked step",
       "since": "0.2.0",
-      "notes": "DECISION B (G-387 round 13). The session is sent the new message `Something else.` after the park, through the harness. Each gated call of the parked step with no result gets exactly ONE result, `Tool call was not run because a later step replaced it`, in a row the harness marks `harness_superseded: {approval_ids: [...]}` (call order) after `tool_approval_responses`; nothing from the step runs. The round then approves both calls, AFTER the superseding row: refused with `approval_not_pending`, all or nothing (no decision recorded; `refusals` pins the code), and the run is resumed once anyway.",
+      "notes": "The session is sent the new message `Something else.` after the park, through the harness. Nobody answered, so each gated call of the parked step gets exactly ONE result, `No approval response provided`; nothing from the step runs. The round then approves both calls: refused with `approval_not_pending`, all or nothing (no decision recorded; `refusals` pins the code), and the run is resumed once anyway.",
       "supersede": "new_message",
       "calls": [
         {
@@ -1461,8 +1452,8 @@
           null
         ],
         "outcomes": [
-          "Tool call was not run because a later step replaced it",
-          "Tool call was not run because a later step replaced it"
+          "No approval response provided",
+          "No approval response provided"
         ],
         "refusals": [
           "approval_not_pending"
@@ -1478,8 +1469,8 @@
             null
           ],
           "outcomes": [
-            "Tool call was not run because a later step replaced it",
-            "Tool call was not run because a later step replaced it"
+            "No approval response provided",
+            "No approval response provided"
           ],
           "refusals": [
             "approval_not_pending"
@@ -1510,21 +1501,21 @@
             null
           ],
           "outcomes": [
-            "Tool call was not run because a later step replaced it",
-            "Tool call was not run because a later step replaced it"
+            "No approval response provided",
+            "No approval response provided"
           ],
           "refusals": [
             "approval_not_pending"
           ]
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0020",
       "title": "a later user row recorded by a caller under the step's own run id supersedes the parked step",
       "since": "0.2.0",
-      "notes": "DECISION B (G-387 round 13). A host records the user row `A later message.` after the park and passes the parked step's OWN run id when it records it. A run id a caller passes is always outside the runs that own the step: only the runtime's own in-run recording is inside. So the step is superseded exactly as in apr-0018: each gated call gets ONE `Tool call was not run because a later step replaced it`, nothing runs, and the round approving both afterwards is refused with `approval_not_pending`.",
+      "notes": "A host records a user row after the park and passes the parked step's own run id. A run id a caller passes changes nothing. Nothing of the parked step runs. Python stores the outcome of its calls with the next turn, in a row that names the step, so the round before that turn is taken without an error and runs nothing. In PHP the round is refused with `approval_not_pending`.",
       "supersede": "user_owning_run_id",
       "calls": [
         {
@@ -1559,15 +1550,15 @@
         "free": 0,
         "ran": [],
         "decided": [
-          null,
-          null
+          true,
+          true
         ],
         "outcomes": [
           "Tool call was not run because a later step replaced it",
           "Tool call was not run because a later step replaced it"
         ],
         "refusals": [
-          "approval_not_pending"
+          null
         ]
       },
       "result": {
@@ -1608,19 +1599,19 @@
           "free": 0,
           "ran": [],
           "decided": [
-            null,
-            null
+            true,
+            true
           ],
           "outcomes": [
             "Tool call was not run because a later step replaced it",
             "Tool call was not run because a later step replaced it"
           ],
           "refusals": [
-            "approval_not_pending"
+            null
           ]
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0021",
@@ -1753,7 +1744,7 @@
       "id": "apr-0022",
       "title": "a newest call whose recorded result carries arguments other than its own stays done over three resumes",
       "since": "0.2.0",
-      "notes": "SEGMENT OWNERSHIP (G-387 round 13b). A result counts only for the calls of the step whose segment it sits in: the rows after that step's assistant row and before the next assistant row with tool calls. Within a segment it is matched to a call by exact arguments, then id and tool name, then id. After the park on `c1` (`echo` {n: 1}) a host records a later step whose one call has the SAME id and tool, `c1` (`echo` {n: 2}), with an approval request `apr_later_0` naming `c1`; the earlier step's open call gets ONE `Tool call was not run because a later step replaced it`, recorded before the later step. Then a host records one result row right after the later step: `c1` / `echo` with the arguments {n: 1}, which are the EARLIER call's and not the later call's. The row is the shape a run writes once the newest call has run: its result (`ok`) and the approval of `apr_later_0`, in one row, except that the result's arguments are not the newest call's own. It sits in the later step's segment, so it is the newest call's result: that call stays done, and the three empty-prompt resumes after the first round (approving the earlier approval: refused, `approval_not_pending`) run nothing. The earlier call keeps its one replaced denial.",
+      "notes": "SEGMENT OWNERSHIP (G-387 round 13b). A result counts only for the calls of the step whose segment it sits in: the rows after that step's assistant row and before the next assistant row with tool calls. Within a segment it is matched to a call by exact arguments, then id and tool name, then id. After the park on `c1` (`echo` {n: 1}) a host records a later step whose one call has the SAME id and tool, `c1` (`echo` {n: 2}), with an approval request `apr_later_0` naming `c1`; the earlier step's open call gets ONE `Tool call was not run because a later step replaced it`, recorded before the later step. Then a host records one result row right after the later step: `c1` / `echo` with the arguments {n: 1}, which are the EARLIER call's and not the later call's. The row is the shape a run writes once the newest call has run: its result (`ok`) and the approval of `apr_later_0`, in one row, except that the result's arguments are not the newest call's own. It sits in the later step's segment, so it is the newest call's result: that call stays done, and the three empty-prompt resumes after the first round (approving the earlier approval: refused, `approval_not_pending`) run nothing. The earlier call keeps its one replaced denial. Python stores the outcome of the replaced call with the next turn, so the round before that turn is taken without an error and runs nothing.",
       "calls": [
         {
           "id": "c1",
@@ -1809,7 +1800,7 @@
           "ok"
         ],
         "refusals": [
-          "approval_not_pending"
+          null
         ]
       },
       "result": {
@@ -1861,17 +1852,17 @@
             "ok"
           ],
           "refusals": [
-            "approval_not_pending"
+            null
           ]
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0023",
-      "title": "a new message whose turn then fails still supersedes the parked step",
+      "title": "a new message whose turn then fails still ends the question of the parked step",
       "since": "0.3.0",
-      "notes": "G-404 (G-387 round 14). The session is sent the new message `Something else.` after the park, and the provider FAILS that turn's request (the runner's fake throws on it; the send raises and is swallowed). The new message and the replaced denials of the step's open calls are recorded in ONE write before the turn is sent, so the failed turn still leaves the step superseded: each gated call has exactly ONE result, `Tool call was not run because a later step replaced it`, and the message is recorded. The round then approves both calls: refused with `approval_not_pending`, all or nothing, and the run is resumed once anyway. Writing the denials and the message in two writes left the denials alone after the failure, the step read as parked, and the decision was accepted.",
+      "notes": "The session is sent the new message `Something else.` after the park, and the provider FAILS that turn's request (the runner's fake throws on it; the send raises and is swallowed). Nobody answered, so each gated call of the parked step gets exactly ONE result, `No approval response provided`; nothing from the step runs. The round then approves both calls: refused with `approval_not_pending`, all or nothing (no decision recorded; `refusals` pins the code), and the run is resumed once anyway.",
       "supersede": "new_message_failed",
       "calls": [
         {
@@ -1910,8 +1901,8 @@
           null
         ],
         "outcomes": [
-          "Tool call was not run because a later step replaced it",
-          "Tool call was not run because a later step replaced it"
+          "No approval response provided",
+          "No approval response provided"
         ],
         "refusals": [
           "approval_not_pending"
@@ -1927,8 +1918,8 @@
             null
           ],
           "outcomes": [
-            "Tool call was not run because a later step replaced it",
-            "Tool call was not run because a later step replaced it"
+            "No approval response provided",
+            "No approval response provided"
           ],
           "refusals": [
             "approval_not_pending"
@@ -1959,21 +1950,21 @@
             null
           ],
           "outcomes": [
-            "Tool call was not run because a later step replaced it",
-            "Tool call was not run because a later step replaced it"
+            "No approval response provided",
+            "No approval response provided"
           ],
           "refusals": [
             "approval_not_pending"
           ]
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0024",
       "title": "a copy of the parked step that alters a call's arguments and keeps its request gets no approval",
       "since": "0.4.0",
-      "notes": "G-387 round 15 (an approval binds to the exact call the person was shown). After the park, a host records a copy of the step: the same call id and tool, `n` + 100, and the SAME approval request. The copy is a later tool-call step, so the parked call gets ONE replaced denial; the copy's request repeats an approval id the parked step issued, so it asks for nothing. The round then approves: refused `approval_not_pending`, and the resume runs nothing.",
+      "notes": "G-387 round 15 (an approval binds to the exact call the person was shown). After the park, a host records a copy of the step: the same call id and tool, `n` + 100, and the SAME approval request. The copy is a later tool-call step, so the parked call gets ONE replaced denial; the copy's request repeats an approval id the parked step issued, so it asks for nothing. The round then approves: refused `approval_not_pending`, and the resume runs nothing. Python stores the outcome of the replaced call with the next turn, so the round before that turn is taken without an error and runs nothing.",
       "supersede": "altered_copy",
       "calls": [
         {
@@ -2003,7 +1994,7 @@
           "Tool call was not run because a later step replaced it"
         ],
         "refusals": [
-          "approval_not_pending"
+          null
         ]
       },
       "result": {
@@ -2046,11 +2037,11 @@
             "Tool call was not run because a later step replaced it"
           ],
           "refusals": [
-            "approval_not_pending"
+            null
           ]
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0025",
@@ -2781,9 +2772,9 @@
     },
     {
       "id": "apr-0034",
-      "title": "a call whose tool was not supplied when its step parked, approved, the tool registered, then a new message: it is superseded and never runs",
+      "title": "a call whose tool was not supplied when its step parked, approved, the tool registered, then a new message: it never runs",
       "since": "0.9.0",
-      "notes": "G-493 (coordinator ruling: fail closed in every language). echo is listed in the mode and gated, and NO source supplies it when the step parks: the runner registers only `free` before the parking send, whose one model reply is text. A host then records the step: one assistant row with the row's calls and one approval request per call (`apr_<call id>`), through the session's thread. Every pending approval is recorded approved through the session's decision path with no resume, then echo is registered (its handler counts into `ran`). Then a new message (`Something else.`), which is accepted and supersedes the step: the call gets the replaced denial and never runs. A runner that runs it once the tool is registered fails this row.",
+      "notes": "G-493 (coordinator ruling: fail closed in every language). echo is listed in the mode and gated, and NO source supplies it when the step parks: the runner registers only `free` before the parking send, whose one model reply is text. A host then records the step: one assistant row with the row's calls and one approval request per call (`apr_<call id>`), through the session's thread. Every pending approval is recorded approved through the session's decision path with no resume, then echo is registered (its handler counts into `ran`). Then a new message (`Something else.`), which is accepted: the approved call is settled before it, for the reason that applies to it, `Tool call was not run because its tool is not offered`, and never runs. A runner that runs it once the tool is registered fails this row.",
       "supersede": "unsupplied_at_park_new_message",
       "calls": [
         {
@@ -2803,11 +2794,11 @@
           true
         ],
         "outcomes": [
-          "Tool call was not run because a later step replaced it"
+          "Tool call was not run because its tool is not offered"
         ],
         "refusals": [],
         "wire_outcomes": [
-          "Tool call was not run because a later step replaced it"
+          "Tool call was not run because its tool is not offered"
         ]
       },
       "result": {
@@ -2819,11 +2810,11 @@
             true
           ],
           "outcomes": [
-            "Tool call was not run because a later step replaced it"
+            "Tool call was not run because its tool is not offered"
           ],
           "refusals": [],
           "wire_outcomes": [
-            "Tool call was not run because a later step replaced it"
+            "Tool call was not run because its tool is not offered"
           ]
         },
         "ts": {
@@ -2849,15 +2840,15 @@
             true
           ],
           "outcomes": [
-            "Tool call was not run because a later step replaced it"
+            "Tool call was not run because its tool is not offered"
           ],
           "refusals": [],
           "wire_outcomes": [
-            "Tool call was not run because a later step replaced it"
+            "Tool call was not run because its tool is not offered"
           ]
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0035",

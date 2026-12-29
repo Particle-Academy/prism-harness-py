@@ -1,19 +1,18 @@
 """A step that parks records, with its own write, which of its calls no
-source supplied: and a step whose parking write could not ask can only be
-denied.
+source supplied: and a step whose parking write could not ask says nothing
+about its tools.
 
 Whoever records a step that asks a person (the runtime, or a host through
 ``thread().record``), the harness reads the session's offer at that write
 and stores, keyed by call id and approval id (never by position), each call
 whose tool nothing supplied. Such a call never runs, even approved and
 registered before the resume: the resume answers it "Tool call was not run
-because its tool is not offered", and a new message supersedes it.
+because its tool is not offered", also beside a new message.
 
 The offer is asked of the runtime the harness was given
 (``PrismHarness(runtime=...)``), or of the runtime that serves the session.
-A parking write with neither is recorded with no such record, and its step
-can only be denied on resume: approving it is refused
-``offer_probe_required``.
+A parking write with neither is recorded with no such record: what was
+supplied then is not known, and a person's yes carries its call out, once.
 
 Entered at the real seams: ``thread().record``, ``record_approval`` and
 ``AgentRuntime.send``.
@@ -25,6 +24,7 @@ import tempfile
 from typing import Any
 
 import pytest
+from test_repeated_call_ids_in_a_step import approved_calls
 from test_runtime import CountingTool
 
 from prism_harness import (
@@ -44,7 +44,7 @@ from prism_harness import (
 )
 
 NOT_OFFERED = "Tool call was not run because its tool is not offered"
-SUPERSEDED = "Tool call was not run because a later step replaced it"
+MAY_HAVE_RUN = "Tool call has no stored result, it may have run"
 
 MODES = ModeRegistry(
     {
@@ -106,6 +106,11 @@ class _World:
                     found.setdefault(entry["tool_call_id"], []).append(entry["result"])
         return found
 
+    def read(self) -> list[str]:
+        """The results in the last request."""
+        rows = self.requests[-1].messages
+        return [entry["result"] for row in rows for entry in row.get("tool_results") or []]
+
 
 def _host_step(calls: list[dict[str, Any]], asks: dict[str, str]) -> dict[str, Any]:
     return {
@@ -140,7 +145,7 @@ def test_a_host_parked_call_whose_tool_was_unsupplied_is_answered_not_offered() 
     assert world.outcomes() == {"c1": [NOT_OFFERED]}
 
 
-def test_a_new_message_supersedes_a_host_parked_unsupplied_call() -> None:
+def test_a_new_message_never_runs_a_host_parked_unsupplied_call() -> None:
     world = _World()
     _park_on_host_step(world)
 
@@ -148,7 +153,7 @@ def test_a_new_message_supersedes_a_host_parked_unsupplied_call() -> None:
 
     assert response.finish_reason == "stop"
     assert world.counts == {}
-    assert world.outcomes() == {"c1": [SUPERSEDED]}
+    assert world.outcomes() == {"c1": [NOT_OFFERED]}
 
 
 def _stored_steps(world: _World) -> list[dict[str, Any]]:
@@ -160,11 +165,11 @@ def _stored_steps(world: _World) -> list[dict[str, Any]]:
 
 
 @pytest.mark.parametrize("approved", [True, False], ids=["approved", "denied"])
-def test_a_parking_write_with_no_offer_to_ask_is_recorded_and_can_only_be_denied(
+def test_a_parking_write_with_no_offer_to_ask_is_recorded_and_runs_only_on_a_yes(
     approved: bool,
 ) -> None:
     """A host's parking write with no runtime to ask is recorded with no
-    record of what was supplied; its step can only be denied on resume."""
+    record of what was supplied; its call runs once on a yes, and never on a no."""
     world = _World(register=False)
     world.session().thread().record(
         [_host_step([{"id": "c1", "name": "echo", "arguments": {}}], {"c1": "apr_c1"})]
@@ -175,17 +180,11 @@ def test_a_parking_write_with_no_offer_to_ask_is_recorded_and_can_only_be_denied
     world.tools.register(CountingTool("echo", world.counts))
     record_approval(world.session(), "apr_c1", approved, None if approved else "no")
 
-    if approved:
-        with pytest.raises(HarnessError) as caught:
-            world.runtime.send(world.session(), "")
-        assert str(getattr(caught.value.code, "value", caught.value.code)) == (
-            "offer_probe_required"
-        )
-        assert world.outcomes() == {}
-    else:
+    assert approved_calls(world.session()) == ([("echo", {})] if approved else [])
+    for _ in range(2):
         world.runtime.send(world.session(), "")
-        assert world.outcomes() == {"c1": ["no"]}
-    assert world.counts == {}
+        assert world.outcomes() == {"c1": ["echo:" if approved else "no"]}
+        assert world.counts == ({"echo": 1} if approved else {})
 
 
 def test_a_write_that_parks_nothing_needs_no_offer() -> None:
@@ -368,7 +367,9 @@ def test_a_host_step_of_any_container_shape_records_its_unsupplied_call(
 ) -> None:
     """However a host shapes the step it parks, the park write records the
     call whose tool nothing supplied, and the resume finds that record: the
-    call never runs once its tool is registered and approved."""
+    call never runs once its tool is registered and approved. Beside a question
+    nobody can read nothing is stored for it, and the model reads that the
+    application may have run it."""
     world = _World(store=store)
     world.runtime.send(world.session(), "hi")
     world.session().thread().record(
@@ -385,14 +386,19 @@ def test_a_host_step_of_any_container_shape_records_its_unsupplied_call(
     world.runtime.send(world.session(), "")
 
     assert world.counts == {}
-    assert world.outcomes() == {"c1": [NOT_OFFERED]}
+    unread = shape.startswith("requests-junk")
+    assert world.outcomes() == ({} if unread else {"c1": [NOT_OFFERED]})
+    assert world.read() == [MAY_HAVE_RUN if unread else NOT_OFFERED]
 
 
 @pytest.mark.parametrize("store", ["files", "memory"])
 @pytest.mark.parametrize("shape", SHAPES)
-def test_a_host_step_of_any_container_shape_with_no_offer_to_ask_can_only_be_denied(
+def test_a_host_step_of_any_container_shape_with_no_offer_to_ask_runs_once_approved(
     shape: str, store: str
 ) -> None:
+    """Beside a question nobody can read it is not clear whether the call may run: it
+    does not, and the model reads that the application may have run it. That is stored
+    once, when the model has gone on and the step is over."""
     world = _World(register=False, store=store)
     world.session().thread().record(
         [
@@ -408,11 +414,13 @@ def test_a_host_step_of_any_container_shape_with_no_offer_to_ask_can_only_be_den
     world.tools.register(CountingTool("echo", world.counts))
     record_approval(world.session(), "apr_c1", True)
 
-    with pytest.raises(HarnessError) as caught:
+    assert approved_calls(world.session()) == [("echo", {})]
+    unread = shape.startswith("requests-junk")
+    for unread_stored in ({}, {"c1": [MAY_HAVE_RUN]}, {"c1": [MAY_HAVE_RUN]}):
         world.runtime.send(world.session(), "")
-
-    assert str(getattr(caught.value.code, "value", caught.value.code)) == "offer_probe_required"
-    assert world.counts == {}
+        assert world.counts == ({} if unread else {"echo": 1})
+        assert world.outcomes() == (unread_stored if unread else {"c1": ["echo:"]})
+        assert world.read() == [MAY_HAVE_RUN if unread else "echo:"]
 
 
 def test_a_later_exact_copy_of_the_step_never_stands_in_for_its_record() -> None:

@@ -8,7 +8,9 @@ row's calls, each under the row's id, and every later reply is the text
 decision call, so each round records the listed decisions one by one with
 ``record_approval`` and then resumes once with an empty prompt; a decision the
 harness refuses (``approval_not_pending``) is swallowed. ``decided`` (0.2.0)
-is what the thread recorded for each approval, read from the stored rows.
+is what the thread recorded for each approval, read from the stored rows. A reply
+that gives two calls one id is refused: nothing of it is stored, and the next
+message is answered.
 """
 
 from __future__ import annotations
@@ -45,11 +47,8 @@ from prism_harness import (
     tool_result_row,
 )
 from prism_harness.events import HarnessEvents, ToolApprovalAsked
-from prism_harness.thread_rows import (
-    ARGUMENTS_AS_SENT,
-    pending_approval_ids,
-    standing_decisions,
-)
+from prism_harness.resume_rows import REPLACED_STEP, pending_approval_ids, standing_decisions
+from prism_harness.thread_rows import ARGUMENTS_AS_SENT
 
 CORPUS = json.loads(
     (Path(__file__).parent / "fixtures" / "harness-approval-pairing.json").read_text(
@@ -77,7 +76,7 @@ class Echo:
         self.during: list[Any] = []
 
     def handle(self, args: dict[str, Any]) -> Any:
-        self.ran.append(int(args["n"]))
+        self.ran.append(int(args.get("n", -1)))
         while self.during:
             self.during.pop(0)()
         return "ok"
@@ -210,7 +209,18 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
 
         events.listen(in_window)
 
-    parked = runtime.send(session, "go")
+    try:
+        parked = runtime.send(session, "go")
+    except HarnessError as error:
+        return {
+            "refused": str(error.code),
+            "approvals": len(pending_approval_ids(session.thread().rows())),
+            "free": free.count,
+            "ran": sorted(ran),
+            "decided": [],
+            "stored_steps": len(segments(session)),
+            "next_send": runtime.send(session, "next").text,
+        }
     pending: list[Any] = list(parked.pending_approvals)
     # 0.9.0 (G-493): a host records the step through the session's thread,
     # one approval request per call (``apr_<call id>``). apr-0035: first an
@@ -450,7 +460,8 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
     refusals: list[str | None] = []
     for round_, ids in rounds:
         refused: str | None = None
-        for index, approved in round_:
+        # Nobody is asked about several calls without an id: nothing is decided then.
+        for index, approved in round_ if ids else []:
             try:
                 record_approval(session, ids[index], approved)
             except HarnessError as error:
@@ -513,12 +524,18 @@ def record(row: dict[str, Any], directory: Path) -> dict[str, Any]:
 
 def segments(session: Session) -> list[list[dict[str, Any]]]:
     """The tool result entries of each step's segment, oldest first: one list
-    per assistant row with tool calls, in thread order."""
+    per assistant row with tool calls, in thread order. The outcome of a replaced
+    step stands behind the rows that replaced it and names the step it is of."""
     found: list[list[dict[str, Any]]] = []
+    by_position: dict[int, list[dict[str, Any]]] = {}
     for entry in session.thread().messages():
         message = entry.message
+        replaced = message.get(REPLACED_STEP)
         if message.get("type") == "assistant" and message.get("tool_calls"):
             found.append([])
+            by_position[entry.position] = found[-1]
+        elif isinstance(replaced, dict):
+            by_position[replaced["position"]].extend(message.get("tool_results", []))
         elif found and message.get("type") == "tool_result":
             found[-1].extend(message.get("tool_results", []))
     return found

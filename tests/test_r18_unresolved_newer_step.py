@@ -19,11 +19,11 @@ import threading
 from typing import Any
 
 import pytest
-from test_repeated_call_ids import say
+from test_repeated_call_ids_in_a_step import say
 from test_review_r16_items import Both, misplaced
 
 from prism_harness import HarnessError, record_approval
-from prism_harness.thread_rows import placed_view
+from prism_harness.resume_rows import placed_view
 
 REPLACED = "Tool call was not run because a later step replaced it"
 

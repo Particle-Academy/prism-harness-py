@@ -228,7 +228,7 @@ def exercise(
             else:
                 runtime().send(fresh, "")
     except HarnessError as failure:
-        if failure.code not in ("tool_not_available", "offer_probe_required"):
+        if failure.code != "tool_not_available":
             raise
         refusal = failure.code
     assert offers
@@ -271,12 +271,9 @@ def test_legacy_decisions_fail_closed_with_a_constant_diagnostic(
     row = exercise(seed={}, decision=decision)
     assert row["counts"]["scope_safe"] == (1 if decision else 0)
     assert row["counts"]["scope_ceiling"] == 0
-    # The requested tools, approved or not (G-387 round 17, the reference's
-    # rule): the resolution can answer a denied call as it answers a step the
-    # runtime wrote; a denied call still never runs.
-    assert row["offers"][0] == ["scope_safe"]
+    assert row["offers"][0] == (["scope_safe"] if decision else [])
     assert [record.message for record in caplog.records] == [
-        "Pending approval has no valid stored tool scope; offering the requested tools only."
+        "Pending approval has no valid stored tool scope; offering approved requests only."
     ]
 
 
@@ -289,9 +286,8 @@ def test_an_empty_stored_list_stays_empty() -> None:
 def test_a_malformed_stored_wildcard_does_not_grant_authority() -> None:
     row = exercise(seed={"scope": ["*"]}, decision=False)
     assert row["counts"]["scope_ceiling"] == 0
-    # Read as no stored offer: the requested tool only (G-387 round 17),
-    # never the wildcard's whole mode; the denied call runs nothing.
-    assert row["offers"][0] == ["scope_safe"]
+    # Read as no stored offer, never as the wildcard's whole mode.
+    assert row["offers"][0] == []
     assert row["counts"]["scope_safe"] == 0
 
 
@@ -313,11 +309,7 @@ def test_completed_turn_does_not_reuse_a_scope() -> None:
     assert approval_tool_scope([assistant_row("", []), {"type": "user", "content": "new"}]) is None
 
 
-def test_a_step_parked_while_the_resume_waited_for_the_lock_is_not_answered_by_it() -> None:
-    # The resume judged the step it read; a concurrent run parked another
-    # before the lock was held. The resume answers only the step it judged,
-    # so it is refused, with nothing written and nothing run.
+def test_refreshed_approval_keeps_its_own_scope_after_waiting_for_the_real_lock() -> None:
     row = exercise(decision=True, refresh_before_lock=True)
-    assert row["refusal"] == "offer_probe_required"
-    assert row["counts"] == {"scope_safe": 0, "scope_ceiling": 0, "scope_late": 0}
-    assert len(row["offers"]) == 1
+    assert row["counts"]["scope_ceiling"] == 0
+    assert row["offers"][-1] == ["scope_safe"]
