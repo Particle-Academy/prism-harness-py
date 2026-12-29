@@ -133,6 +133,15 @@ class RunBudget:
         )
 
 
+class _Cancel:
+    """Whether a run was cancelled, and what for: one for each ledger, or one for
+    two of them (:meth:`RunLedger._cancelled_with`)."""
+
+    def __init__(self) -> None:
+        self.on = False
+        self.reason: str | None = None
+
+
 class RunLedger:
     """What a run TREE has actually spent, and whether it has been cancelled.
 
@@ -154,8 +163,7 @@ class RunLedger:
         self._calls = 0
         self._cost_usd = 0.0
         self._unmetered_runs = 0
-        self._cancelled = False
-        self._cancel_reason: str | None = None
+        self._cancel = _Cancel()
         # Spend by agent label, inside this one account. A label is not a
         # second ledger: every charge also lands in the tree's total above.
         self._agent_cost: dict[str, float] = {}
@@ -184,11 +192,16 @@ class RunLedger:
 
     @property
     def cancelled(self) -> bool:
-        return self._cancelled
+        return self._cancel.on
 
     @property
     def cancel_reason(self) -> str | None:
-        return self._cancel_reason
+        return self._cancel.reason
+
+    def _cancelled_with(self, other: RunLedger) -> None:
+        """From here a cancel of either ledger is one of both. What each has spent
+        stays its own."""
+        self._cancel = other._cancel
 
     def elapsed_seconds(self) -> float:
         return time.monotonic() - self._started_at
@@ -248,8 +261,8 @@ class RunLedger:
         protect, so the in-flight call is allowed to finish and the NEXT step is
         refused.
         """
-        self._cancelled = True
-        self._cancel_reason = reason
+        self._cancel.on = True
+        self._cancel.reason = reason
 
     def remaining_cost(self, budget: RunBudget) -> float | None:
         if budget.max_cost_usd is None:
@@ -263,14 +276,14 @@ class RunLedger:
 
     def _stopped(self, budget: RunBudget) -> bool:
         """Whether the tree was cancelled or its time is over: no call starts then."""
-        return self._cancelled or (
+        return self._cancel.on or (
             budget.max_seconds is not None and self.elapsed_seconds() >= budget.max_seconds
         )
 
     def _told(self, reason: str) -> str:
         """``reason`` as a model may read it: the application's own words for a
         cancel are not for it. They stay on ``cancel_reason``."""
-        return "its run was cancelled" if self._cancelled else reason
+        return "its run was cancelled" if self._cancel.on else reason
 
     def exhaustion(self, budget: RunBudget) -> str | None:
         """Why the tree may not spend again -- or None when it may.
@@ -287,7 +300,7 @@ class RunLedger:
         if code == "cancelled":
             # The host's own reason, for the host's own response and logs. The
             # subagent runner never passes it on: it reads exhaustion_code().
-            return self._cancel_reason or "cancelled"
+            return self._cancel.reason or "cancelled"
 
         if code == "steps":
             return f"step budget exhausted ({self._steps} of {budget.max_steps} used)"
@@ -329,7 +342,7 @@ class RunLedger:
 
         A time or cost limit that is not a finite number (forged past the
         constructor) is read as spent, never as no limit."""
-        if self._cancelled:
+        if self._cancel.on:
             return "cancelled"
         steps: Any = budget.max_steps
         if not _finite_limit(steps) or self._steps >= steps:

@@ -2804,7 +2804,8 @@ class AgentRuntime:
     ) -> Iterator[None]:
         """What runs in here spends from the budget of the paused run: the steps it
         had left, its run tree and its plan's shared budget, held and settled as a
-        turn without a message does. The turn with the new message keeps its own."""
+        turn without a message does. The turn with the new message keeps its own, and
+        a cancel of either is one of both. The borrowed budget has no time limit."""
         paused = paused_approval_row(stored)
         if paused is None:
             yield
@@ -2813,6 +2814,9 @@ class AgentRuntime:
         member = self._trees.membership_of(session, asker, None, "")
         asking = self._bounded_run(session, RunContext.root(run_id, RunBudget(mode.max_steps)))
         asking = replace(asking, depth=member["depth"], binding=run.binding)
+        # What a call reads as the running turn is this one: a cancel through it
+        # stops the turn, before the next call and before the next model step.
+        asking.ledger._cancelled_with(run.ledger)
         if asking.agent is not None and "harness_agent_spend" in paused:
             asking.ledger.carry_agent_spend(
                 asking.agent, *carried_agent_spend(paused["harness_agent_spend"])
