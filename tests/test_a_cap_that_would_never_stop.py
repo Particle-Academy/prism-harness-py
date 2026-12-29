@@ -10,6 +10,7 @@ from test_runtime import a_session
 
 from prism_harness import (
     AgentRuntime,
+    HarnessError,
     LlmRequest,
     LlmResponse,
     ModeRegistry,
@@ -70,8 +71,9 @@ def test_a_run_whose_subagent_declares_one_does_not_begin() -> None:
 
     session = a_session("chat")
     modes = ModeRegistry({"default": "chat", "modes": {"chat": mode}})
-    with pytest.raises(ValueError):
+    with pytest.raises(HarnessError) as caught:
         AgentRuntime(client=client, modes=modes, tools=ToolRegistry()).send(session, "go")
+    assert caught.value.code == "mode_malformed"
     assert (asked, session.thread().count()) == ([], 0)
 
 

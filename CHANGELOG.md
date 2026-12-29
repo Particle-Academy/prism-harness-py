@@ -455,7 +455,8 @@
   or negative (`ValueError`), and so does `RunBudget.from_config`. A limit that
   is present but not a number (text such as `"60"`, `"NAN"`, `"INF"` or
   `"0,50"`, a boolean, a list) is refused the same way, never read as no
-  limit; a subagent declaring one makes its mode malformed. A limit
+  limit. A subagent declaring one makes its mode malformed: the error is a
+  `HarnessError` coded `mode_malformed` instead of a `ValueError`. A limit
   forged past the constructor is read as spent by the loop's gate and the start
   gate, never as no limit.
 - `send_structured()` returns a `StructuredAgentResponse`, with no document,
