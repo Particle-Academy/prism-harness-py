@@ -1290,7 +1290,7 @@ class Session:
     @as_scope
     def run_lease(
         self, ttl_seconds: float, new_message: bool = False
-    ) -> Generator[None, None, None]:
+    ) -> Generator[_TurnLease | None, None, None]:
         """Hold this session's RUN LEASE for a live turn (G-387 round 18,
         A10): ``<sessionKey>:lease`` = ``{"token", "run_id", "holder",
         "expires_at"}`` in the lock store, the key the G-414 fence and the
@@ -1307,10 +1307,11 @@ class Session:
         ``run_live`` only if it would deny a call of the live run's step
         (:attr:`~prism_harness.leases.Hold.beside`). A nested turn on the same
         session in this context (a tool's own send) shares the outer turn's
-        lease. Every write the runtime makes as its own while the lease is
-        held is fenced by it."""
-        if self._turn_lease() is not None:
-            yield
+        lease, and is given it here. Every write the runtime makes as its own while
+        the lease is held is fenced by it."""
+        outer = self._turn_lease()
+        if outer is not None:
+            yield outer
             return
         lease = _TurnLease(self, secrets.token_hex(16), max(1, int(ttl_seconds)))
         store = self._lock_store
@@ -1334,7 +1335,7 @@ class Session:
             token = live if isinstance(live, str) else None
             holds = HOLDS.set((*HOLDS.get(), Hold(store, self.key(), token, beside=True)))
             try:
-                yield
+                yield None
             finally:
                 HOLDS.reset(holds)
             return
@@ -1372,7 +1373,7 @@ class Session:
         fences = {"thread": fence, "state": state_fence}
         holds = HOLDS.set((*HOLDS.get(), Hold(store, self.key(), lease.token, fences)))
         try:
-            yield
+            yield None
         finally:
             HOLDS.reset(holds)
             _TURN_LEASES.reset(leases)
