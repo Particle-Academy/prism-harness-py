@@ -92,6 +92,11 @@
 
 ### Changed
 
+- **BREAKING CHANGE:** `record_approval()` takes only `True` or `False` as
+  `approved`. Before, any other value counted as a denial. It now raises a
+  `TypeError` and records nothing, so the call goes on waiting. When you
+  upgrade, turn what your application receives into a `bool` first.
+
 - **BREAKING CHANGE:** an approved call that a plan's step asked for does not
   start once that plan was cancelled or replaced, also one a subagent of the step
   asked for. The model reads "Not run: the plan this call was proposed under was
