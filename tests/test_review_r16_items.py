@@ -492,11 +492,12 @@ def test_a_failed_ungated_started_write_leaves_one_honest_outcome(
     """Item 3 (TS run20 F3b, also Python): the started-row write for the
     step's ungated call fails, so it never runs. It gets ONE outcome, never a
     result it did not produce, and every later provider request answers every
-    call. When the run's own "not run" write succeeds, that is the outcome.
-    When it fails too (``and_the_answer``), the
-    next turn cannot tell a call that never started from one an older worker
-    ran without a started row, so it says that it may have run: the absence of
-    a started row never proves "not run"."""
+    call. When the run's own "not run" write succeeds, that is the outcome, and
+    a later row of the step repeats it as it is. When it fails too
+    (``and_the_answer``), the next turn cannot tell a call that never started
+    from one an older worker ran without a started row: the absence of a
+    started row never proves "not run". The model reads that it may have run,
+    and no outcome is stored for it."""
     world = Hooked()
     say(world, ("u1", "lookup", {"n": 5}), ("c1", "echo", {"n": 1}))
     _failing_started_write(monkeypatch, writes)
@@ -513,14 +514,22 @@ def test_a_failed_ungated_started_write_leaves_one_honest_outcome(
         world.text("Fine.")
         world.fresh().runtime.send(world.root(), "Something else.")
     assert ("lookup", {"n": 5}) not in world.ran_with
-    [outcome] = outcomes(world.root(), 5)
-    assert outcome != "lookup:5"
+    stored = outcomes(world.root(), 5)
     if writes == 2:
-        assert outcome == INTERRUPTED_RESULT
+        assert stored == []
     else:
-        assert outcome != INTERRUPTED_RESULT
+        [outcome] = set(stored)
+        assert outcome not in ("lookup:5", INTERRUPTED_RESULT)
     world.text("Later.")
     world.fresh().runtime.send(world.root(), "Later.")
+    [sent] = [
+        entry["result"]
+        for row in world.requests[-1].messages
+        if row.get("type") == "tool_result"
+        for entry in row["tool_results"]
+        if entry["args"].get("n") == 5
+    ]
+    assert sent == (INTERRUPTED_RESULT if writes == 2 else outcome)
     for request in world.requests:
         assert misplaced(list(request.messages)) == []
 
