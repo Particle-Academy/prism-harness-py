@@ -785,6 +785,10 @@ def _no_to_any_question(answer: Mapping[str, Any]) -> bool:
 #: The type a stored entry that is no object is shown with. It may have been an answer.
 UNREADABLE_ENTRY = "harness_unreadable"
 
+#: The type a row of the application reads as when it is nothing but a copy of earlier
+#: calls: no row for any reader, never sent. Never stored.
+COPIED_ROW = "harness_copied_row"
+
 
 def _noes_elsewhere(
     row: Mapping[str, Any], step: int | None, askers: Mapping[str, StoredRow]
@@ -2071,7 +2075,7 @@ def approved_before_starts(entries: Sequence[StoredRow]) -> set[str]:
 
 #: The stored rows that answer a step. Any other row after it means that the
 #: conversation went on.
-_ANSWERING = ("tool_result", "tool_approval_response", "tool_approval_request")
+_ANSWERING = ("tool_result", "tool_approval_response", "tool_approval_request", COPIED_ROW)
 
 
 def _went_on(entries: Sequence[StoredRow], position: int) -> bool:
@@ -2106,6 +2110,7 @@ def decided_since(entries: Sequence[StoredRow], position: int) -> set[str]:
 #: The rows that hold no result of a call.
 _WITHOUT_RESULTS = (
     *SUPERSEDING,
+    COPIED_ROW,
     "system",
     "tool_approval_request",
     "tool_approval_response",
@@ -4002,8 +4007,8 @@ def _normalise(row: Mapping[str, Any], view: list[dict[str, Any]]) -> dict[str, 
     if kind == "tool_approval_response":
         return tool_result_row([], [_decision(row)])
 
-    # No client can send an entry that is no object.
-    return None if kind == UNREADABLE_ENTRY else dict(row)
+    # No client can send an entry that is no object, and a copy is sent once.
+    return None if kind in (UNREADABLE_ENTRY, COPIED_ROW) else dict(row)
 
 
 def _fold(earlier: Mapping[str, Any], later: Mapping[str, Any]) -> dict[str, Any]:

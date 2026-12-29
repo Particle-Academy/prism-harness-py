@@ -19,13 +19,18 @@ from typing import Any, ParamSpec, TypeVar
 
 from prism_harness.thread_rows import (
     ARGUMENTS_AS_SENT,
+    COPIED_ROW,
     INTERRUPTED,
     REPLACED_BY_LATER_STEP,
     UNUSABLE_ARGUMENTS_RECORD,
+    StoredRow,
     ToolCallInput,
+    _paired,
+    _thread_steps,
     as_stored_call,
     assistant_row,
     is_marked,
+    started_calls,
     tool_result_entry,
     tool_result_row,
 )
@@ -35,6 +40,7 @@ from prism_harness.tool_policy import args_digest
 __all__ = [
     "ANSWERS_STEP",
     "CALL_BINDING",
+    "COPIED_ROW",
     "ENDED_BY_START",
     "STARTED",
     "SUPERSEDED",
@@ -358,9 +364,133 @@ def without_copied_calls(rows: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[
     return out if any_changed else rows
 
 
-#: The type a host row that is nothing but a copy reads as
-#: (:func:`without_copied_calls`): no row for any reader, never sent.
-COPIED_ROW = "harness_copied_row"
+def without_calls_asked_again(entries: Sequence[StoredRow]) -> list[dict[str, Any]]:
+    """The stored rows, without each call of the application's that asks a finished call
+    again. Nothing stored changes.
+
+    Such a call has the id, the tool and the arguments of a call in an earlier row that
+    had a result when this row was stored, or that has started, and it comes with a
+    question of its own. It is no new call: an answer to that question starts nothing. The
+    question goes with it, also one in a row of its own. With another number of questions
+    than calls under the id, nothing says which call each is about, so all of them go.
+
+    A call with another tool or other arguments is another call, also under the same id. A
+    row the harness recorded holds no copy, and a call that brings no new question stays.
+    """
+    rows = [entry.message for entry in entries]
+    started: set[tuple[int, str, str]] | None = None
+    seen: set[str] = set()
+    #: The approval ids of the questions that stay.
+    asked: set[str] = set()
+    for at, entry in enumerate(entries):
+        row = rows[at]
+        if row.get("type") == "tool_approval_request":
+            asked |= {_text(one.get("id")) for one in _dicts(row.get("approvals"))}
+            continue
+        if row.get("type") != "assistant":
+            continue
+        calls = _dicts(row.get("tool_calls"))
+        ids = {call["id"] for call in calls if _copy_key(call) is not None}
+        if not entry.harness and not ids.isdisjoint(seen):
+            started = started_calls(entries) if started is None else started
+            finished = _finished_calls(entries[:at], started)
+            _drop_asked_again(rows, at, finished, asked)
+        seen |= ids
+        asked |= {
+            _text(one.get("approval_id")) for one in _dicts(rows[at].get("tool_approval_requests"))
+        }
+    return rows
+
+
+def _finished_calls(
+    entries: Sequence[StoredRow], started: Collection[tuple[int, str, str]]
+) -> set[tuple[str, str, str]]:
+    """The calls of these rows that have a result in them, or are among ``started``."""
+    steps, _ = _thread_steps(entries)
+    stored = [
+        calls
+        for entry in entries
+        if entry.message.get("type") == "assistant"
+        and (calls := _dicts(entry.message.get("tool_calls")))
+    ]
+    return {
+        key
+        for (position, _, _), results, calls in zip(steps, _paired(steps), stored, strict=True)
+        for index, call in enumerate(calls)
+        if (key := _copy_key(call)) is not None
+        and (index in results or (position, key[0], key[1]) in started)
+    }
+
+
+def _drop_asked_again(
+    rows: list[dict[str, Any]],
+    at: int,
+    finished: Collection[tuple[str, str, str]],
+    asked: Collection[str],
+) -> None:
+    """Take the calls of the row at ``at`` that are among ``finished`` and have a question
+    not yet ``asked`` out of ``rows``, with their questions."""
+    row = rows[at]
+    calls = _dicts(row.get("tool_calls"))
+    #: Each question about this row: the row that holds it, itself, its two ids.
+    questions = [
+        (at, one, _text(one.get("approval_id")), _text(one.get("tool_call_id")))
+        for one in _dicts(row.get("tool_approval_requests"))
+    ]
+    for after in range(at + 1, len(rows)):
+        if rows[after].get("type") == "assistant":
+            break
+        if rows[after].get("type") == "tool_approval_request":
+            questions += [
+                (after, one, _text(one.get("id")), _text(one.get("id")))
+                for one in _dicts(rows[after].get("approvals"))
+            ]
+    gone: list[dict[str, Any]] = []
+    left_out: list[tuple[int, dict[str, Any]]] = []
+    for call_id in dict.fromkeys(key[0] for call in calls if (key := _copy_key(call))):
+        own = [call for call in calls if call.get("id") == call_id]
+        about = [question for question in questions if question[3] == call_id]
+        copies = [_copy_key(call) in finished for call in own]
+        new = [approval not in asked for _, _, approval, _ in about]
+        if len(own) == len(about):
+            told = [copy and is_new for copy, is_new in zip(copies, new, strict=True)]
+            gone += [call for call, again in zip(own, told, strict=True) if again]
+            left_out += [(q[0], q[1]) for q, again in zip(about, told, strict=True) if again]
+        elif any(copies) and any(new):
+            gone += [call for call, copy in zip(own, copies, strict=True) if copy]
+            left_out += [(q[0], q[1]) for q in about]
+    if not gone:
+        return
+
+    def kept(held_in: int, key: str) -> list[Any]:
+        listed = rows[held_in].get(key)
+        drop = [one for place, one in left_out if place == held_in]
+        return [
+            one
+            for one in (listed if isinstance(listed, list) else [])
+            if not any(one is other for other in drop)
+        ]
+
+    for place in {place for place, _ in left_out if place != at}:
+        rows[place] = {**rows[place], "approvals": kept(place, "approvals")}
+    staying = [call for call in row["tool_calls"] if not any(call is one for one in gone)]
+    text = row["content"] if isinstance(row.get("content"), str) else ""
+    if not staying and text.strip() == "":
+        # A no it holds still counts.
+        noes = ("tool_approval_responses", "approval_id", "approved", "reason")
+        rows[at] = {"type": COPIED_ROW, **{key: row[key] for key in noes if key in row}}
+        return
+    changed = {**row, "tool_calls": staying}
+    if isinstance(row.get("tool_approval_requests"), list):
+        changed["tool_approval_requests"] = kept(at, "tool_approval_requests")
+    if isinstance(content := row.get("additional_content"), dict):
+        # What a provider stored for the reply holds the call too.
+        changed["additional_content"] = {
+            key: value
+            for key, value in content.items()
+            if key not in ("output_items", "content_blocks")
+        }
+    rows[at] = changed
 
 
 def as_ran(row: dict[str, Any]) -> dict[str, Any]:

@@ -22,6 +22,7 @@ from prism_harness.resume_rows import (
     is_tool_step,
     requests_with_calls,
     step_calls,
+    without_calls_asked_again,
     without_copied_calls,
 )
 from prism_harness.stores.base import SessionStore
@@ -294,15 +295,18 @@ class Thread:
         return [self._to_message(entry) for entry in entries]
 
     def _entries(self) -> list[ThreadMessage]:
-        """The rows as this package reads them, each result under its call's own id."""
+        """The rows as this package reads them, each result under its call's own id and
+        without a finished call that the application asks again."""
         return self._read(self.messages())
 
     @staticmethod
     def _read(entries: list[ThreadMessage]) -> list[ThreadMessage]:
-        return [
-            entry if row is entry.message else replace(entry, message=row)
-            for entry, row in zip(entries, rows_under_own_ids(entries), strict=True)
-        ]
+        for reader in (rows_under_own_ids, without_calls_asked_again):
+            entries = [
+                entry if row is entry.message else replace(entry, message=row)
+                for entry, row in zip(entries, reader(entries), strict=True)
+            ]
+        return entries
 
     def rows(self) -> list[dict[str, Any]]:
         """The stored messages as every reader takes them, one per message.
@@ -597,7 +601,9 @@ def _readable(listed: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     request's binding,
     :data:`~prism_harness.resume_rows.CALL_BINDING`) read as absent: a request
     with no binding binds its own step's call by position."""
-    rows = _indexed([entry["message"] for entry in listed], [_position(e) for e in listed])
+    # Read as :meth:`Thread._read` does, so every reader sees the same calls and questions.
+    read = without_calls_asked_again([Thread._to_message(entry) for entry in listed])
+    rows = _indexed(read, [_position(e) for e in listed])
     flagged = [
         _flagged(row, entry.get(WRITTEN_BY_HARNESS) is True)
         for row, entry in zip(rows, listed, strict=True)
