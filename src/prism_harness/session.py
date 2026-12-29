@@ -1183,7 +1183,7 @@ class Session:
         Internal: read by the runtime when a run begins."""
         if prompt != "":
             return None
-        for entry in reversed(self.thread().messages()):
+        for entry in reversed(self.thread()._entries()):
             row = entry.message
             kind = row.get("type")
             if kind == "user":
@@ -1201,7 +1201,7 @@ class Session:
     def _parked_run_ids(self) -> set[str]:
         """The runs that issued the approvals this session's thread is parked
         on: the paused row's run, or none."""
-        for entry in reversed(self.thread().messages()):
+        for entry in reversed(self.thread()._entries()):
             kind = entry.message.get("type")
             if kind == "user":
                 return set()
