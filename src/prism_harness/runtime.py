@@ -6,8 +6,8 @@ import json
 import logging
 import math
 import uuid
-from collections.abc import Callable, Container, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Container, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
@@ -1165,18 +1165,31 @@ class AgentRuntime:
             # beside another run that is still live: it carries nothing out, and
             # its row is refused while that run's step has an open call.
             if started is None and not (prompt != "" and _CONCURRENT.get().get(thread.key)):
-                offered = self._resolve_approvals(
-                    session,
-                    mode,
-                    offered,
-                    run,
-                    run_id,
-                    called,
-                    underway,
-                    scope is not None and scope[1],
-                    tool_names,
-                    plan_gates,
+                # Beside a new message, a subagent an approved call starts still
+                # spends from the budget of the run that asked for it.
+                asked_before = (
+                    prompt != ""
+                    and kind in ("none", "metadata")
+                    and session.child_refs() is None
+                    and _approved_waiting(read)
                 )
+                with (
+                    self._as_the_run_that_asked(session, mode, run, run_id, stored, read)
+                    if asked_before
+                    else nullcontext()
+                ):
+                    offered = self._resolve_approvals(
+                        session,
+                        mode,
+                        offered,
+                        run,
+                        run_id,
+                        called,
+                        underway,
+                        scope is not None and scope[1],
+                        tool_names,
+                        plan_gates,
+                    )
 
             # A run stopped before an approved call takes no new message either:
             # stored behind the call, it would close it, and the approval stands.
@@ -2751,6 +2764,64 @@ class AgentRuntime:
         cannot be digested is told of with none."""
         known = call if _digestible(call.arguments) else replace(call, arguments={})
         self._tool_decision(kind, session, run_id, known, tool, decided_by)
+
+    @contextmanager
+    def _as_the_run_that_asked(
+        self,
+        session: Session,
+        mode: AgentMode,
+        run: RunContext,
+        run_id: str,
+        stored: Sequence[Mapping[str, Any]],
+        read: Sequence[ThreadMessage],
+    ) -> Iterator[None]:
+        """What runs in here spends from the budget of the paused run: the steps it
+        had left, its run tree and its plan's shared budget, held and settled as a
+        turn without a message does. The turn with the new message keeps its own."""
+        paused = paused_approval_row(stored)
+        if paused is None:
+            yield
+            return
+        asker, ttl = str(uuid.uuid4()), self.lock_ttl(session)
+        member = self._trees.membership_of(session, asker, None, "")
+        asking = self._bounded_run(session, RunContext.root(run_id, RunBudget(mode.max_steps)))
+        asking = replace(asking, depth=member["depth"], binding=run.binding)
+        if asking.agent is not None and "harness_agent_spend" in paused:
+            asking.ledger.carry_agent_spend(
+                asking.agent, *carried_agent_spend(paused["harness_agent_spend"])
+            )
+        self._trees.record(session, asker, member, asking)
+        try:
+            facts, forged = self._allowance_facts(
+                session, mode, "none", None, "", stored, None, read
+            )
+            first = _allowance(facts, forged)
+            asking.ledger.record_steps(first["used"])
+            begin_steps = asking.ledger.steps
+            asking, tree_left = self._trees.root_run(
+                session, asker, asking, member, ttl, first["own_left"]
+            )
+            left = first["own_left"] if tree_left is None else min(first["own_left"], tree_left)
+            asking, plan_left = self._plans.plan_turn(
+                session, asker, asking, None, ttl, "", "none", left
+            )
+            facts = {**facts, "tree_left": tree_left, "plan_left": plan_left}
+            allowed = _allowance(facts, forged)
+            asking = replace(
+                asking,
+                budget=replace(asking.budget, max_steps=begin_steps + allowed["allowance"]),
+            )
+            self._trees.allot(
+                asker, {**allowed, "facts": facts, "forged": forged}, begin_steps, asking.budget
+            )
+            token = _TURN_RUN.set((session.key(), asking, asker))
+            try:
+                yield
+            finally:
+                _TURN_RUN.reset(token)
+        finally:
+            self._plans.settle_run(session, asker)
+            self._trees.finished(session, asker)
 
     def _end_calls_of_a_stopped_plan(self, session: Session) -> None:
         """Store what the waiting calls of the newest step read, when the plan they

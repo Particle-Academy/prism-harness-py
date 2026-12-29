@@ -742,6 +742,11 @@ stay for a later `send()`. The same is true of a message sent beside another run
 of the session that is still live. It is refused with the code `run_live` while
 that run's step has an open call.
 
+What a subagent uses that such an approved call starts is taken from the run that
+asked for the approval, also when the call is carried out beside a new message:
+from the steps that run had left, and from the shared budget of its plan. The turn
+with the new message keeps its own budget.
+
 A tool can send a message on the session its own run is on. That is refused at
 once with the code `session_locked`, and nothing is stored, while an approved
 call of that run is running or another call of its step has an approval that was

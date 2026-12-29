@@ -101,6 +101,9 @@
   running when you cancel the plan goes on; cancel the ledger of its `RunContext`
   to stop it. A plan with a shared budget takes no `RunContext`, so its running
   turn cannot be stopped from outside.
+- A subagent that an approved call starts beside a new message spends from the run
+  that asked for the approval: from the steps that run had left, and from the
+  shared budget of its plan. The turn with the new message keeps its own budget.
 - **BREAKING CHANGE:** a model reply that gives two of its calls the same id is
   refused with the new error code `duplicate_tool_call_id`, two identical calls
   included. None of its calls runs, nobody is asked, and nothing of the reply is

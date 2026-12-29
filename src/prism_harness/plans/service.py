@@ -499,10 +499,14 @@ class Plans:
         """Replace a finished turn's hold with what it spent."""
         run = session.run()
         run_id = run.get("id") if isinstance(run, dict) else None
-        turn = self._budget_turns.get(run_id) if isinstance(run_id, str) else None
+        if isinstance(run_id, str):
+            self.settle_run(session, run_id)
+
+    def settle_run(self, session: Session, run_id: str) -> None:
+        """The same for a run named by its id."""
+        turn = self._budget_turns.get(run_id)
         if turn is None or turn["session"] != session.key():
             return
-        assert isinstance(run_id, str)
         del self._budget_turns[run_id]
         try:
             _ACTIVE_LEDGER.reset(turn["token"])
