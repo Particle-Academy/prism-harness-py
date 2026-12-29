@@ -1,6 +1,7 @@
-"""A reply that tells one call twice runs it once.
+"""A reply that tells one call twice.
 
-The id says that it is one call, also when none of its characters is visible.
+The id says that it is one call, also when none of its characters is visible: such a
+reply runs the call once, and one whose id can be read is refused whole.
 Calls without an id are calls of their own.
 """
 
@@ -9,7 +10,7 @@ from __future__ import annotations
 import pytest
 from test_calls_without_an_id_are_sent import Talk
 
-from prism_harness import LlmToolCall
+from prism_harness import HarnessError, LlmToolCall
 
 SPACE, HIDDEN = " ", "\u200b"
 
@@ -21,7 +22,17 @@ def told(*calls: tuple[str, str]) -> dict[str, int]:
     return talk.ran
 
 
-@pytest.mark.parametrize("call_id", ["c1", SPACE, HIDDEN], ids=["visible", "space", "hidden"])
+def test_a_reply_with_the_same_visible_id_twice_is_refused_whole() -> None:
+    call = LlmToolCall("c1", "shout", {"value": "a"})
+    talk = Talk(call, call)
+    with pytest.raises(HarnessError) as refused:
+        talk.send("go")
+    assert refused.value.code == "duplicate_tool_call_id"
+    assert [row["type"] for row in talk.rows()] == ["user"]
+    assert talk.ran == {}
+
+
+@pytest.mark.parametrize("call_id", [SPACE, HIDDEN], ids=["space", "hidden"])
 def test_the_same_call_told_twice_runs_once(call_id: str) -> None:
     assert told((call_id, "a"), (call_id, "a")) == {"shout": 1}
 

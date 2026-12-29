@@ -11,9 +11,7 @@ from typing import Any
 import pytest
 from test_a_call_whose_id_is_null import WAYS, Talk
 
-from prism_harness import LlmToolCall, record_approval
-
-REPEATED = "Tool call was not run because another call in this step has the same id"
+from prism_harness import HarnessError, LlmToolCall, record_approval
 
 
 @pytest.mark.parametrize(
@@ -47,11 +45,9 @@ def test_a_number_and_its_text_are_one_repeated_id() -> None:
         LlmToolCall(given, "echo", {"value": "a"}),
         LlmToolCall("1", "echo", {"value": "b"}),
     )
-    pending = talk.send("go").pending_approvals
-    assert len(pending) == 2
-    for question in pending:
-        record_approval(talk.session, question.id, True)
-    talk.send("")
+    with pytest.raises(HarnessError) as refused:
+        talk.send("go")
 
+    assert refused.value.code == "duplicate_tool_call_id"
+    assert talk.stored() == ([], [])
     assert talk.ran == {}
-    assert talk.read() == [REPEATED, REPEATED]

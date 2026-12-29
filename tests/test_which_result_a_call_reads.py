@@ -217,11 +217,10 @@ def test_an_exact_result_is_not_replaced_by_one_that_could_mean_another_call() -
 
 @pytest.mark.parametrize("told", ["before", "after"], ids=["result-first", "text-first"])
 def test_a_call_told_it_was_not_run_may_have_run_when_a_result_could_be_its_own(told: str) -> None:
-    talk = Talk(
+    talk = Talk.of_0_5_5(
         LlmToolCall("c", "echo", {"value": 10}),
         LlmToolCall("c", "echo", {"value": 25}),
     )
-    talk.send("go")
     if told == "after":
         talk.send("")
     talk.session.thread().record([result("c", None, "paid")])
@@ -312,11 +311,10 @@ def test_a_conversation_stored_by_0_5_4_reads_that_both_calls_may_have_run() -> 
 def test_a_call_that_was_not_run_says_so_where_no_result_could_be_its_own(
     recorded: list[dict[str, Any]], read: list[str]
 ) -> None:
-    talk = Talk(
+    talk = Talk.of_0_5_5(
         LlmToolCall("c", "echo", {"value": 10}),
         LlmToolCall("c", "echo", {"value": 25}),
     )
-    talk.send("go")
     talk.session.thread().record(recorded)
     talk.send("")
     talk.requests = []
@@ -333,11 +331,10 @@ def test_a_call_that_was_not_run_says_so_where_no_result_could_be_its_own(
 
 
 def test_a_refused_call_keeps_its_text_where_a_result_could_mean_another() -> None:
-    talk = Talk(
+    talk = Talk.of_0_5_5(
         LlmToolCall("c", "echo", {"value": 10}),
         LlmToolCall("c", "echo", {"value": 25}),
     )
-    talk.send("go")
     [asked] = [row for row in talk.rows() if row.get("tool_approval_requests")]
     record_approval(talk.session, asked["tool_approval_requests"][0]["approval_id"], False)
     talk.send("")
